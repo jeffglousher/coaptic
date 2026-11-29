@@ -45,14 +45,14 @@ const _: () = {
 /// SmallDevice: four routes, one Call, zero deferred, four request bindings/context.
 /// Ordered: 0/1/2 associations without bodies; 0/1/2 with bodies; endpoint; Request;
 /// constrained RX scratch, TX scratch. Zero associations means no inline key table.
-type Small<const A: usize> = App<
+type Small<const A: usize, const CALLS: usize = 1> = App<
     profiles::Constrained,
     (),
     4,
     false,
     coaptic::app::AppStore<profiles::Constrained, false>,
     0,
-    1,
+    CALLS,
     4,
     A,
 >;
@@ -80,6 +80,17 @@ pub static COAPTIC_SMALL_DEVICE_BYTES: [u32; 10] = [
     size_of::<<profiles::Constrained as MemoryProfile>::RxScratch>() as u32,
     size_of::<<profiles::Constrained as MemoryProfile>::TxScratch>() as u32,
 ];
+
+/// Whole Constrained App bytes at 0, 1, 4 and 32 Call slots. Four routes,
+/// four request bindings, one association, no deferred jobs or body pools.
+#[unsafe(no_mangle)]
+pub static COAPTIC_CALL_LAYOUT_BYTES: [u32; 4] = [
+    size_of::<Small<1, 0>>() as u32,
+    size_of::<Small<1, 1>>() as u32,
+    size_of::<Small<1, 4>>() as u32,
+    size_of::<Small<1, 32>>() as u32,
+];
+
 const _: () = {
     assert!(size_of::<Small<1>>() <= 12 * 1024);
     assert!(size_of::<Small<2>>() <= 13 * 1024);
