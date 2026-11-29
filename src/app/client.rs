@@ -26,9 +26,10 @@
 //! backoff is evicted. Error-body block follow-ups are not sent during backoff.
 //! Upload continuation and cleanup select request-body roles separately from
 //! server response bodies, even at identical peer/Token/tag keys.
-//! Each live call retains up to 256 URI-query bytes plus lengths for Block2
-//! continuation identity. With the default four Calls this bounded state adds
-//! about 1.1 KiB on 64-bit hosts, separate from assembled-body storage.
+//! Each Call can retain up to 256 URI-query bytes. FETCH, Observe and custom
+//! requests borrow those values from their retained request encoding for later
+//! blocks. Other requests keep the query values and their lengths in the same
+//! inline storage. Assembled bodies use a separate pool.
 //! Unknown critical response options reject the response (RST for CON);
 //! unknown elective options are retained in `Response::received_options`.
 //! New Observe representations retain their initial Content-Format, including

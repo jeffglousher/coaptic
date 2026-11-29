@@ -3914,6 +3914,7 @@ where
             io,
             ids,
             SendResponse {
+                block1: block1.filter(|block| !block.value.is_bert()),
                 block2: None,
                 q_block2: None,
                 q_request: None,

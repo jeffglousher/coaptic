@@ -1793,18 +1793,27 @@ fn assert_separate_ranges<P, S, const BLOCK_WISE: bool, const DEFERRED: usize>(
 }
 
 #[test]
-fn udp_classic_block2_rejects_bert_before_dispatch_and_replays_the_refusal() {
+fn udp_classic_blocks_reject_bert_before_dispatch_and_replay_the_refusal() {
     for protected in [false, cfg!(feature = "oscore")] {
         let mut server = fixed();
         let mut peer = Peer::new(&mut server, protected);
-        for num in [0, 1] {
-            let request = follow(
-                &mut peer,
-                50 + num as u16,
-                BlockValue::bert(num, false).unwrap(),
-                "obs",
+        for (index, (upload, num)) in [(false, 0), (false, 1), (true, 0), (true, 1)]
+            .into_iter()
+            .enumerate()
+        {
+            let mid = MessageId::new(50 + index as u16);
+            let selector = BlockValue::bert(num, false).unwrap().encode();
+            let (method, block) = if upload {
+                (Code::PUT, Opt::block1(&selector))
+            } else {
+                (Code::GET, Opt::block2(&selector))
+            };
+            let request = peer.encode(
+                &Message::new(Type::Confirmable, method, mid)
+                    .with_token(key().token())
+                    .with_options(&[Opt::uri_path("obs"), block]),
             );
-            let now = u64::from(num) * 10;
+            let now = index as u64 * 10;
             server.transport_mut().incoming = Some(request);
             server
                 .poll_with(now, |_, _| panic!("UDP BERT reached the handler"))
@@ -1813,8 +1822,9 @@ fn udp_classic_block2_rejects_bert_before_dispatch_and_replays_the_refusal() {
             let frame = peer.open(wire);
             let reply = decode(&frame.bytes[..frame.len]).unwrap();
             assert_eq!(reply.ty(), Type::Acknowledgement);
-            assert_eq!(reply.message_id().get(), 50 + num as u16);
+            assert_eq!(reply.message_id(), mid);
             assert_eq!(reply.code(), Code::BAD_REQUEST);
+            assert!(reply.block1().is_none());
             assert!(reply.block2().is_none());
             server.transport_mut().incoming = Some(request);
             server
@@ -1945,16 +1955,18 @@ fn deferred_classic_tail_and_gap_keep_the_snapshot_until_a_final_followup_or_exp
                 server.poll(2).unwrap();
 
                 for (mid, num) in [(21, 3), (22, 0)] {
-                    server.transport_mut().incoming = Some(follow(
+                    let request = follow(
                         &mut peer,
                         mid,
                         BlockValue::new(num, false, 0).unwrap(),
                         "obs",
-                    ));
+                    );
+                    server.transport_mut().incoming = Some(request);
                     server
                         .poll_with(u64::from(mid - 18), |_, _| panic!("follow-up redispatched"))
                         .unwrap();
-                    let frame = peer.open(server.transport_mut().take().unwrap());
+                    let wire = server.transport_mut().take().unwrap();
+                    let frame = peer.open(wire);
                     let packet = decode(&frame.bytes[..frame.len]).unwrap();
                     if num == 0 {
                         assert_eq!(packet.code(), Code::CONTENT);
@@ -1963,6 +1975,12 @@ fn deferred_classic_tail_and_gap_keep_the_snapshot_until_a_final_followup_or_exp
                     } else {
                         assert_eq!(packet.code(), Code::BAD_REQUEST);
                         assert!(packet.block2().is_none());
+                        server.transport_mut().incoming = Some(request);
+                        server
+                            .poll_with(3, |_, _| panic!("duplicate range miss redispatched"))
+                            .unwrap();
+                        let replay = server.transport_mut().take().unwrap();
+                        assert_eq!(&replay.bytes[..replay.len], &wire.bytes[..wire.len]);
                     }
                     assert_eq!(body(&mut server), Some(snapshot));
                 }
