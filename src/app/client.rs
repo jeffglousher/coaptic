@@ -1002,14 +1002,6 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
         }
     }
 
-    fn upload_key(&self, call: Call<K>) -> BlockKey<K> {
-        BlockKey::new(call.token, call.peer).with_identity(
-            self.get(call)
-                .map(|live| live.request_tag)
-                .unwrap_or(BodyTag::ABSENT),
-        )
-    }
-
     fn remove(&mut self, call: Call<K>) {
         let Some(index) = self.rows.iter().position(|row| {
             row.as_ref()
@@ -4034,61 +4026,39 @@ where
         let _ = engine.release_tx(tx);
     }
 
-    if let Some((body, transfer)) = upload_body(engine, || lives.upload_key(call)) {
-        if transfer.role == BlockRole::OutgoingQBlock1
-            && parsed.code() == Code::REQUEST_ENTITY_INCOMPLETE
-            && options.format == Some(Ok(ContentFormat::MISSING_BLOCKS))
-            && lives
-                .get(Call::new(parsed.token(), peer))
-                .is_some_and(|live| live.ty == Type::NonConfirmable)
-        {
-            let outcome =
-                reissue_qblock1_missing(engine, io, lives, ids, oscore, now_ms, parsed, peer, body);
-            if outcome.is_err() {
-                abandon_send(engine, oscore, parsed.token(), peer);
-                fail_call(
-                    engine,
-                    inbox,
-                    lives,
-                    oscore,
-                    Call::new(parsed.token(), peer),
-                    CallFailure::ContinuationFailed,
-                    true,
-                );
-            }
-            let _ = engine.release_rx(rx);
-            return outcome;
-        }
-        if parsed.code() == Code::CONTINUE {
-            let outcome = continue_block1_tx(
+    if let Some(body) = retain_upload_for_continuation(engine, lives, call, parsed.code(), &options)
+    {
+        let outcome = if parsed.code() != Code::CONTINUE {
+            reissue_qblock1_missing(engine, io, lives, ids, oscore, now_ms, parsed, peer, body)
+        } else {
+            continue_block1_tx(
                 engine,
                 io,
                 lives,
                 ids,
                 oscore,
                 now_ms,
-                parsed.token(),
+                call.token(),
                 options.block1.and_then(Result::ok),
                 options.q_block1.and_then(Result::ok),
                 peer,
                 body,
+            )
+        };
+        if outcome.is_err() {
+            abandon_send(engine, oscore, call.token(), peer);
+            fail_call(
+                engine,
+                inbox,
+                lives,
+                oscore,
+                call,
+                CallFailure::ContinuationFailed,
+                true,
             );
-            if outcome.is_err() {
-                abandon_send(engine, oscore, parsed.token(), peer);
-                fail_call(
-                    engine,
-                    inbox,
-                    lives,
-                    oscore,
-                    Call::new(parsed.token(), peer),
-                    CallFailure::ContinuationFailed,
-                    true,
-                );
-            }
-            let _ = engine.release_rx(rx);
-            return outcome;
         }
-        let _ = engine.release_tx_body(body);
+        let _ = engine.release_rx(rx);
+        return outcome;
     }
 
     let metadata = match ReplyCapture::checked(parsed, peer, now_ms, &options) {
@@ -5752,6 +5722,40 @@ fn upload_body<Mem: Storage + BodySlots>(
     q
 }
 
+// A terminal reply releases the upload and its pacing timer together. Return
+// only the body slot needed across a continuation send.
+fn retain_upload_for_continuation<Mem: Storage + BodySlots, const CALLS: usize>(
+    engine: &mut Engine<Mem>,
+    lives: &mut ClientLives<CALLS, Mem::Token>,
+    call: Call<Mem::Token>,
+    code: Code,
+    options: &ResponseOptions<'_>,
+) -> Option<SlotId> {
+    let mut upload = None;
+    let (body, transfer) = upload_body(engine, || {
+        upload = lives.get_mut(call);
+        BlockKey::new(call.token, call.peer).with_identity(
+            upload
+                .as_ref()
+                .map_or(BodyTag::ABSENT, |live| live.request_tag),
+        )
+    })?;
+    let recover_missing = transfer.role == BlockRole::OutgoingQBlock1
+        && code == Code::REQUEST_ENTITY_INCOMPLETE
+        && options.format == Some(Ok(ContentFormat::MISSING_BLOCKS))
+        && upload
+            .as_ref()
+            .is_some_and(|live| live.ty == Type::NonConfirmable);
+    if code == Code::CONTINUE || recover_missing {
+        return Some(body);
+    }
+    if let Some(live) = upload {
+        live.q_pace_ms = 0;
+    }
+    let _ = engine.release_tx_body(body);
+    None
+}
+
 fn client_observe_live<Mem: Storage + ObserveSlots>(
     engine: &Engine<Mem>,
     call: Call<Mem::Token>,
@@ -5944,6 +5948,7 @@ fn fail_call_row<Mem, const CALLS: usize, const REQUESTS: usize>(
     if let Some(live) = live {
         live.due_ms = 0;
         live.deadline_ms = None;
+        live.q_pace_ms = 0;
     }
 }
 
@@ -6326,22 +6331,26 @@ pub(super) fn revoke_association<S: super::AppStorage, const C: usize, const R: 
     oscore: &mut super::oscore::Field<R, S::Token>,
     peer: Endpoint,
 ) {
-    for i in 0..C {
-        if let Some(call) = lives.rows[i]
-            .as_ref()
-            .map(|live| live.call)
-            .filter(|call| call.peer == peer)
-        {
-            fail_call(
+    for slot in &mut lives.rows {
+        let Some(live) = slot.as_mut().filter(|live| live.call.peer == peer) else {
+            continue;
+        };
+        if live.retired {
+            // Only a cooldown remained after collection.
+            *slot = None;
+        } else {
+            // Keep the Call's completion credit until the application takes
+            // its failure. The removed association no longer needs a cooldown.
+            live.backoff_until_ms = 0;
+            fail_call_row(
                 engine,
                 inbox,
-                lives,
                 oscore,
-                call,
+                live.call,
+                Some(live),
                 CallFailure::AssociationRevoked,
                 true,
             );
-            lives.rows[i] = None;
         }
     }
 }

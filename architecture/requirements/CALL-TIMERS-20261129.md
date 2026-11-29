@@ -25,3 +25,5 @@ On Windows, with equal deadlines, median time per public `next_timeout()` call f
 The regression covers ownership of a detached exchange, a completed reply, a retired row with stale Q pacing, a live zero deadline, an independent cooldown and an exclusive lower bound equal to a candidate. Workspace tests also cover retry, cancellation, refusal, Observe and slot reuse. These are concurrency and client results. The 50% server CPU targets in unprotected and established OSCORE mode remain open separately.
 
 [Per-window results, exact isolated probe and verified client workload](CALL-TIMERS-20261129.json.gz)
+
+The measured client used the frozen timer source with SHA-256 `05e8e239d2bf312a27dd5b3f42ae22a81498a7cf3443ebd16812ca92eda795e2`. Before merge at `20a8db1`, that file gained a unit test and two expressions were reformatted. The release timer logic matches the measured candidate.

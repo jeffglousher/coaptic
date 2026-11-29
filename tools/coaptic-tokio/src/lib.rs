@@ -171,9 +171,24 @@ impl AsyncDatagramIo for Udp<Direct> {
         #[cfg(target_os = "linux")]
         {
             use rustix::net::{RecvFlags, recvfrom};
+            use tokio::io::Interest;
             let capacity = buf.len();
-            self.socket
-                .async_io(tokio::io::Interest::READABLE, || {
+            loop {
+                // A connected UDP error can wake epoll without readable data.
+                // Clear only the readiness that led to a WouldBlock result.
+                let ready = self
+                    .socket
+                    .ready(Interest::READABLE | Interest::ERROR)
+                    .await?;
+                let interest = if ready.is_error() {
+                    Interest::ERROR
+                } else {
+                    Interest::READABLE
+                };
+                // As in Tokio's recv_from, yield before consuming the packet
+                // and charge the task only when the receive makes progress.
+                let budget = std::future::poll_fn(tokio::task::coop::poll_proceed).await;
+                let result = self.socket.try_io(interest, || {
                     let (_, len, address) = recvfrom(
                         &self.socket,
                         &mut *buf,
@@ -185,8 +200,12 @@ impl AsyncDatagramIo for Udp<Direct> {
                     let address = address.ok_or(io::ErrorKind::InvalidData)?;
                     let peer = std::net::SocketAddr::try_from(address).map_err(io::Error::from)?;
                     Ok((len, peer.into()))
-                })
-                .await
+                });
+                if !matches!(&result, Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
+                    budget.made_progress();
+                    return result;
+                }
+            }
         }
     }
 

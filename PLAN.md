@@ -1,11 +1,22 @@
 # Project plan
 
-Updated 2026-11-29 UTC after the native CPU placement and duplicate-expiry controls.
+Updated 2026-11-29 UTC after the Call ownership and native transport review.
 Current effort: **performance**, with reliability as an acceptance condition.
 This is the current status and work order. Detailed results live in linked
 [evidence and history](architecture/requirements/PROJECT-HISTORY-20261117.md).
 
 ## Current position
+
+Adversarial review found that revoking a managed OSCORE association could
+admit a new Call while an earlier terminal result still occupied its inbox
+slot, or deliver a second result for a collected overload response. Revoked
+Calls now hold their slot through collection, and revocation drops retired
+cooldowns. Ending a paced Q-Block1 upload disarms its send timer immediately.
+Linux direct UDP receive now handles connected socket errors and resumes on
+the same socket. The [Linux review runs](architecture/requirements/DIRECT-TOKIO-20261129.md#corrected-receive-and-call-handling-on-native-linux)
+verified 860,800 reads across the final comparison and controls. The server
+App stayed at 13,168 bytes and its driver future shrank by 8 bytes. The small
+unprotected throughput and tail-latency penalties did not repeat.
 
 The [native socket traces and placement controls](architecture/requirements/NATIVE-WAKE-COST-20261129.md)
 show where the small unprotected read still costs more than libcoap. On Linux,

@@ -167,6 +167,116 @@ fn direct_receive_discards_truncation_and_recovers_after_cancellation() {
     });
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_receive_yields_before_consuming_a_queued_datagram() {
+    run(async {
+        tokio::spawn(async {
+            let mut receiver = Udp::direct(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            peer.send_to(b"queued", receiver.socket().local_addr().unwrap())
+                .await
+                .unwrap();
+            receiver.socket().readable().await.unwrap();
+            for _ in 0..1024 {
+                if !tokio::task::coop::has_budget_remaining() {
+                    break;
+                }
+                tokio::task::consume_budget().await;
+            }
+            assert!(!tokio::task::coop::has_budget_remaining());
+            let mut bytes = [0; 8];
+            {
+                let mut receive = pin!(receiver.recv(&mut bytes));
+                let pending =
+                    poll_fn(|cx| Poll::Ready(receive.as_mut().poll(cx).is_pending())).await;
+                assert!(
+                    pending,
+                    "a ready socket must respect the task's exhausted budget"
+                );
+            }
+            let (len, _) = receiver.recv(&mut bytes).await.unwrap();
+            assert_eq!(&bytes[..len], b"queued");
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[cfg(target_os = "linux")]
+async fn check_connected_receive_error<S>(mut receiver: Udp<S>)
+where
+    Udp<S>: AsyncDatagramIo<Error = io::Error>,
+{
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = peer.local_addr().unwrap();
+    receiver.socket().connect(address).await.unwrap();
+    let local = receiver.socket().local_addr().unwrap();
+    drop(peer);
+
+    let mut bytes = [0; 8];
+    receiver.socket().send(b"first").await.unwrap();
+    assert_eq!(
+        receiver.recv(&mut bytes).await.unwrap_err().kind(),
+        io::ErrorKind::ConnectionRefused
+    );
+    let peer = UdpSocket::bind(address).await.unwrap();
+    peer.send_to(b"next", local).await.unwrap();
+    assert_eq!(
+        receiver.recv(&mut bytes).await.unwrap(),
+        (4, address.into())
+    );
+    assert_eq!(&bytes[..4], b"next");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn buffered_connected_receive_reports_socket_error_and_recovers() {
+    run(async { check_connected_receive_error(socket::<9>()).await });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_connected_receive_reports_socket_error_and_recovers() {
+    run(async {
+        check_connected_receive_error(Udp::direct(UdpSocket::bind("127.0.0.1:0").await.unwrap()))
+            .await;
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_receive_preserves_both_a_queued_packet_and_a_pending_error() {
+    use tokio::io::Interest;
+    run(async {
+        let mut receiver = Udp::direct(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = peer.local_addr().unwrap();
+        receiver.socket().connect(address).await.unwrap();
+        drop(peer);
+        receiver.socket().send(b"first").await.unwrap();
+        receiver.socket().ready(Interest::ERROR).await.unwrap();
+        let peer = UdpSocket::bind(address).await.unwrap();
+        peer.send_to(b"queued", receiver.socket().local_addr().unwrap())
+            .await
+            .unwrap();
+        receiver.socket().readable().await.unwrap();
+        let mut bytes = [0; 8];
+        let mut packets = 0;
+        for _ in 0..2 {
+            match receiver.recv(&mut bytes).await {
+                Ok((len, source)) => {
+                    assert_eq!(source, address.into());
+                    assert_eq!(&bytes[..len], b"queued");
+                    packets += 1;
+                }
+                Err(error) => assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused),
+            }
+        }
+        assert_eq!(packets, 1);
+    });
+}
+
 #[test]
 fn oversized_send_refuses_then_reuses_the_bound_socket() {
     run(async {
