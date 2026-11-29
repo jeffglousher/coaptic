@@ -1,11 +1,22 @@
 # Project plan
 
-Updated 2026-11-29 UTC after qualifying reply memory on Windows, Linux and the ESP32-S3 ABI.
+Updated 2026-11-29 UTC after the native CPU placement and duplicate-expiry controls.
 Current effort: **performance**, with reliability as an acceptance condition.
 This is the current status and work order. Detailed results live in linked
 [evidence and history](architecture/requirements/PROJECT-HISTORY-20261117.md).
 
 ## Current position
+
+The [native socket traces and placement controls](architecture/requirements/NATIVE-WAKE-COST-20261129.md)
+show where the small unprotected read still costs more than libcoap. On Linux,
+fixing both peers to distinct cores narrowed the paced server CPU difference
+from 21.9 to 1.6 µs/read. On Windows the difference persisted. A proposed
+duplicate-expiry shortcut lost its apparent blockwise gain against an identical
+binary control. The latest Windows core used less server CPU in all 24 capacity
+pairs against b8f44fa. Median paired savings were 9.4% and 7.4% for small and
+blockwise unprotected reads, and 8.9% and 5.6% with established OSCORE. Both
+50% targets remain open. The next device measurement needs the
+same-image worker-clock boundaries from poll entry through send acceptance.
 
 The [opt-in Tokio direct receive](architecture/requirements/DIRECT-TOKIO-20261129.md)
 saves 2,056 inline bytes on both native targets with 2,048-byte RX slots.
