@@ -44,3 +44,16 @@ Each comparison below pairs current Coaptic with libcoap within the same capacit
 | oscore | 4096 | +112.9% | -48.3% | -52.8% | 6/6 |
 
 The fixed client missed 13 send periods across the paced windows. All attempted reads completed. Process CPU clocks have finite resolution, especially for short paced runs. Full window values include user and kernel CPU, cycles, working sets, private bytes, source digests, executable hashes and the wire preflights. [Matched Windows receipt](MATCHED-WINDOWS-F08CA15-20261129.json.gz)
+
+## Process-scoped profile of the measured executable
+
+The same current release server and matching PDB were profiled in four 800/s workloads. Each had one profiling-off window, one stack-sampled window and a separate low-frequency thread-state window of 3,200 verified reads. The stack sampler suspended only the server worker to unwind its stack. The state observer queried only this process. Shared host trace settings stayed intact. Stack counts below are inclusive wall samples. A socket frame can contain executing code and time waiting in the kernel. Process CPU clocks and the earlier per-poll worker-cycle measurements supply the separate execution evidence.
+
+| Mode | Bytes | Stack samples | UDP send | UDP receive | Completion wait | Crypto | Worker waiting / state samples | p99 µs (off / stacks / states) | Reads/s (off / stacks / states) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| unprotected | 64 | 3589 | 1561 | 441 | 120 | 0 | 205 / 213 | 103.4 / 8,814.7 / 110.4 | 800 / 800 / 800 |
+| unprotected | 4096 | 3541 | 1307 | 468 | 58 | 0 | 200 / 209 | 289.7 / 24,566.7 / 280.1 | 800 / 800 / 800 |
+| oscore | 64 | 3632 | 1312 | 432 | 131 | 92 | 209 / 213 | 113.5 / 9,632.9 / 109.3 | 800 / 800 / 800 |
+| oscore | 4096 | 3504 | 1243 | 378 | 70 | 153 | 202 / 216 | 327.2 / 25,438.8 / 375.1 | 800 / 800 / 800 |
+
+Waiting accounted for 94–98% of thread-state observations at 800/s. The worker was recorded as running in 4–13 observations per workload and on standby in at most three. The Windows wait reason alone cannot identify the socket or assign time to a specific scheduler wakeup. Crypto appeared in 92 of 3,632 small protected stack samples and 153 of 3,504 blockwise protected samples. The stack observer perturbed timing substantially. All capacity and CPU comparisons above used profiler-off runs. The receipt includes complete symbolized stack counts in leaf-first order and the separately observed states. This process-local profile covered 38,400 additional verified reads.
