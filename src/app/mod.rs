@@ -1767,6 +1767,9 @@ impl<
     }
 
     /// Revoke all local work for this association and reclaim its context.
+    /// An uncollected Call receives `AssociationRevoked`, including when a
+    /// remote reply was already buffered. Its completion slot becomes reusable
+    /// on collection. Removing a cooldown after collection produces no result.
     /// Revocation is immediate even when a pinned buffer prevents reclamation.
     /// `Busy` means the association stays disabled: release its pins and retry.
     /// Other associations keep their keys, retained work and capacity ownership.

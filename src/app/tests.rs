@@ -15859,6 +15859,8 @@ fn overload_oscore_requires_authenticated_response_and_resets_with_context() {
         assert!(app.take_response(call).is_none());
         app.transport_mut().inbox = Some((peer, wire, len));
         app.poll(2).unwrap();
+    };
+    let take_overload = |app: &mut App<profiles::Default, RecordIo>, call| {
         assert_eq!(
             app.take_response(call).unwrap().unwrap().code(),
             Code::TOO_MANY_REQUESTS
@@ -15869,6 +15871,7 @@ fn overload_oscore_requires_authenticated_response_and_resets_with_context() {
     app.set_oscore(&mut Some(make(&[1], &[2]))).unwrap();
     let call = app.get("target").to(peer).send(0).unwrap();
     receive_overload(&mut app, call);
+    take_overload(&mut app, call);
     assert_eq!(
         app.get("target").to(peer).send(3),
         Err(Error::Backoff { until_ms: 2002 })
@@ -15876,22 +15879,33 @@ fn overload_oscore_requires_authenticated_response_and_resets_with_context() {
     app.set_oscore(&mut Some(make(&[1], &[2]))).unwrap();
     assert!(app.get("target").to(peer).send(4).is_ok());
 
-    let mut app = record_client();
-    let owner = app
-        .install_association(peer, [1; 32], 1, &mut Some(make(&[1], &[2])))
-        .unwrap();
-    let call = app.get("target").to_association(owner).send(0).unwrap();
-    receive_overload(&mut app, call);
-    assert_eq!(
-        app.get("target").to_association(owner).send(3),
-        Err(Error::Backoff { until_ms: 2002 })
-    );
-    let context = app.remove_association(owner).unwrap();
-    assert!(app.take_response(call).is_none());
-    let next = app
-        .install_association(peer, [1; 32], 2, &mut Some(context))
-        .unwrap();
-    assert!(app.get("target").to_association(next).send(4).is_ok());
+    for collected in [true, false] {
+        let mut app = record_client();
+        let owner = app
+            .install_association(peer, [1; 32], 1, &mut Some(make(&[1], &[2])))
+            .unwrap();
+        let call = app.get("target").to_association(owner).send(0).unwrap();
+        receive_overload(&mut app, call);
+        if collected {
+            take_overload(&mut app, call);
+        }
+        assert_eq!(
+            app.get("target").to_association(owner).send(3),
+            Err(Error::Backoff { until_ms: 2002 })
+        );
+        let context = app.remove_association(owner).unwrap();
+        if !collected {
+            assert_eq!(
+                app.take_response(call).unwrap().unwrap_err(),
+                super::CallFailure::AssociationRevoked
+            );
+        }
+        assert!(app.take_response(call).is_none());
+        let next = app
+            .install_association(peer, [1; 32], 2, &mut Some(context))
+            .unwrap();
+        assert!(app.get("target").to_association(next).send(4).is_ok());
+    }
 }
 
 #[cfg(feature = "oscore")]

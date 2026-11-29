@@ -244,6 +244,39 @@ fn direct_connected_receive_reports_socket_error_and_recovers() {
     });
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_receive_preserves_both_a_queued_packet_and_a_pending_error() {
+    use tokio::io::Interest;
+    run(async {
+        let mut receiver = Udp::direct(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = peer.local_addr().unwrap();
+        receiver.socket().connect(address).await.unwrap();
+        drop(peer);
+        receiver.socket().send(b"first").await.unwrap();
+        receiver.socket().ready(Interest::ERROR).await.unwrap();
+        let peer = UdpSocket::bind(address).await.unwrap();
+        peer.send_to(b"queued", receiver.socket().local_addr().unwrap())
+            .await
+            .unwrap();
+        receiver.socket().readable().await.unwrap();
+        let mut bytes = [0; 8];
+        let mut packets = 0;
+        for _ in 0..2 {
+            match receiver.recv(&mut bytes).await {
+                Ok((len, source)) => {
+                    assert_eq!(source, address.into());
+                    assert_eq!(&bytes[..len], b"queued");
+                    packets += 1;
+                }
+                Err(error) => assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused),
+            }
+        }
+        assert_eq!(packets, 1);
+    });
+}
+
 #[test]
 fn oversized_send_refuses_then_reuses_the_bound_socket() {
     run(async {

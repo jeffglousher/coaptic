@@ -4026,72 +4026,39 @@ where
         let _ = engine.release_tx(tx);
     }
 
-    let mut upload = None;
-    if let Some((body, transfer)) = upload_body(engine, || {
-        upload = lives.get_mut(call);
-        BlockKey::new(call.token, call.peer).with_identity(
-            upload
-                .as_ref()
-                .map_or(BodyTag::ABSENT, |live| live.request_tag),
-        )
-    }) {
-        if transfer.role == BlockRole::OutgoingQBlock1
-            && parsed.code() == Code::REQUEST_ENTITY_INCOMPLETE
-            && options.format == Some(Ok(ContentFormat::MISSING_BLOCKS))
-            && upload
-                .as_ref()
-                .is_some_and(|live| live.ty == Type::NonConfirmable)
-        {
-            let outcome =
-                reissue_qblock1_missing(engine, io, lives, ids, oscore, now_ms, parsed, peer, body);
-            if outcome.is_err() {
-                abandon_send(engine, oscore, parsed.token(), peer);
-                fail_call(
-                    engine,
-                    inbox,
-                    lives,
-                    oscore,
-                    Call::new(parsed.token(), peer),
-                    CallFailure::ContinuationFailed,
-                    true,
-                );
-            }
-            let _ = engine.release_rx(rx);
-            return outcome;
-        }
-        if parsed.code() == Code::CONTINUE {
-            let outcome = continue_block1_tx(
+    if let Some(body) = retain_upload_for_continuation(engine, lives, call, parsed.code(), &options)
+    {
+        let outcome = if parsed.code() != Code::CONTINUE {
+            reissue_qblock1_missing(engine, io, lives, ids, oscore, now_ms, parsed, peer, body)
+        } else {
+            continue_block1_tx(
                 engine,
                 io,
                 lives,
                 ids,
                 oscore,
                 now_ms,
-                parsed.token(),
+                call.token(),
                 options.block1.and_then(Result::ok),
                 options.q_block1.and_then(Result::ok),
                 peer,
                 body,
+            )
+        };
+        if outcome.is_err() {
+            abandon_send(engine, oscore, call.token(), peer);
+            fail_call(
+                engine,
+                inbox,
+                lives,
+                oscore,
+                call,
+                CallFailure::ContinuationFailed,
+                true,
             );
-            if outcome.is_err() {
-                abandon_send(engine, oscore, parsed.token(), peer);
-                fail_call(
-                    engine,
-                    inbox,
-                    lives,
-                    oscore,
-                    Call::new(parsed.token(), peer),
-                    CallFailure::ContinuationFailed,
-                    true,
-                );
-            }
-            let _ = engine.release_rx(rx);
-            return outcome;
         }
-        if let Some(live) = upload {
-            live.q_pace_ms = 0;
-        }
-        let _ = engine.release_tx_body(body);
+        let _ = engine.release_rx(rx);
+        return outcome;
     }
 
     let metadata = match ReplyCapture::checked(parsed, peer, now_ms, &options) {
@@ -5753,6 +5720,40 @@ fn upload_body<Mem: Storage + BodySlots>(
         }
     }
     q
+}
+
+// A terminal reply releases the upload and its pacing timer together. Return
+// only the body slot needed across a continuation send.
+fn retain_upload_for_continuation<Mem: Storage + BodySlots, const CALLS: usize>(
+    engine: &mut Engine<Mem>,
+    lives: &mut ClientLives<CALLS, Mem::Token>,
+    call: Call<Mem::Token>,
+    code: Code,
+    options: &ResponseOptions<'_>,
+) -> Option<SlotId> {
+    let mut upload = None;
+    let (body, transfer) = upload_body(engine, || {
+        upload = lives.get_mut(call);
+        BlockKey::new(call.token, call.peer).with_identity(
+            upload
+                .as_ref()
+                .map_or(BodyTag::ABSENT, |live| live.request_tag),
+        )
+    })?;
+    let recover_missing = transfer.role == BlockRole::OutgoingQBlock1
+        && code == Code::REQUEST_ENTITY_INCOMPLETE
+        && options.format == Some(Ok(ContentFormat::MISSING_BLOCKS))
+        && upload
+            .as_ref()
+            .is_some_and(|live| live.ty == Type::NonConfirmable);
+    if code == Code::CONTINUE || recover_missing {
+        return Some(body);
+    }
+    if let Some(live) = upload {
+        live.q_pace_ms = 0;
+    }
+    let _ = engine.release_tx_body(body);
+    None
 }
 
 fn client_observe_live<Mem: Storage + ObserveSlots>(
