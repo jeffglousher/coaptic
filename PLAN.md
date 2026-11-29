@@ -7,6 +7,12 @@ This is the current status and work order. Detailed results live in linked
 
 ## Current position
 
+The [Call timer comparison](architecture/requirements/CALL-TIMERS-20261129.md)
+found redundant ownership searches on deadlines that could not affect a wake.
+Skipping these searches improved verified 24-Call throughput by 13.6% on
+Windows and 18.4% on Linux with a fixed server. Single-Call client CPU was
+slightly higher on Windows and level on Linux.
+
 [Reply ownership measurements](architecture/requirements/REPLY-OWNERSHIP-20261129.md)
 show that in-place collection saves 688 bytes in the native benchmark Apps and
 in the one-Call ESP32-S3 layout. The Xtensa App saves another 136 bytes per

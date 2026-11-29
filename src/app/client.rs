@@ -793,32 +793,42 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
         inbox: &ClientInbox<CALLS, K>,
         after: Option<u64>,
     ) -> Option<u64> {
-        self.rows
-            .iter()
-            .flatten()
-            .flat_map(|live| {
-                let active = !live.retired;
-                let waiting = active
-                    && (!inbox.contains(live.call) || client_observe_live(engine, live.call));
-                (live.backoff_until_ms != 0)
-                    .then_some(live.backoff_until_ms)
-                    .into_iter()
-                    .chain((active && live.q_pace_ms != 0).then_some(live.q_pace_ms))
-                    .chain(live.deadline_ms.filter(|_| waiting))
-                    .chain(
-                        (waiting
-                            && live.due_ms != 0
-                            && engine
-                                .lookup_exchange(ExchangeKey::new(
-                                    live.call.token(),
-                                    live.call.peer,
-                                ))
-                                .is_some())
-                        .then_some(live.due_ms),
-                    )
-            })
-            .filter(|deadline| after.is_none_or(|after| *deadline > after))
-            .min()
+        let mut next: Option<u64> = None;
+        let eligible = |time| after.is_none_or(|floor| time > floor);
+        for live in self.rows.iter().flatten() {
+            for time in [
+                live.backoff_until_ms,
+                if live.retired { 0 } else { live.q_pace_ms },
+            ] {
+                if time != 0 && eligible(time) {
+                    next = Some(next.map_or(time, |old| old.min(time)));
+                }
+            }
+            if live.retired {
+                continue;
+            }
+            // These timers depend on Call ownership. A timer outside the
+            // requested interval or beyond the current minimum cannot win.
+            let earlier = |time: &u64| eligible(*time) && next.is_none_or(|old| *time < old);
+            let deadline = live.deadline_ms.filter(earlier);
+            let lifetime = Some(live.due_ms).filter(|time| {
+                *time != 0 && earlier(time) && deadline.is_none_or(|end| *time < end)
+            });
+            if (deadline.is_none() && lifetime.is_none())
+                || (inbox.contains(live.call) && !client_observe_live(engine, live.call))
+            {
+                continue;
+            }
+            next = deadline.or(next);
+            if let Some(time) = lifetime
+                && engine
+                    .lookup_exchange(ExchangeKey::new(live.call.token(), live.call.peer))
+                    .is_some()
+            {
+                next = Some(time);
+            }
+        }
+        next
     }
 
     fn response_credits_exhausted(&self, inbox: &ClientInbox<CALLS, K>, limit: usize) -> bool {
@@ -5983,6 +5993,78 @@ mod reservation_tests {
         let entry = engine.record_request(tx, peer).unwrap().unwrap();
         let reserved = engine.reserve_pending_con(tx, peer, mid).unwrap();
         (engine, reserved, entry)
+    }
+
+    #[test]
+    fn choosing_the_next_call_timer_checks_only_eligible_owners() {
+        struct Sink;
+        impl crate::storage::DatagramTransport for Sink {
+            type Error = ();
+        }
+        impl DatagramIo for Sink {
+            fn recv(&mut self, _: &mut [u8]) -> Result<Option<(usize, Endpoint)>, ()> {
+                Ok(None)
+            }
+            fn send(&mut self, _: Endpoint, bytes: &[u8]) -> Result<usize, ()> {
+                Ok(bytes.len())
+            }
+        }
+
+        let mut app = App::profile::<profiles::Gateway>()
+            .block_wise::<false>()
+            .client_calls::<4>()
+            .deterministic_for_tests()
+            .allow_unprotected()
+            .bind(Sink)
+            .unwrap();
+        let peer = Endpoint::v4([127, 0, 0, 1], 5683);
+        let first = app.get("a").non().to(peer).deadline(20).send(0).unwrap();
+        let second = app.get("b").non().to(peer).deadline(24).send(0).unwrap();
+        let third = app.get("c").non().to(peer).deadline(18).send(0).unwrap();
+        for row in app.lives.rows.iter_mut().flatten() {
+            row.due_ms = if row.call == first { 10 } else { 8 };
+            if row.call == third {
+                row.retired = true;
+                row.backoff_until_ms = 15;
+                row.q_pace_ms = 2;
+            }
+        }
+        // The second Call still owns its deadline after its exchange is detached.
+        app.engine
+            .take_exchange(ExchangeKey::new(second.token(), peer))
+            .unwrap();
+        let next = |floor| app.lives.next_timeout_after(&app.engine, &app.inbox, floor);
+        assert_eq!(next(None), Some(10));
+        assert_eq!(next(Some(10)), Some(15));
+        assert_eq!(next(Some(15)), Some(20));
+        assert_eq!(next(Some(20)), Some(24));
+        assert_eq!(next(Some(24)), None);
+
+        replace_reply(
+            &mut app.engine,
+            app.inbox.slot_for(first).unwrap(),
+            Some((
+                InboxRow {
+                    call: first,
+                    storage: ReplyStorage::Inline,
+                },
+                Err(CallFailure::TimedOut),
+            )),
+        );
+        let second_live = app
+            .lives
+            .rows
+            .iter_mut()
+            .flatten()
+            .find(|row| row.call == second)
+            .unwrap();
+        second_live.q_pace_ms = 9;
+        second_live.deadline_ms = Some(0);
+        let next = |floor| app.lives.next_timeout_after(&app.engine, &app.inbox, floor);
+        assert_eq!(next(None), Some(0));
+        assert_eq!(next(Some(0)), Some(9));
+        assert_eq!(next(Some(9)), Some(15));
+        assert_eq!(next(Some(15)), None);
     }
 
     #[test]
