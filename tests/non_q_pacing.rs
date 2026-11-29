@@ -681,6 +681,47 @@ fn non_q_pacing_partial_send_and_tx_refusal_retire_without_leaks() {
     }
 }
 #[test]
+fn terminal_uploads_disarm_their_pace_before_collection() {
+    for protected in [false, cfg!(feature = "oscore")] {
+        for cancel in [true, false] {
+            let mut client = fixed();
+            #[cfg(feature = "oscore")]
+            if protected {
+                client.set_oscore(&mut Some(context(&[1], &[2]))).unwrap();
+            }
+            let call = begin(&mut client, 0);
+            assert_eq!(client.next_timeout(), Some(2000));
+            let mut last = client.transport_mut().take().unwrap();
+            while let Some(next) = client.transport_mut().take() {
+                last = next;
+            }
+            if cancel {
+                assert!(client.cancel(call));
+            } else {
+                client.transport_mut().incoming =
+                    Some(response_to(last, protected, Code::BAD_REQUEST, None));
+                client.poll(1).unwrap();
+            }
+            assert_eq!(
+                client.next_timeout(),
+                None,
+                "cancel={cancel} protected={protected}"
+            );
+            client.poll(2000).unwrap();
+            assert_eq!(client.transport_mut().len, 0);
+            let reply = client.take_response(call).unwrap();
+            if cancel {
+                assert_eq!(reply.unwrap_err(), coaptic::CallFailure::Cancelled);
+            } else {
+                assert_eq!(reply.unwrap().code(), Code::BAD_REQUEST);
+            }
+            let _ = begin(&mut client, 2001);
+            assert_eq!(client.transport_mut().len, 10);
+        }
+    }
+}
+
+#[test]
 fn non_q_pacing_capacity_cancel_and_deadline_precede_timed_output() {
     let mut client = fixed();
     without_allocating(|| {

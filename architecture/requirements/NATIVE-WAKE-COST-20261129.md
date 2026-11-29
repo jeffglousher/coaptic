@@ -60,7 +60,7 @@ Both libraries were rebuilt with the same Rust compiler, release codegen, Tokio/
 | oscore | 4096 | 800/s | 180.66 → 197.75 | 195.31 → 205.08 | 800 → 800 | +18.1% |
 | oscore | 4096 | capacity | 120.96 → 113.19 | 122.07 → 113.19 | 8,241 → 8,833 | -5.6% |
 
-At capacity the latest core used less server CPU in all 24 pairs and completed more verified reads in all 24. The percent column takes the median of the six within-pair changes. The time columns take the median of each arm separately. These statistics can differ in size and even direction. Across the 48 original/latest pairs, the latest used fewer server cycles every time. The OSCORE paced CPU-time differences were mixed and are examined below. Both original 50% server CPU targets remain open. Each receipt also includes p50 and p99, Windows process cycles, and separate working set and private bytes.
+At capacity the latest core used less server CPU in all 24 pairs and finished the same number of verified reads in less time in all 24. The percent column takes the median of the six within-pair changes. The time columns take the median of each arm separately. These statistics can differ in size and even direction. Across the 48 original/latest pairs, the latest used fewer server cycles every time. The OSCORE paced CPU-time differences were mixed and are examined below. Both original 50% server CPU targets remain open. Each receipt also includes p50 and p99, Windows process cycles, and separate working set and private bytes.
 
 ## Longer paced OSCORE control on Windows
 

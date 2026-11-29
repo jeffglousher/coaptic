@@ -15836,41 +15836,62 @@ fn overload_oscore_requires_authenticated_response_and_resets_with_context() {
         .unwrap()
     };
     let peer = Endpoint::v4([192, 0, 2, 2], 5683);
+    let receive_overload = |app: &mut App<profiles::Default, RecordIo>, call: super::Call| {
+        let mut server = make(&[2], &[1]);
+        let (_, bytes, len) = app.transport().sent[0].unwrap();
+        let request = decode(&bytes[..len]).unwrap();
+        let mut inner = [0; 256];
+        let (_, binding) = server.unprotect_request(&request, &mut inner).unwrap();
+        let options = [Opt::new(OptionNumber::MAX_AGE, &[2])];
+        let reply = Message::new(
+            Type::Acknowledgement,
+            Code::TOO_MANY_REQUESTS,
+            request.message_id(),
+        )
+        .with_token(call.token())
+        .with_options(&options);
+        let mut wire = [0; 256];
+        let len = server.protect_response(&reply, binding, &mut wire).unwrap();
+        let mut bad = wire;
+        bad[len - 1] ^= 1;
+        app.transport_mut().inbox = Some((peer, bad, len));
+        let _ = app.poll(1);
+        assert!(app.take_response(call).is_none());
+        app.transport_mut().inbox = Some((peer, wire, len));
+        app.poll(2).unwrap();
+        assert_eq!(
+            app.take_response(call).unwrap().unwrap().code(),
+            Code::TOO_MANY_REQUESTS
+        );
+    };
+
     let mut app = record_client();
     app.set_oscore(&mut Some(make(&[1], &[2]))).unwrap();
-    let mut server = make(&[2], &[1]);
     let call = app.get("target").to(peer).send(0).unwrap();
-    let (_, bytes, len) = app.transport().sent[0].unwrap();
-    let request = decode(&bytes[..len]).unwrap();
-    let mut inner = [0; 256];
-    let (_, binding) = server.unprotect_request(&request, &mut inner).unwrap();
-    let options = [Opt::new(OptionNumber::MAX_AGE, &[2])];
-    let reply = Message::new(
-        Type::Acknowledgement,
-        Code::TOO_MANY_REQUESTS,
-        request.message_id(),
-    )
-    .with_token(call.token())
-    .with_options(&options);
-    let mut wire = [0; 256];
-    let len = server.protect_response(&reply, binding, &mut wire).unwrap();
-    let mut bad = wire;
-    bad[len - 1] ^= 1;
-    app.transport_mut().inbox = Some((peer, bad, len));
-    let _ = app.poll(1);
-    assert!(app.take_response(call).is_none());
-    app.transport_mut().inbox = Some((peer, wire, len));
-    app.poll(2).unwrap();
-    assert_eq!(
-        app.take_response(call).unwrap().unwrap().code(),
-        Code::TOO_MANY_REQUESTS
-    );
+    receive_overload(&mut app, call);
     assert_eq!(
         app.get("target").to(peer).send(3),
         Err(Error::Backoff { until_ms: 2002 })
     );
     app.set_oscore(&mut Some(make(&[1], &[2]))).unwrap();
     assert!(app.get("target").to(peer).send(4).is_ok());
+
+    let mut app = record_client();
+    let owner = app
+        .install_association(peer, [1; 32], 1, &mut Some(make(&[1], &[2])))
+        .unwrap();
+    let call = app.get("target").to_association(owner).send(0).unwrap();
+    receive_overload(&mut app, call);
+    assert_eq!(
+        app.get("target").to_association(owner).send(3),
+        Err(Error::Backoff { until_ms: 2002 })
+    );
+    let context = app.remove_association(owner).unwrap();
+    assert!(app.take_response(call).is_none());
+    let next = app
+        .install_association(peer, [1; 32], 2, &mut Some(context))
+        .unwrap();
+    assert!(app.get("target").to_association(next).send(4).is_ok());
 }
 
 #[cfg(feature = "oscore")]
@@ -16005,10 +16026,6 @@ fn associations_revoke_pending_calls_and_refuse_stale_slot_handles() {
     let call = app.get("x").to_association(old).send(0).unwrap();
     let survivor = app.get("x").to_association(other).send(0).unwrap();
     let context = app.remove_association(old).unwrap();
-    assert_eq!(
-        app.take_response(call).unwrap().unwrap_err(),
-        super::CallFailure::AssociationRevoked
-    );
     assert!(app.take_response(survivor).is_none());
     let fresh = app
         .install_association(a, [1; 32], 2, &mut Some(context))
@@ -16021,6 +16038,15 @@ fn associations_revoke_pending_calls_and_refuse_stale_slot_handles() {
     assert_eq!(
         app.remove_association(old).unwrap_err(),
         super::OscoreInstallError::UnknownAssociation
+    );
+    assert!(matches!(
+        app.get("x").to_association(fresh).send(1),
+        Err(Error::Saturated)
+    ));
+    assert_eq!(app.transport().send_n, 2);
+    assert_eq!(
+        app.take_response(call).unwrap().unwrap_err(),
+        super::CallFailure::AssociationRevoked
     );
     let fresh_call = app.get("x").to_association(fresh).send(1).unwrap();
     assert_ne!(fresh_call, call);
@@ -16219,6 +16245,11 @@ fn associations_share_endpoint_nstart_and_pinned_revocation_stops_old_sends() {
         app.take_response(call).unwrap().unwrap_err(),
         super::CallFailure::AssociationRevoked
     );
+    assert_eq!(
+        app.remove_association(a).unwrap_err(),
+        super::OscoreInstallError::Busy
+    );
+    assert!(app.take_response(call).is_none());
     let survivor = app.get("x").to_association(b).send(1).unwrap();
     app.poll(2001).unwrap();
     assert_eq!(app.transport_mut().send_n, 3);

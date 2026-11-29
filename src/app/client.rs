@@ -1002,14 +1002,6 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
         }
     }
 
-    fn upload_key(&self, call: Call<K>) -> BlockKey<K> {
-        BlockKey::new(call.token, call.peer).with_identity(
-            self.get(call)
-                .map(|live| live.request_tag)
-                .unwrap_or(BodyTag::ABSENT),
-        )
-    }
-
     fn remove(&mut self, call: Call<K>) {
         let Some(index) = self.rows.iter().position(|row| {
             row.as_ref()
@@ -4034,12 +4026,20 @@ where
         let _ = engine.release_tx(tx);
     }
 
-    if let Some((body, transfer)) = upload_body(engine, || lives.upload_key(call)) {
+    let mut upload = None;
+    if let Some((body, transfer)) = upload_body(engine, || {
+        upload = lives.get_mut(call);
+        BlockKey::new(call.token, call.peer).with_identity(
+            upload
+                .as_ref()
+                .map_or(BodyTag::ABSENT, |live| live.request_tag),
+        )
+    }) {
         if transfer.role == BlockRole::OutgoingQBlock1
             && parsed.code() == Code::REQUEST_ENTITY_INCOMPLETE
             && options.format == Some(Ok(ContentFormat::MISSING_BLOCKS))
-            && lives
-                .get(Call::new(parsed.token(), peer))
+            && upload
+                .as_ref()
                 .is_some_and(|live| live.ty == Type::NonConfirmable)
         {
             let outcome =
@@ -4087,6 +4087,9 @@ where
             }
             let _ = engine.release_rx(rx);
             return outcome;
+        }
+        if let Some(live) = upload {
+            live.q_pace_ms = 0;
         }
         let _ = engine.release_tx_body(body);
     }
@@ -5944,6 +5947,7 @@ fn fail_call_row<Mem, const CALLS: usize, const REQUESTS: usize>(
     if let Some(live) = live {
         live.due_ms = 0;
         live.deadline_ms = None;
+        live.q_pace_ms = 0;
     }
 }
 
@@ -6326,22 +6330,26 @@ pub(super) fn revoke_association<S: super::AppStorage, const C: usize, const R: 
     oscore: &mut super::oscore::Field<R, S::Token>,
     peer: Endpoint,
 ) {
-    for i in 0..C {
-        if let Some(call) = lives.rows[i]
-            .as_ref()
-            .map(|live| live.call)
-            .filter(|call| call.peer == peer)
-        {
-            fail_call(
+    for slot in &mut lives.rows {
+        let Some(live) = slot.as_mut().filter(|live| live.call.peer == peer) else {
+            continue;
+        };
+        if live.retired {
+            // Only a cooldown remained after collection.
+            *slot = None;
+        } else {
+            // Keep the Call's completion credit until the application takes
+            // its failure. The removed association no longer needs a cooldown.
+            live.backoff_until_ms = 0;
+            fail_call_row(
                 engine,
                 inbox,
-                lives,
                 oscore,
-                call,
+                live.call,
+                Some(live),
                 CallFailure::AssociationRevoked,
                 true,
             );
-            lives.rows[i] = None;
         }
     }
 }

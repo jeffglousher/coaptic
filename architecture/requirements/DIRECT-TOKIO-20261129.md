@@ -1,6 +1,8 @@
 # Direct Tokio UDP receive
 
-A caller on Windows or Linux can choose `Udp::direct(socket)`. Tokio still owns readiness registration. One nonblocking kernel receive writes into the App's existing RX slot. On Linux MSG_TRUNC reports the original size, even when the destination is shorter. Winsock reports WSAEMSGSIZE. In either case an oversized datagram is consumed, the operation returns InvalidData and the App discards the slot contents. The portable buffered constructors remain available. The tests queue multiple packets before receiving, check exact and zero-byte capacities, and cancel a pending receive on IPv4 and IPv6.
+A caller on Windows or Linux can choose `Udp::direct(socket)`. Tokio still owns readiness registration. The kernel writes accepted datagrams directly into the App's existing RX slot. On Linux MSG_TRUNC reports the original size, even when the destination is shorter. Winsock reports WSAEMSGSIZE. In either case an oversized datagram is consumed, the operation returns InvalidData and the App discards the slot contents. The portable buffered constructors remain available. The tests queue multiple packets before receiving, check exact and zero-byte capacities, and cancel a pending receive on IPv4 and IPv6.
+
+Linux direct receive waits for readable data or a pending socket error. It yields before touching the buffer if the Tokio task has exhausted its cooperative budget. Native Linux regressions cover a connected UDP error followed by a valid datagram on the same socket, plus cancellation with a datagram already queued.
 
 ## Budget and trade-off
 
@@ -11,3 +13,5 @@ Profiler-off comparisons used four alternating pairs per operating system, body 
 In the first Windows 800/s, 4 KiB unprotected cohort the direct server used more CPU in all four pairs. Six longer, order-reversed pairs used 6,400 verified reads/window. Direct CPU was higher in three and lower in three. Median paired changes were -1.5% in server CPU, +0.3% in process cycles and +1.5% in p99 at the same throughput. The early CPU penalty did not repeat. The option earns a memory saving. There is no default transport change or general speed claim.
 
 The [per-window results](DIRECT-TOKIO-20261129.json.gz) include server and client CPU, per-process RSS, separate inline budgets, p50, p99, verified rate and executable identities. The test fixture changed the server's receive constructor and reported its actual scratch size. It kept datagram capacities, traffic shape, security, server behavior and client binary fixed.
+
+The Linux receipts identify the measured adapter source, which had SHA-256 `90dc6aed4d7124cc2c6b5bf3fcbcce8134f19b8a2ab468b4dd36efea4a5fa1c1`. Its receive implementation matched commit `f46d9b2`, which revised the rustdoc. These timings precede the subsequent Linux connected-socket error readiness fix. The Windows receipts identify the executable by hash.
