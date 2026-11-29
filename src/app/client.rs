@@ -242,17 +242,22 @@ pub const RESPONSE_OPTION_BYTES: usize = 512;
 pub const OBSERVE_REQUEST_BYTES: usize = 512;
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct ReplyMeta {
+pub(super) struct ReplyHeader {
     received_at_ms: u64,
-    header: [u8; RESPONSE_OPTION_BYTES],
-    header_len: u16,
+    bytes: [u8; RESPONSE_OPTION_BYTES],
+    len: u16,
     peer: Endpoint,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ReplyMeta {
+    header: ReplyHeader,
     payload: [u8; INLINE_PAYLOAD],
     payload_len: u16,
     payload_src_len: u16,
 }
 
-impl ReplyMeta {
+impl ReplyHeader {
     pub(super) const fn peer(&self) -> Endpoint {
         self.peer
     }
@@ -265,8 +270,7 @@ impl ReplyMeta {
     // and copied payload bookkeeping are not representation-header identity.
     pub(super) fn same_header(&self, other: &Self) -> bool {
         self.peer == other.peer
-            && self.header[..usize::from(self.header_len)]
-                == other.header[..usize::from(other.header_len)]
+            && self.bytes[..usize::from(self.len)] == other.bytes[..usize::from(other.len)]
     }
 
     // The caller builds this header from bounded Response fields. Encode into
@@ -278,37 +282,28 @@ impl ReplyMeta {
     ) -> Result<Self, EncodeError> {
         let mut reply = Self {
             received_at_ms: now_ms,
-            header: [0; RESPONSE_OPTION_BYTES],
-            header_len: 0,
+            bytes: [0; RESPONSE_OPTION_BYTES],
+            len: 0,
             peer,
-            payload: [0; INLINE_PAYLOAD],
-            payload_len: 0,
-            payload_src_len: 0,
         };
-        reply.header_len = crate::message::encode(header, &mut reply.header)? as u16;
+        reply.len = crate::message::encode(header, &mut reply.bytes)? as u16;
         Ok(reply)
     }
 
-    #[cfg(test)]
-    pub(super) fn from_parsed(
-        parsed: &ParsedMessage<'_, impl OwnedToken>,
-        peer: Endpoint,
-        received_at_ms: u64,
-    ) -> Result<Self, CallFailure> {
-        Ok(
-            ReplyCapture::checked(parsed, peer, received_at_ms, &ResponseOptions::read(parsed))?
-                .retain(),
-        )
+    pub(super) fn response<K: OwnedToken>(&self) -> Response<'_, K> {
+        self.with_payload(&[], 0)
     }
 
-    pub(super) fn response<K: OwnedToken>(&self) -> Response<'_, K> {
+    fn with_payload<'a, K: OwnedToken>(
+        &'a self,
+        payload: &'a [u8],
+        src_len: u16,
+    ) -> Response<'a, K> {
         // The stored header was produced by the encoder and is immutable.
-        let parsed =
-            ParsedMessage::<K>::from_retained_header(&self.header[..usize::from(self.header_len)])
-                .expect("encoded response header");
+        let parsed = ParsedMessage::<K>::from_retained_header(&self.bytes[..usize::from(self.len)])
+            .expect("encoded response header");
         let mut response =
-            Response::from_client(parsed, self, &self.payload[..usize::from(self.payload_len)])
-                .with_payload_src_len(self.payload_src_len);
+            Response::from_client(parsed, self, payload).with_payload_src_len(src_len);
         use crate::message::OptionNumber as N;
         // Wire options are ordered. Singleton accessors use the first value,
         // including an invalid first value; Location options preserve repeats.
@@ -355,6 +350,27 @@ impl ReplyMeta {
             }
         }
         response
+    }
+}
+
+impl ReplyMeta {
+    #[cfg(test)]
+    pub(super) fn from_parsed(
+        parsed: &ParsedMessage<'_, impl OwnedToken>,
+        peer: Endpoint,
+        received_at_ms: u64,
+    ) -> Result<Self, CallFailure> {
+        Ok(
+            ReplyCapture::checked(parsed, peer, received_at_ms, &ResponseOptions::read(parsed))?
+                .retain(),
+        )
+    }
+
+    pub(super) fn response<K: OwnedToken>(&self) -> Response<'_, K> {
+        self.header.with_payload(
+            &self.payload[..usize::from(self.payload_len)],
+            self.payload_src_len,
+        )
     }
 }
 
@@ -478,10 +494,12 @@ impl<'a, 'wire, K: OwnedToken> ReplyCapture<'a, 'wire, K> {
         let mut payload = [0u8; INLINE_PAYLOAD];
         payload[..n].copy_from_slice(&src[..n]);
         ReplyMeta {
-            received_at_ms: self.received_at_ms,
-            header,
-            header_len: self.header_len,
-            peer: self.peer,
+            header: ReplyHeader {
+                received_at_ms: self.received_at_ms,
+                bytes: header,
+                len: self.header_len,
+                peer: self.peer,
+            },
             payload,
             payload_len: n as u16,
             payload_src_len: u16::try_from(src.len()).unwrap_or(u16::MAX),
@@ -516,7 +534,7 @@ impl ReplyStorage {
             Self::Assembled(id) => engine.rx_body_payload(id),
             Self::Datagram(id) => {
                 // The inbox owns the exact admitted datagram until collection.
-                let start = usize::from(meta.header_len) + usize::from(meta.payload_src_len != 0);
+                let start = usize::from(meta.header.len) + usize::from(meta.payload_src_len != 0);
                 engine
                     .storage()
                     .rx_payload(id)
@@ -547,17 +565,19 @@ impl ReplyStorage {
     }
 }
 
+type ReplyResult = Result<ReplyMeta, CallFailure>;
+
 /// Bounded completed-reply table. The small owner rows alone govern occupancy.
 /// A collected response borrows metadata in place after its owner is removed.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ClientInbox<const CALLS: usize, K: OwnedToken = Token> {
     rows: [Option<InboxRow<K>>; CALLS],
-    replies: [Option<Result<ReplyMeta, CallFailure>>; CALLS],
+    replies: [Option<ReplyResult>; CALLS],
 }
 
 struct InboxSlot<'a, K: OwnedToken> {
     row: &'a mut Option<InboxRow<K>>,
-    reply: &'a mut Option<Result<ReplyMeta, CallFailure>>,
+    reply: &'a mut Option<ReplyResult>,
 }
 
 impl<const CALLS: usize, K: OwnedToken> ClientInbox<CALLS, K> {
@@ -600,7 +620,7 @@ impl<const CALLS: usize, K: OwnedToken> ClientInbox<CALLS, K> {
         })
     }
 
-    fn reply_at(&self, index: usize) -> &Result<ReplyMeta, CallFailure> {
+    fn reply_at(&self, index: usize) -> &ReplyResult {
         self.replies[index].as_ref().expect("occupied reply")
     }
 
@@ -4362,7 +4382,7 @@ fn finish_assembled<Mem, const CALLS: usize, const REQUESTS: usize>(
 fn replace_reply<Mem: Storage + BodySlots + DatagramSlots>(
     engine: &mut Engine<Mem>,
     slot: InboxSlot<'_, Mem::Token>,
-    next: Option<(InboxRow<Mem::Token>, Result<ReplyMeta, CallFailure>)>,
+    next: Option<(InboxRow<Mem::Token>, ReplyResult)>,
 ) {
     if let Some(previous) = slot.row.as_ref() {
         if let Some(rx) = previous.storage.datagram() {
@@ -4406,6 +4426,7 @@ fn store_block_reply<Mem: Storage + BodySlots + DatagramSlots>(
                 .expect("occupied reply")
                 .as_ref()
                 .expect("partial reply metadata")
+                .header
                 .received_at_ms,
         ));
     }
@@ -5962,6 +5983,51 @@ mod reservation_tests {
         let entry = engine.record_request(tx, peer).unwrap().unwrap();
         let reserved = engine.reserve_pending_con(tx, peer, mid).unwrap();
         (engine, reserved, entry)
+    }
+
+    #[test]
+    fn collection_borrows_inline_bytes_and_releases_the_row_for_reuse() {
+        let (mut engine, _, entry) = reserved_request();
+        let peer = entry.endpoint();
+        let call = |token| Call::new(Token::new(&[token]).unwrap(), peer);
+        let mut inbox = ClientInbox::<2>::new();
+        let put =
+            |inbox: &mut ClientInbox<2>, engine: &mut Engine<Memory<profiles::Default>>, token| {
+                let wire = [0x60, 69, 0, 1, 0xff, token];
+                let parsed = crate::message::decode(&wire).unwrap();
+                let reply = ReplyMeta::from_parsed(&parsed, peer, 1).unwrap();
+                let call = call(token);
+                replace_reply(
+                    engine,
+                    inbox.slot_for(call).unwrap(),
+                    Some((
+                        InboxRow {
+                            call,
+                            storage: ReplyStorage::Inline,
+                        },
+                        Ok(reply),
+                    )),
+                );
+            };
+        put(&mut inbox, &mut engine, 1);
+        put(&mut inbox, &mut engine, 2);
+        assert!(inbox.slot_for(call(3)).is_none());
+        let address = inbox.reply_at(0).as_ref().unwrap().payload.as_ptr();
+        let (reply, body, datagram) = inbox.take_at(0);
+        assert_eq!((body, datagram), (None, None));
+        let reply = reply.unwrap();
+        assert_eq!(reply.payload(), &[1]);
+        assert_eq!(reply.payload().as_ptr(), address);
+        assert!(!inbox.contains(call(1)));
+        assert_eq!(inbox.usage(), (1, 1));
+        // Updating the later owner must leave the newly freed row available.
+        put(&mut inbox, &mut engine, 2);
+        put(&mut inbox, &mut engine, 3);
+        assert_eq!(inbox.completed_index(call(2)), Some(1));
+        assert_eq!(inbox.take_at(0).0.unwrap().payload(), &[3]);
+        assert_eq!(inbox.take_at(1).0.unwrap().payload(), &[2]);
+        assert_eq!(inbox.usage(), (0, 0));
+        assert_eq!(core::mem::size_of::<ClientInbox<0>>(), 0);
     }
 
     #[test]
