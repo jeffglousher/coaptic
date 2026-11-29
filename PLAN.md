@@ -1,11 +1,27 @@
 # Project plan
 
-Updated 2026-11-29 UTC after the Call ownership and native transport review.
+Updated 2026-11-29 UTC after the separate Block2 and retained Call memory review.
 Current effort: **performance**, with reliability as an acceptance condition.
 This is the current status and work order. Detailed results live in linked
 [evidence and history](architecture/requirements/PROJECT-HISTORY-20261117.md).
 
 ## Current position
+
+At `4ebed6e`, separate replies honor the requested byte range even when
+the full representation fits a datagram. Deferred snapshots survive a
+range miss and their original expiry still applies. Retaining one copy of
+URI queries saves 280 bytes per configured native Call and 264 bytes per
+Call on the ESP32-S3 ABI. Both native hosts sustained 800 verified reads/s.
+On Windows the corrected server outperformed stock libcoap at capacity in
+all four workloads with a fixed client. The C server still used less CPU on
+small unprotected reads. Two six-order Linux controls resolved an apparent
+4 KiB regression. [Measurements and controls](architecture/requirements/BLOCK-RANGES-AND-CALL-MEMORY-20261129.md)
+
+The active work follows transient packet ownership, repeated Call admission
+searches and query copies during initial encoding. Compare their operation
+counts and end-to-end cost with the same server and client builds. The next
+physical ESP32-S3 CPU measurement requires a reachable board. Host traces
+and target layouts do not establish on-device timing.
 
 Adversarial review found that revoking a managed OSCORE association could
 admit a new Call while an earlier terminal result still occupied its inbox
@@ -525,8 +541,9 @@ for actual stop or transfer conditions.
   backup-owner recovery requires the operator's deferred credential touch.
 - [#341](https://github.com/jeffglousher/coaptic/issues/341): reverse MCU-to-host LAN
   cells require scoped inbound UDP access. Host-to-MCU proof does not complete them.
-- [#650](https://github.com/jeffglousher/coaptic/issues/650): CPU reduction and the
-  broader peer-speed objective remain open. No new candidate qualified in the last batch.
+- [#650](https://github.com/jeffglousher/coaptic/issues/650) tracks the open CPU
+  targets and the peer comparison. The latest Call storage change reduces memory
+  on both ABIs. The small unprotected Windows read still costs less server CPU in C.
 - [#647](https://github.com/jeffglousher/coaptic/issues/647): volatile plaintext and
   zeroization policy is future hardening research, not an established remote defect.
 - Runtime adapter development is complete for the preceding optimization batch.
