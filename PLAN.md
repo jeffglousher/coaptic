@@ -1,6 +1,6 @@
 # Project plan
 
-Updated 2026-11-29 UTC after the separate Block2 and retained Call memory review.
+Updated 2026-11-29 UTC after tracing separate responses on Windows.
 Current effort: **performance**, with reliability as an acceptance condition.
 This is the current status and work order. Detailed results live in linked
 [evidence and history](architecture/requirements/PROJECT-HISTORY-20261117.md).
@@ -17,11 +17,23 @@ all four workloads with a fixed client. The C server still used less CPU on
 small unprotected reads. Two six-order Linux controls resolved an apparent
 4 KiB regression. [Measurements and controls](architecture/requirements/BLOCK-RANGES-AND-CALL-MEMORY-20261129.md)
 
-The active work follows transient packet ownership, repeated Call admission
-searches and query copies during initial encoding. Compare their operation
-counts and end-to-end cost with the same server and client builds. The next
-physical ESP32-S3 CPU measurement requires a reachable board. Host traces
-and target layouts do not establish on-device timing.
+Against the original project baseline `b8f44fa`, the `4ebed6e` Windows
+capacity comparison saved 9.4% and 6.1% server CPU per read at 64 bytes
+and 4 KiB unprotected. Established OSCORE used 3.2% more at 64 bytes
+and saved 7.2% at 4 KiB. The 50% target remains open for each mode.
+
+The Windows worker spent about 20,600 cycles sending the empty ACK and
+16,400 sending the separate data response for a small unprotected read.
+The bounded release probe found eight attempts to release an already free
+slot in the async deferred/Block2 tests. The single-owner path removed all
+eight. Call admission scan fusion and query builder changes gave mixed or
+adverse end-to-end results. [Worker profile and controls](architecture/requirements/PACKET-OWNERSHIP-AND-CPU-20261129.md)
+
+The current batch measures Call path storage, borrowed response transfer
+metadata, and redundant pending-CON reads. Qualify each against its own
+source-matched control at fixed capacity, including multi-segment requests
+with repeated queries and unrelated occupied body slots. The next physical
+ESP32-S3 CPU comparison requires the board on a recorded interface.
 
 Adversarial review found that revoking a managed OSCORE association could
 admit a new Call while an earlier terminal result still occupied its inbox
@@ -39,7 +51,7 @@ show where the small unprotected read still costs more than libcoap. On Linux,
 fixing both peers to distinct cores narrowed the paced server CPU difference
 from 21.9 to 1.6 µs/read. On Windows the difference persisted. A proposed
 duplicate-expiry shortcut lost its apparent blockwise gain against an identical
-binary control. The latest Windows core used less server CPU in all 24 capacity
+binary control. The earlier Windows core used less server CPU in all 24 capacity
 pairs against b8f44fa. Median paired savings were 9.4% and 7.4% for small and
 blockwise unprotected reads, and 8.9% and 5.6% with established OSCORE. Both
 50% targets remain open. The next device measurement needs the
