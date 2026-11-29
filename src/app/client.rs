@@ -3367,13 +3367,48 @@ mod async_request_tests {
                 EncodeError::OptionValueTooLong
             )))
         ));
-        assert!(matches!(
-            app.get(LONG_PATH)
-                .to(PEER)
-                .custom_options(&custom)
-                .prepare(0, None),
-            Err(Error::CustomRequestTooLarge)
-        ));
+        for (fetch, observe, with_custom) in [
+            (false, false, true),
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (true, false, true),
+            (true, true, true),
+        ] {
+            for last_query in ["x", "xx"] {
+                let request = if fetch {
+                    app.fetch(LONG_PATH)
+                        .content_format(ContentFormat::OCTET_STREAM)
+                } else {
+                    app.get(LONG_PATH)
+                };
+                let mut request = request.to(PEER).query(query).query(last_query);
+                if observe {
+                    request = request.observe();
+                }
+                if with_custom {
+                    request = request.custom_options(&custom);
+                }
+                let error = match request.prepare(0, None) {
+                    Err(error) => error,
+                    Ok(_) => panic!("canonical request exceeds its capacity"),
+                };
+                if last_query == "xx" {
+                    assert!(matches!(
+                        error,
+                        Error::Message(SlotMessageError::Encode(EncodeError::OptionValueTooLong))
+                    ));
+                } else if with_custom {
+                    assert!(matches!(error, Error::CustomRequestTooLarge));
+                } else if observe {
+                    assert!(matches!(error, Error::ObserveRequestTooLarge));
+                } else {
+                    assert!(matches!(error, Error::FetchRequestTooLarge));
+                }
+            }
+        }
+        assert_eq!(state.entered.get(), 0);
+        assert_eq!(app.engine.tx_occupied(), 0);
     }
 
     #[test]

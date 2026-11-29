@@ -1,10 +1,10 @@
 //! Deferred Observe retains a bounded large initial snapshot without redispatch.
-use coaptic::app::AppStorage;
+use coaptic::app::{AppAssembled, AppStorage, AppWake};
 use coaptic::message::ContentFormat;
 use coaptic::message::decode;
 use coaptic::message::{BlockValue, Message, MessageId, Opt, Token, Type, encode};
 use coaptic::resources::Resources;
-use coaptic::storage::DatagramIo;
+use coaptic::storage::{DatagramIo, MemoryLayout};
 use coaptic::{App, Code, Endpoint, Response};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -64,17 +64,24 @@ coaptic::memory_profile! {
         dedup: 16, observe: 1,
     }
 }
+coaptic::memory_profile! {
+    WidePackets {
+        rx_datagram: (4, 256), tx_datagram: (4, 1280),
+        rx_body: (1, 1024), tx_body: (1, 1024),
+        dedup: 16, observe: 1,
+    }
+}
 const PEER: Endpoint = Endpoint::v4([192, 0, 2, 2], 5683);
 #[derive(Clone, Copy)]
 struct Frame {
-    bytes: [u8; 256],
+    bytes: [u8; 1280],
     len: usize,
     peer: Endpoint,
 }
 impl Default for Frame {
     fn default() -> Self {
         Self {
-            bytes: [0; 256],
+            bytes: [0; 1280],
             len: 0,
             peer: PEER,
         }
@@ -151,10 +158,14 @@ struct Peer {
     observe: Option<coaptic::oscore::RequestRef>,
 }
 impl Peer {
-    fn new<S: AppStorage<Token = coaptic::message::Token>>(
-        server: &mut Server<S>,
+    fn new<P, S, const BLOCK_WISE: bool, const DEFERRED: usize>(
+        server: &mut App<P, Io, 1, BLOCK_WISE, S, DEFERRED>,
         protected: bool,
-    ) -> Self {
+    ) -> Self
+    where
+        P: MemoryLayout<BLOCK_WISE, Token = Token> + AppAssembled<BLOCK_WISE>,
+        S: AppStorage<Token = Token>,
+    {
         #[cfg(feature = "oscore")]
         {
             let make = |sender, recipient| {
@@ -1545,17 +1556,20 @@ fn separate_response_honors_the_requested_range_even_when_the_whole_body_fits() 
         for asynchronous in [false, true] {
             let mut server = fixed();
             let mut peer = Peer::new(&mut server, protected);
-            for num in 0..=2 {
-                let mid = MessageId::new(10 + num as u16);
-                let selector = BlockValue::new(num, false, 0).unwrap().encode();
-                let request = peer.encode(
-                    &Message::new(Type::Confirmable, Code::GET, mid)
-                        .with_token(key().token())
-                        .with_options(&[Opt::uri_path("obs"), Opt::block2(&selector)]),
+            for (index, (num, body)) in [(0, BODY), (1, BODY), (2, BODY), (1, &[][..])]
+                .into_iter()
+                .enumerate()
+            {
+                let mid = MessageId::new(10 + index as u16);
+                let request = follow(
+                    &mut peer,
+                    mid.get(),
+                    BlockValue::new(num, false, 0).unwrap(),
+                    "obs",
                 );
                 server.transport_mut().incoming = Some(request);
-                let now = u64::from(num) * 5000;
-                let handler = |_: coaptic::Request<'_>, _| response(BODY).etag(b"v1").separate();
+                let now = index as u64 * 5000;
+                let handler = |_: coaptic::Request<'_>, _| response(body).etag(b"v1").separate();
                 if asynchronous {
                     let mut timer = q_observe_con::Timer;
                     without_allocating(|| {
@@ -1591,7 +1605,7 @@ fn separate_response_honors_the_requested_range_even_when_the_whole_body_fits() 
                 let packet = decode(&inner.bytes[..inner.len]).unwrap();
                 assert_eq!(packet.ty(), Type::Confirmable);
                 assert_eq!(packet.token(), key().token());
-                if num < 2 {
+                if num < 2 && !body.is_empty() {
                     assert_eq!(packet.code(), Code::CONTENT);
                     assert_eq!(
                         packet.block2(),
@@ -1612,7 +1626,11 @@ fn separate_response_honors_the_requested_range_even_when_the_whole_body_fits() 
                     .unwrap();
                 let replay = server.transport_mut().take().unwrap();
                 assert_eq!(&replay.bytes[..replay.len], &ack.bytes[..ack.len]);
-                server.poll(now + 3500).unwrap();
+                if asynchronous {
+                    async_retransmit(&mut server, now + 1);
+                } else {
+                    server.poll(now + 3500).unwrap();
+                }
                 let retry = server.transport_mut().take().unwrap();
                 assert_eq!(&retry.bytes[..retry.len], &wire.bytes[..wire.len]);
                 server.transport_mut().incoming =
@@ -1623,6 +1641,46 @@ fn separate_response_honors_the_requested_range_even_when_the_whole_body_fits() 
             }
         }
     }
+}
+
+fn async_retransmit(server: &mut Server, now: u64) {
+    struct DueTimer(u64);
+    impl coaptic::platform::AsyncTimer for DueTimer {
+        async fn wait_until(&mut self, due: u64) {
+            assert_eq!(due, self.0);
+        }
+    }
+
+    let due = server
+        .next_poll_at(now)
+        .expect("CON retransmission deadline");
+    assert!(due > now);
+    without_allocating(|| {
+        let mut pass = core::pin::pin!(async {
+            assert_eq!(
+                server
+                    .wait_async(now, &mut DueTimer(due), core::future::pending())
+                    .await
+                    .unwrap(),
+                AppWake::Deadline
+            );
+            server
+                .progress_with_async(
+                    due,
+                    &mut || Ok::<_, ()>(due),
+                    &mut q_observe_con::Timer,
+                    due + 1000,
+                    |_, _| panic!("retransmission dispatched"),
+                )
+                .await
+                .unwrap();
+        });
+        assert!(
+            pass.as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_ready()
+        );
+    });
 }
 
 #[test]
@@ -1654,6 +1712,121 @@ fn ordinary_separate_block2_without_body_storage_preserves_small_response() {
     assert!(m.observe().is_none());
     assert!(m.block2().is_none());
     assert!(s.transport_mut().take().is_none());
+}
+
+#[test]
+fn ordinary_separate_block2_does_not_require_a_body_slot_for_a_small_datagram() {
+    const SMALL: &[u8] = b"0123456789abcdefsecond block";
+    const WIDE: &[u8] = &{
+        let mut bytes = [b'x'; 1040];
+        bytes[1039] = b'z';
+        bytes
+    };
+    for protected in [false, cfg!(feature = "oscore")] {
+        let mut absent = App::with_resources(Resources::<Buffers>::new().routes::<1>())
+            .allow_unprotected()
+            .deterministic_for_tests()
+            .route("obs", coaptic::get(handler))
+            .bind(Io::default())
+            .unwrap();
+        let peer = Peer::new(&mut absent, protected);
+        assert_separate_ranges(&mut absent, peer, SMALL);
+
+        let mut full = fixed();
+        let peer = Peer::new(&mut full, protected);
+        let held =
+            core::array::from_fn::<_, 2, _>(|_| full.engine_mut().acquire_tx_body().unwrap());
+        assert_separate_ranges(&mut full, peer, SMALL);
+        for slot in held {
+            full.engine_mut().release_tx_body(slot).unwrap();
+        }
+
+        let mut undersized = App::with_resources(
+            Resources::<WidePackets>::new()
+                .routes::<1>()
+                .block_wise::<true>(),
+        )
+        .allow_unprotected()
+        .deterministic_for_tests()
+        .route("obs", coaptic::get(handler))
+        .bind(Io::default())
+        .unwrap();
+        let peer = Peer::new(&mut undersized, protected);
+        assert_separate_ranges(&mut undersized, peer, WIDE);
+    }
+}
+
+fn assert_separate_ranges<P, S, const BLOCK_WISE: bool, const DEFERRED: usize>(
+    server: &mut App<P, Io, 1, BLOCK_WISE, S, DEFERRED>,
+    mut peer: Peer,
+    body: &'static [u8],
+) where
+    P: MemoryLayout<BLOCK_WISE, Token = Token> + AppAssembled<BLOCK_WISE>,
+    S: AppStorage<Token = Token>,
+{
+    for (index, offset) in [0, body.len().div_ceil(16).saturating_sub(1) * 16]
+        .into_iter()
+        .enumerate()
+    {
+        let num = (offset / 16) as u32;
+        let end = (offset + 16).min(body.len());
+        let requested = BlockValue::new(num, false, 0).unwrap();
+        server.transport_mut().incoming =
+            Some(follow(&mut peer, 40 + index as u16, requested, "obs"));
+        let now = index as u64 * 10;
+        without_allocating(|| server.poll_with(now, |_, _| response(body).separate())).unwrap();
+        let ack = server.transport_mut().take().unwrap();
+        assert!(decode(&ack.bytes[..ack.len]).unwrap().is_empty_ack());
+        let frame = peer.open(server.transport_mut().take().unwrap());
+        let reply = decode(&frame.bytes[..frame.len]).unwrap();
+        assert_eq!(reply.ty(), Type::Confirmable);
+        assert_eq!(reply.code(), Code::CONTENT);
+        assert_eq!(
+            reply.block2(),
+            Some(BlockValue::new(num, end < body.len(), 0))
+        );
+        assert_eq!(reply.payload(), &body[offset..end]);
+        server.transport_mut().incoming = Some(control(reply.message_id(), Type::Acknowledgement));
+        server.poll(now + 1).unwrap();
+        assert!(server.transport_mut().take().is_none());
+    }
+}
+
+#[test]
+fn udp_classic_block2_rejects_bert_before_dispatch_and_replays_the_refusal() {
+    for protected in [false, cfg!(feature = "oscore")] {
+        let mut server = fixed();
+        let mut peer = Peer::new(&mut server, protected);
+        for num in [0, 1] {
+            let request = follow(
+                &mut peer,
+                50 + num as u16,
+                BlockValue::bert(num, false).unwrap(),
+                "obs",
+            );
+            let now = u64::from(num) * 10;
+            server.transport_mut().incoming = Some(request);
+            server
+                .poll_with(now, |_, _| panic!("UDP BERT reached the handler"))
+                .unwrap();
+            let wire = server.transport_mut().take().unwrap();
+            let frame = peer.open(wire);
+            let reply = decode(&frame.bytes[..frame.len]).unwrap();
+            assert_eq!(reply.ty(), Type::Acknowledgement);
+            assert_eq!(reply.message_id().get(), 50 + num as u16);
+            assert_eq!(reply.code(), Code::BAD_REQUEST);
+            assert!(reply.block2().is_none());
+            server.transport_mut().incoming = Some(request);
+            server
+                .poll_with(now + 1, |_, _| {
+                    panic!("duplicate UDP BERT reached the handler")
+                })
+                .unwrap();
+            let replay = server.transport_mut().take().unwrap();
+            assert_eq!(&replay.bytes[..replay.len], &wire.bytes[..wire.len]);
+            assert!(server.transport_mut().take().is_none());
+        }
+    }
 }
 
 #[test]
@@ -1718,6 +1891,103 @@ fn deferred_separate_range_survives_body_refusal_and_reuses_the_snapshot() {
             .expect("final block released its snapshot");
         server.engine_mut().release_tx_body(reclaimed).unwrap();
         server.engine_mut().release_tx_body(other).unwrap();
+    }
+}
+
+#[test]
+fn deferred_classic_tail_and_gap_keep_the_snapshot_until_a_final_followup_or_expiry() {
+    const BODY: &[u8] = b"0123456789abcdefsecond block";
+    const LIFETIME: u64 = 20;
+    for protected in [false, cfg!(feature = "oscore")] {
+        for initial_num in [1, 2] {
+            for expire in [false, true] {
+                let mut server = fixed_lifetime(LIFETIME);
+                let mut peer = Peer::new(&mut server, protected);
+                let mut request = |mid, num| {
+                    follow(
+                        &mut peer,
+                        mid,
+                        BlockValue::new(num, false, 0).unwrap(),
+                        "obs",
+                    )
+                };
+                server.transport_mut().incoming = Some(request(20, initial_num));
+                let mut handle = None;
+                server
+                    .poll_with(0, |_, pending| {
+                        handle = pending;
+                        Response::deferred()
+                    })
+                    .unwrap();
+                let handle = handle.unwrap();
+                let ack = server.transport_mut().take().unwrap();
+                assert!(decode(&ack.bytes[..ack.len]).unwrap().is_empty_ack());
+                let reply = || response(BODY).etag(b"v1");
+                server.complete(handle, reply(), 1).unwrap();
+                let frame = peer.open(server.transport_mut().take().unwrap());
+                let packet = decode(&frame.bytes[..frame.len]).unwrap();
+                assert_eq!(packet.ty(), Type::Confirmable);
+                if initial_num == 1 {
+                    assert_eq!(packet.code(), Code::CONTENT);
+                    assert_eq!(packet.block2(), Some(BlockValue::new(1, false, 0)));
+                    assert_eq!(packet.payload(), &BODY[16..]);
+                } else {
+                    assert_eq!(packet.code(), Code::BAD_REQUEST);
+                    assert!(packet.block2().is_none());
+                }
+                assert!(matches!(
+                    server.complete(handle, reply(), 2),
+                    Err(coaptic::app::Error::DeferredUnknown)
+                ));
+                let snapshot = body(&mut server).expect("completed reply owns its snapshot");
+                server.transport_mut().incoming =
+                    Some(control(packet.message_id(), Type::Acknowledgement));
+                server.poll(2).unwrap();
+
+                for (mid, num) in [(21, 3), (22, 0)] {
+                    server.transport_mut().incoming = Some(follow(
+                        &mut peer,
+                        mid,
+                        BlockValue::new(num, false, 0).unwrap(),
+                        "obs",
+                    ));
+                    server
+                        .poll_with(u64::from(mid - 18), |_, _| panic!("follow-up redispatched"))
+                        .unwrap();
+                    let frame = peer.open(server.transport_mut().take().unwrap());
+                    let packet = decode(&frame.bytes[..frame.len]).unwrap();
+                    if num == 0 {
+                        assert_eq!(packet.code(), Code::CONTENT);
+                        assert_eq!(packet.block2(), Some(BlockValue::new(0, true, 0)));
+                        assert_eq!(packet.payload(), &BODY[..16]);
+                    } else {
+                        assert_eq!(packet.code(), Code::BAD_REQUEST);
+                        assert!(packet.block2().is_none());
+                    }
+                    assert_eq!(body(&mut server), Some(snapshot));
+                }
+                if expire {
+                    server.poll(LIFETIME).unwrap();
+                } else {
+                    server.transport_mut().incoming = Some(follow(
+                        &mut peer,
+                        23,
+                        BlockValue::new(1, false, 0).unwrap(),
+                        "obs",
+                    ));
+                    server
+                        .poll_with(5, |_, _| panic!("final follow-up redispatched"))
+                        .unwrap();
+                    let frame = peer.open(server.transport_mut().take().unwrap());
+                    let packet = decode(&frame.bytes[..frame.len]).unwrap();
+                    assert_eq!(packet.code(), Code::CONTENT);
+                    assert_eq!(packet.block2(), Some(BlockValue::new(1, false, 0)));
+                    assert_eq!(packet.payload(), &BODY[16..]);
+                }
+                assert!(body(&mut server).is_none());
+                assert!(server.transport_mut().take().is_none());
+            }
+        }
     }
 }
 

@@ -2417,7 +2417,10 @@ where
     /// copied into bounded TX body storage. Success retires the handle, retaining
     /// any pending CON retransmissions in App. A large response retains bounded
     /// header metadata and its TX-body snapshot until matching Block2 follow-ups
-    /// finish or the original deferred deadline expires. Matching method/path/
+    /// finish or the original deferred deadline expires. A first nonzero classic
+    /// selector can address the tail or miss the representation. Its snapshot
+    /// remains available until a matching final block is sent or the deadline expires.
+    /// Matching method/path/
     /// queries/selection never dispatch domain work again. FETCH selection includes
     /// the original request ETag options; changing, adding or omitting a validator
     /// cannot select the retained snapshot. An admitted Q-Block2 selector list retains
@@ -3900,7 +3903,12 @@ where
     // Reject before admission/dispatch, preserving any existing partial body.
     // FETCH likewise requires Content-Format even for an empty selection
     // (RFC 8132 section 2.3.1). These remain later 4.00 decisions, not 4.02.
-    if options.missing_q1_metadata || options.missing_fetch_format || !options.valid_q_selections {
+    if options.missing_q1_metadata
+        || options.missing_fetch_format
+        || !options.valid_q_selections
+        || block2.is_some_and(BlockValue::is_bert)
+        || options.block1.is_some_and(BlockValue::is_bert)
+    {
         let outcome = send_response(
             engine,
             io,
@@ -5671,6 +5679,7 @@ where
     }
 
     let mid = ids.next_for(engine, io, now_ms)?;
+    let pending = (ty == Type::Confirmable).then_some((now_ms, mid, ids.jitter()));
     // A separate response can fit the TX datagram and still exceed the client's
     // block size. A nonzero NUM always selects a range, even for a short body.
     if meta.block2.is_some_and(|block| {
@@ -5680,12 +5689,24 @@ where
     }) && response.code().is_success()
         && response.code() != Code::VALID
     {
+        let meta = SendResponse { mid, ..meta };
+        // An ordinary datagram-sized representation has no snapshot owner.
+        // Encode just this range, even when the application has no body pool.
+        if !acknowledged
+            && response.observe_seq().is_none()
+            && !response.fresh_piv()
+            && response.payload().len() <= engine.capacities().tx_datagram_bytes
+        {
+            let (tx, _) =
+                encode_classic_slice::<S, T, REQUESTS>(engine, &meta, response, ty, oscore_ctx)?;
+            return finish_send(engine, io, tx, meta.dest, pending);
+        }
         return start_outgoing(
             engine,
             io,
             ids,
             now_ms,
-            SendResponse { mid, ..meta },
+            meta,
             response,
             ty,
             key,
@@ -5695,8 +5716,6 @@ where
             None,
         );
     }
-    let pending = (ty == Type::Confirmable).then_some((now_ms, mid, ids.jitter()));
-
     let Some(tx) = acquire_tx_or_evict(engine) else {
         return Err(Error::Saturated);
     };
@@ -6487,6 +6506,20 @@ where
         .acquire_tx_body()
         .ok_or(Error::Block(BlockTransferError::Saturated))?;
     let _ = engine.release_tx_body(body);
+    encode_classic_slice::<S, T, REQUESTS>(engine, meta, response, ty, oscore_ctx)
+}
+
+fn encode_classic_slice<S, T, const REQUESTS: usize>(
+    engine: &mut Engine<S>,
+    meta: &SendResponse<'_, S::Token>,
+    response: &Response<'_, S::Token>,
+    ty: Type,
+    oscore_ctx: &mut oscore::Field<REQUESTS, S::Token>,
+) -> Result<(SlotId, bool), Error<T::Error>>
+where
+    S: Storage + DatagramSlots + DedupSlots,
+    T: crate::storage::DatagramTransport,
+{
     let requested = meta.block2.unwrap_or(
         BlockValue::new(0, false, BlockValue::SZX_MAX)
             .map_err(BlockTransferError::from)
@@ -6753,11 +6786,16 @@ where
     S: Storage + DatagramSlots + PendingCons + BodySlots + DedupSlots,
     T: DatagramIo,
 {
-    let (tx, issued) =
-        encode_classic::<S, T, REQUESTS>(engine, meta, response, ty, mid, id, oscore_ctx)?;
-    let Some(issued) = issued else {
-        return finish_send(engine, io, tx, meta.dest, pending);
-    };
+    let (tx, issued) = encode_classic::<S, T, REQUESTS>(
+        engine,
+        meta,
+        response,
+        ty,
+        mid,
+        id,
+        retain_incomplete,
+        oscore_ctx,
+    )?;
     let keep = if let Some((now_ms, closed)) = replay.filter(|_| ty == Type::Acknowledgement) {
         remember_tx_reply(
             engine,
@@ -6772,13 +6810,20 @@ where
     } else {
         KeepTx::No
     };
-    let cached = engine
-        .lookup_dedup(DedupKey::new(mid, meta.dest))
-        .and_then(|row| engine.dedup_entry(row))
-        .is_some_and(|row| row.tx_pin() == Some(tx) || row.replay().is_some());
+    // A deferred completion starting in the middle serves a random-access
+    // request. Keep its snapshot for matching follow-ups until their last block.
+    let final_block = issued.is_some_and(OutgoingBlock::complete)
+        && !(response.fresh_piv()
+            && response.observe_seq().is_none()
+            && meta.block2.is_some_and(|block| block.num() != 0));
+    let released = final_block
+        && engine
+            .lookup_dedup(DedupKey::new(mid, meta.dest))
+            .and_then(|row| engine.dedup_entry_ref(row))
+            .is_some_and(|row| row.tx_pin() == Some(tx) || row.replay().is_some());
     // Once the final reply is retained, retry uses those exact wire bytes and
     // bypasses this body path. Reclaim now even if the first send fails.
-    if issued.complete() && cached {
+    if released {
         let _ = engine.release_tx_body(id);
     }
     match keep {
@@ -6788,7 +6833,7 @@ where
     // Ordinary classic requests reconstruct independent snapshots. Observe
     // snapshots survive every incomplete follow-up, whose response correctly
     // omits Observe, until the last block is sent or lifecycle cleanup runs.
-    if issued.complete() || !retain_incomplete {
+    if !released && (final_block || (issued.is_some() && !retain_incomplete)) {
         let _ = engine.release_tx_body(id);
     }
     Ok(())
@@ -6803,6 +6848,7 @@ fn encode_classic<S, T, const REQUESTS: usize>(
     ty: Type,
     mid: MessageId,
     id: SlotId,
+    retain_on_gap: bool,
     oscore_ctx: &mut oscore::Field<REQUESTS, S::Token>,
 ) -> Result<(SlotId, Option<OutgoingBlock>), Error<T::Error>>
 where
@@ -6816,9 +6862,14 @@ where
     let issued = match range {
         Ok(issued) => issued,
         Err(BlockTransferError::Gap) => {
-            let _ = engine.release_tx_body(id);
+            if !retain_on_gap {
+                let _ = engine.release_tx_body(id);
+            }
             let tx = admission::ordinary_tx(engine).ok_or(Error::Saturated)?;
-            let error = Response::bad_request();
+            let mut error = Response::bad_request();
+            if response.fresh_piv() {
+                error = error.with_fresh_piv();
+            }
             if let Err(e) = encode_response(
                 engine,
                 meta.dest,
