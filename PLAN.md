@@ -7,6 +7,11 @@ This is the current status and work order. Detailed results live in linked
 
 ## Current position
 
+The [opt-in Tokio direct receive](architecture/requirements/DIRECT-TOKIO-20261129.md)
+saves 2,056 inline bytes on both native targets with 2,048-byte RX slots.
+Throughput and CPU effects varied across workloads, so portable buffered
+receive remains the default.
+
 The [Call timer comparison](architecture/requirements/CALL-TIMERS-20261129.md)
 found redundant ownership searches on deadlines that could not affect a wake.
 Skipping these searches improved verified 24-Call throughput by 13.6% on

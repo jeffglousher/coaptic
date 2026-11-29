@@ -18,6 +18,14 @@ async fn adopt(socket: tokio::net::UdpSocket) -> std::io::Result<()> {
 }
 ```
 
+On Linux and Windows, `Udp::direct(socket)` receives into the App's RX slot.
+It needs no separate receive buffer. Linux reports the original datagram length
+with MSG_TRUNC, and Windows reports WSAEMSGSIZE on truncation. An oversized
+datagram is consumed and returns InvalidData. Its prefix can occupy the supplied
+buffer, so discard that buffer's contents on error. The App already does this.
+`Udp::new` and `Udp::from_std` provide portable guarded receives and leave the
+destination untouched on an oversized datagram.
+
 Enable the caller's Tokio I/O and time drivers and keep the originating runtime
 alive. `Udp::from_std` can register a standard socket inside an entered runtime;
 it sets nonblocking mode. A runtime without I/O enabled violates that method's
@@ -42,7 +50,7 @@ binding refusal is observable with packet credit available. Both retain one
 4,096-byte body per direction. The tests check that refusal sends no datagram
 and that collecting the matched reply releases request and body ownership.
 Local validation on Windows x86-64 with Rust 1.99.1 and Tokio 1.53.3 covers
-all eight tests and strict all-target Clippy.
+the adapter tests and strict all-target Clippy.
 
 Run `cargo test --locked --manifest-path tools/coaptic-tokio/Cargo.toml` and
 `cargo clippy --locked --manifest-path tools/coaptic-tokio/Cargo.toml --all-targets -- -D warnings`

@@ -125,6 +125,48 @@ fn oversized_packet_refuses_then_exact_capacity_and_empty_packet_recover() {
     });
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn direct_receive_discards_truncation_and_recovers_after_cancellation() {
+    run(async {
+        for host in ["127.0.0.1:0", "[::1]:0"] {
+            let mut receiver = Udp::direct(UdpSocket::bind(host).await.unwrap());
+            let sender = UdpSocket::bind(host).await.unwrap();
+            let address = receiver.socket().local_addr().unwrap();
+            let mut bytes = [0; 4];
+            {
+                let mut receive = pin!(receiver.recv(&mut bytes));
+                poll_fn(|cx| {
+                    assert!(receive.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+            }
+            // Queue the entire burst before reading. A truncation must consume
+            // just that datagram and leave the following packet deliverable.
+            for payload in [&[0x40, 1, 0, 1, 0xff][..], b"full", b"x", b""] {
+                sender.send_to(payload, address).await.unwrap();
+            }
+            assert_eq!(
+                receiver.recv(&mut bytes).await.unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            let peer = sender.local_addr().unwrap().into();
+            assert_eq!(receiver.recv(&mut bytes).await.unwrap(), (4, peer));
+            assert_eq!(&bytes, b"full");
+            assert_eq!(
+                receiver.recv(&mut []).await.unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(receiver.recv(&mut []).await.unwrap(), (0, peer));
+            receiver.send(peer, b"reply").await.unwrap();
+            let mut received = [0; 5];
+            assert_eq!(sender.recv_from(&mut received).await.unwrap(), (5, address));
+            assert_eq!(&received, b"reply");
+        }
+    });
+}
+
 #[test]
 fn oversized_send_refuses_then_reuses_the_bound_socket() {
     run(async {
