@@ -716,7 +716,7 @@ impl RetainedQueries {
 struct ObserveRequest {
     bytes: [u8; OBSERVE_REQUEST_BYTES],
     len: u16,
-    query_count: u8,
+    uri_count: u8,
 }
 
 impl ObserveRequest {
@@ -745,54 +745,79 @@ impl ObserveRequest {
     }
 }
 
-/// Plain requests can have paths larger than the canonical identity capacity.
-/// Requests with an identity already retain their query values in wire order.
+/// Plain requests retain validated static segments, including paths that do not
+/// fit the canonical packet. Both variants preserve ordered URI option values.
 #[derive(Clone, Copy, Debug)]
 #[allow(clippy::large_enum_variant)] // Inline storage belongs to the bounded Call row.
 enum RetainedRequest {
-    Queries(RetainedQueries),
+    Plain {
+        path: Path<'static>,
+        queries: RetainedQueries,
+    },
     Identity(ObserveRequest),
 }
 
 impl RetainedRequest {
     fn identity(&self) -> Option<&ObserveRequest> {
         match self {
-            Self::Queries(_) => None,
+            Self::Plain { .. } => None,
             Self::Identity(identity) => Some(identity),
         }
     }
 
-    fn queries(&self) -> RequestQueries<'_> {
+    fn uri(&self) -> RequestUri<'_> {
         match self {
-            Self::Queries(queries) => RequestQueries::Packed(queries),
-            Self::Identity(identity) => RequestQueries::Encoded(identity),
+            Self::Plain { path, queries } => RequestUri::Plain {
+                path: path.segments(),
+                queries,
+            },
+            Self::Identity(identity) => RequestUri::Encoded(identity),
         }
     }
 }
 
 #[derive(Clone, Copy)]
-enum RequestQueries<'a> {
-    Packed(&'a RetainedQueries),
+enum RequestUri<'a> {
+    Plain {
+        path: &'a [&'a str],
+        queries: &'a RetainedQueries,
+    },
     Encoded(&'a ObserveRequest),
 }
 
-impl<'a> RequestQueries<'a> {
-    fn values(self) -> impl Iterator<Item = &'a [u8]> {
-        use crate::message::OptionNumber;
-        let (packed, encoded) = match self {
-            Self::Packed(queries) => (Some(queries), None),
-            Self::Encoded(identity) => (None, Some(identity)),
+impl<'a> RequestUri<'a> {
+    const EMPTY: Self = Self::Plain {
+        path: &[],
+        queries: &RetainedQueries::EMPTY,
+    };
+
+    fn count(self) -> u8 {
+        match self {
+            Self::Plain { path, queries } => path.len() as u8 + queries.count,
+            Self::Encoded(identity) => identity.uri_count,
+        }
+    }
+
+    fn options(self) -> impl Iterator<Item = Opt<'a>> {
+        use crate::message::OptionNumber as N;
+        let (path, queries, encoded) = match self {
+            Self::Plain { path, queries } => (path, Some(queries), None),
+            Self::Encoded(identity) => (&[][..], None, Some(identity)),
         };
-        packed
-            .into_iter()
-            .flat_map(RetainedQueries::values)
+        path.iter()
+            .map(|segment| Opt::uri_path(segment))
+            .chain(
+                queries
+                    .into_iter()
+                    .flat_map(RetainedQueries::values)
+                    .map(|query| Opt::new(N::URI_QUERY, query)),
+            )
             .chain(encoded.into_iter().flat_map(|identity| {
                 // Canonical wire has a four-byte header and no Token. Stop
-                // after the recorded URI queries, before reaching the payload.
+                // before parsing any bytes when no URI options were encoded.
                 crate::message::Options::new(&identity.wire()[4..])
-                    .filter(|option| option.number() == OptionNumber::URI_QUERY)
-                    .map(|option| option.value())
-                    .take(usize::from(identity.query_count))
+                    .filter(|option| matches!(option.number(), N::URI_PATH | N::URI_QUERY))
+                    .take(usize::from(identity.uri_count))
             }))
     }
 }
@@ -806,7 +831,6 @@ struct LiveCall<K: OwnedToken = Token> {
     if_match: BodyTag,
     if_none_match: bool,
     etag: BodyTag,
-    path: Path<'static>,
     code: Code,
     ty: Type,
     content_format: Option<ContentFormat>,
@@ -955,8 +979,11 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
                 row.backoff_until_ms != 0
                     && row.call.peer == peer
                     && row.code == code
-                    && row.path.segments() == path.segments()
-                    && row.request.queries().values().eq(queries.values())
+                    && row.request.uri().options().eq(RequestUri::Plain {
+                        path: path.segments(),
+                        queries,
+                    }
+                    .options())
             })
             .map(|row| row.backoff_until_ms)
             .max()
@@ -1076,12 +1103,11 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
                 entry.retired
                     && entry.call.peer == row.call.peer
                     && entry.code == row.code
-                    && entry.path.segments() == row.path.segments()
                     && entry
                         .request
-                        .queries()
-                        .values()
-                        .eq(row.request.queries().values())
+                        .uri()
+                        .options()
+                        .eq(row.request.uri().options())
             })
         });
         if let Some(other) = other {
@@ -2084,7 +2110,10 @@ where
             ty: self.ty,
             code: self.code,
             token: S::Token::EMPTY,
-            path: path.segments(),
+            uri: RequestUri::Plain {
+                path: path.segments(),
+                queries: &retained_queries,
+            },
             payload: self.payload,
             custom_options: self.custom_options,
             content_format: self.content_format,
@@ -2095,7 +2124,6 @@ where
             etag: self.etag,
             if_match: self.if_match,
             if_none_match: self.if_none_match,
-            queries: RequestQueries::Packed(&retained_queries),
             q_block1: self.q_block1,
             q_block2: self.q_block2,
             block2: self.block2,
@@ -2108,17 +2136,15 @@ where
             None
         } else {
             Some(
-                request_identity_identity(&spec, retained_queries.count).map_err(|error| {
-                    match error {
-                        EncodeError::BufferTooSmall if !self.custom_options.is_empty() => {
-                            Error::CustomRequestTooLarge
-                        }
-                        EncodeError::BufferTooSmall if observe == OutgoingObserve::Off => {
-                            Error::FetchRequestTooLarge
-                        }
-                        EncodeError::BufferTooSmall => Error::ObserveRequestTooLarge,
-                        other => Error::Message(SlotMessageError::Encode(other)),
+                request_identity_identity(&spec).map_err(|error| match error {
+                    EncodeError::BufferTooSmall if !self.custom_options.is_empty() => {
+                        Error::CustomRequestTooLarge
                     }
+                    EncodeError::BufferTooSmall if observe == OutgoingObserve::Off => {
+                        Error::FetchRequestTooLarge
+                    }
+                    EncodeError::BufferTooSmall => Error::ObserveRequestTooLarge,
+                    other => Error::Message(SlotMessageError::Encode(other)),
                 })?,
             )
         };
@@ -2281,14 +2307,16 @@ where
             call,
             request: match request_identity {
                 Some(identity) => RetainedRequest::Identity(identity),
-                None => RetainedRequest::Queries(retained_queries),
+                None => RetainedRequest::Plain {
+                    path,
+                    queries: retained_queries,
+                },
             },
             accept: self.accept,
             request_tag: self.request_tag,
             if_match,
             if_none_match: self.if_none_match,
             etag,
-            path,
             code: self.code,
             ty: self.ty,
             content_format: self.content_format,
@@ -2370,7 +2398,7 @@ struct ClientSend<'a, K: OwnedToken = Token> {
     ty: Type,
     code: Code,
     token: K,
-    path: &'a [&'a str],
+    uri: RequestUri<'a>,
     payload: &'a [u8],
     custom_options: &'a [Opt<'a>],
     content_format: Option<ContentFormat>,
@@ -2381,7 +2409,6 @@ struct ClientSend<'a, K: OwnedToken = Token> {
     etag: Option<&'a [u8]>,
     if_match: Option<&'a [u8]>,
     if_none_match: bool,
-    queries: RequestQueries<'a>,
     q_block1: bool,
     q_block2: bool,
     block2: Option<BlockValue>,
@@ -2425,17 +2452,11 @@ fn with_client_options<R>(
                 OutgoingObserve::Off => {}
             }
         }
-        for segment in spec.path {
-            push_opt(&mut opts, Opt::uri_path(segment))?;
+        for option in spec.uri.options() {
+            push_opt(&mut opts, option)?;
         }
         if let Some(ref encoded) = cf {
             push_opt(&mut opts, Opt::content_format(encoded))?;
-        }
-        for query in spec.queries.values() {
-            push_opt(
-                &mut opts,
-                Opt::new(crate::message::OptionNumber::URI_QUERY, query),
-            )?;
         }
         if let Some(ref encoded) = acc {
             push_opt(&mut opts, Opt::accept(encoded))?;
@@ -2466,13 +2487,12 @@ fn with_client_options<R>(
 
 fn request_identity_identity(
     spec: &ClientSend<'_, impl OwnedToken>,
-    query_count: u8,
 ) -> Result<ObserveRequest, EncodeError> {
     with_client_options(spec, true, |options| {
         let mut identity = ObserveRequest {
             bytes: [0; OBSERVE_REQUEST_BYTES],
             len: 0,
-            query_count,
+            uri_count: spec.uri.count(),
         };
         let message = Message::new(Type::Confirmable, spec.code, MessageId::new(0))
             .with_options(options)
@@ -3285,7 +3305,7 @@ mod async_request_tests {
     }
 
     #[test]
-    fn retained_request_preserves_query_bounds_and_cooldown_identity() {
+    fn retained_request_preserves_uri_order_and_plain_path_capacity() {
         use crate::message::OptionNumber;
 
         let state = State::default();
@@ -3296,19 +3316,24 @@ mod async_request_tests {
             .unwrap();
         let queries = ["x=1", "", "x=2", "x=1"];
         let custom = [Opt::new(OptionNumber::new(65000), b"private")];
-        let mut builder = app.get("sensor").to(PEER).custom_options(&custom);
+        const TARGET: &str = "sensors/plaza/z";
+        let path = path_from_into(TARGET).unwrap();
+        let mut builder = app.get(TARGET).to(PEER).custom_options(&custom);
         for query in queries {
             builder = builder.query(query);
         }
         let prepared = builder.prepare(0, None).unwrap();
         let (_, mut live) = prepared.live.expect("prepared Call");
         assert!(matches!(live.request, RetainedRequest::Identity(_)));
-        assert!(
-            live.request
-                .queries()
-                .values()
-                .eq(queries.map(str::as_bytes))
-        );
+        assert!(live.request.uri().options().eq([
+            Opt::uri_path("sensors"),
+            Opt::uri_path("plaza"),
+            Opt::uri_path("z"),
+            Opt::new(OptionNumber::URI_QUERY, b"x=1"),
+            Opt::new(OptionNumber::URI_QUERY, b""),
+            Opt::new(OptionNumber::URI_QUERY, b"x=2"),
+            Opt::new(OptionNumber::URI_QUERY, b"x=1"),
+        ]));
         drop(prepared);
 
         live.backoff_until_ms = 1_000;
@@ -3316,12 +3341,11 @@ mod async_request_tests {
         let same = RetainedQueries::new(&queries).unwrap();
         let reordered = RetainedQueries::new(&["", "x=1", "x=2", "x=1"]).unwrap();
         assert_eq!(
-            app.lives.backoff_until(PEER, Code::GET, &live.path, &same),
+            app.lives.backoff_until(PEER, Code::GET, &path, &same),
             Some(1_000)
         );
         assert_eq!(
-            app.lives
-                .backoff_until(PEER, Code::GET, &live.path, &reordered),
+            app.lives.backoff_until(PEER, Code::GET, &path, &reordered),
             None
         );
         app.lives.rows[0] = None;
@@ -3355,8 +3379,16 @@ mod async_request_tests {
             .prepare(0, None)
             .unwrap();
         let (_, live) = prepared.live.expect("prepared Call");
-        assert!(matches!(live.request, RetainedRequest::Queries(_)));
-        assert!(live.request.queries().values().eq([query.as_bytes(), b"x"]));
+        assert!(matches!(live.request, RetainedRequest::Plain { .. }));
+        assert!(
+            live.request
+                .uri()
+                .options()
+                .eq(LONG_PATH.split('/').map(Opt::uri_path).chain([
+                    Opt::new(OptionNumber::URI_QUERY, query.as_bytes()),
+                    Opt::new(OptionNumber::URI_QUERY, b"x"),
+                ]))
+        );
         drop(prepared);
         assert!(matches!(
             app.get(LONG_PATH)
@@ -3410,6 +3442,62 @@ mod async_request_tests {
         }
         assert_eq!(state.entered.get(), 0);
         assert_eq!(app.engine.tx_occupied(), 0);
+    }
+
+    #[test]
+    fn cooldown_coalesces_plain_and_canonical_target_bytes() {
+        use crate::message::OptionNumber;
+
+        let state = State::default();
+        let mut app = App::with_resources(crate::resources::SmallDevice::new())
+            .deterministic_for_tests()
+            .allow_unprotected()
+            .bind(AsyncOnly(&state))
+            .unwrap();
+        let custom = [Opt::new(OptionNumber::new(65000), b"private")];
+        let target = "a/b/c";
+        let canonical = app
+            .get(target)
+            .to(PEER)
+            .query("")
+            .query("x=1")
+            .custom_options(&custom);
+        let prepared = canonical.prepare(0, None).unwrap();
+        let (_, mut canonical) = prepared.live.expect("prepared canonical request");
+        drop(prepared);
+        let prepared = app
+            .get(target)
+            .to(PEER)
+            .query("")
+            .query("x=1")
+            .prepare(0, None)
+            .unwrap();
+        let (_, mut plain) = prepared.live.expect("prepared plain request");
+        drop(prepared);
+
+        assert!(matches!(canonical.request, RetainedRequest::Identity(_)));
+        assert!(matches!(plain.request, RetainedRequest::Plain { .. }));
+        canonical.backoff_until_ms = 1000;
+        plain.backoff_until_ms = 500;
+        plain.retired = true;
+        let mut lives = ClientLives::<2>::new();
+        lives.rows = [Some(canonical), Some(plain)];
+        lives.remove(canonical.call);
+        assert!(lives.rows[0].is_none());
+        let retained = lives.rows[1].expect("merged cooldown");
+        assert!(retained.retired);
+        assert_eq!(retained.backoff_until_ms, 1000);
+        let queries = RetainedQueries::new(&["", "x=1"]).unwrap();
+        let same = path_from_into(target).unwrap();
+        let reordered = path_from_into("b/a/c").unwrap();
+        assert_eq!(
+            lives.backoff_until(PEER, Code::GET, &same, &queries),
+            Some(1000)
+        );
+        assert_eq!(
+            lives.backoff_until(PEER, Code::GET, &reordered, &queries),
+            None
+        );
     }
 
     #[test]
@@ -3577,8 +3665,7 @@ impl<S: super::AppStorage, T: crate::storage::DatagramTransport, const C: usize,
             live.ty,
             live.code,
             self.call.token(),
-            live.path.segments(),
-            live.request.queries(),
+            live.request.uri(),
             live.accept,
             live.content_format,
             live.echo,
@@ -3762,8 +3849,7 @@ where
             spec.ty,
             spec.code,
             spec.token,
-            spec.path,
-            spec.queries,
+            spec.uri,
             spec.accept,
             spec.content_format,
             spec.echo,
@@ -3797,7 +3883,7 @@ where
     Mem: Storage + DatagramSlots + PendingCons + Exchanges + BodySlots,
     T: crate::storage::DatagramTransport,
 {
-    if spec.path.len() > MAX_PATH_SEGMENTS {
+    if matches!(spec.uri, RequestUri::Plain { path, .. } if path.len() > MAX_PATH_SEGMENTS) {
         return Err(Error::Path);
     }
     let mid = ids.next_for(engine, io, now_ms)?;
@@ -3858,8 +3944,7 @@ where
                     spec.ty,
                     spec.code,
                     spec.token,
-                    spec.path,
-                    spec.queries,
+                    spec.uri,
                     spec.accept,
                     spec.payload,
                     spec.request_tag,
@@ -3896,8 +3981,7 @@ fn send_client_block1<Mem, T, const REQUESTS: usize>(
     ty: Type,
     code: Code,
     token: Mem::Token,
-    path: &[&str],
-    queries: RequestQueries<'_>,
+    uri: RequestUri<'_>,
     accept: Option<ContentFormat>,
     payload: &[u8],
     request_tag: BodyTag,
@@ -3926,8 +4010,7 @@ where
         ty,
         code,
         token,
-        path,
-        queries,
+        uri,
         accept,
         payload,
         request_tag,
@@ -3947,7 +4030,7 @@ where
         ty,
         code,
         token,
-        path,
+        uri,
         payload,
         custom_options: &[],
         content_format,
@@ -3958,7 +4041,6 @@ where
         etag,
         if_match,
         if_none_match,
-        queries,
         q_block1,
         q_block2: false,
         block2: None,
@@ -3978,8 +4060,7 @@ fn stage_client_block1<Mem, T, const REQUESTS: usize>(
     ty: Type,
     code: Code,
     token: Mem::Token,
-    path: &[&str],
-    queries: RequestQueries<'_>,
+    uri: RequestUri<'_>,
     accept: Option<ContentFormat>,
     payload: &[u8],
     request_tag: BodyTag,
@@ -4016,8 +4097,7 @@ where
             code,
             mid,
             token,
-            path,
-            queries,
+            uri,
             accept,
             content_format,
             echo,
@@ -4880,20 +4960,15 @@ where
             }
         }
         if let Some(live) = live {
-            for segment in live.path.segments() {
-                push_opt(&mut opts, Opt::uri_path(segment))?;
+            let uri = live.request.uri();
+            if matches!(uri, RequestUri::Plain { .. }) {
+                for option in uri.options() {
+                    push_opt(&mut opts, option)?;
+                }
             }
         }
         if let Some(ref encoded) = cf {
             push_opt(&mut opts, Opt::content_format(encoded))?;
-        }
-        if let Some(RetainedRequest::Queries(queries)) = live.map(|live| &live.request) {
-            for query in queries.values() {
-                push_opt(
-                    &mut opts,
-                    Opt::new(crate::message::OptionNumber::URI_QUERY, query),
-                )?;
-            }
         }
         if let Some(ref encoded) = accept {
             push_opt(&mut opts, Opt::accept(encoded))?;
@@ -4915,8 +4990,11 @@ where
         }
         if let Some(request) = retained_request.as_ref() {
             for option in request.options().filter(|option| {
-                option.number() == crate::message::OptionNumber::URI_QUERY
-                    || !option.number().is_known()
+                matches!(
+                    option.number(),
+                    crate::message::OptionNumber::URI_PATH
+                        | crate::message::OptionNumber::URI_QUERY
+                ) || !option.number().is_known()
             }) {
                 push_opt(&mut opts, option)?;
             }
@@ -4965,8 +5043,7 @@ where
                 ty,
                 code,
                 token,
-                live.path.segments(),
-                live.request.queries(),
+                live.request.uri(),
                 live.accept,
                 retained_request
                     .as_ref()
@@ -5057,8 +5134,7 @@ where
             Type::NonConfirmable,
             live.code,
             parsed.token(),
-            live.path.segments(),
-            live.request.queries(),
+            live.request.uri(),
             live.accept,
             live.content_format,
             live.echo,
@@ -5296,10 +5372,7 @@ where
     let if_match = live.and_then(|live| live.if_match.as_slice());
     let etag = live.and_then(|live| live.etag.as_slice());
     let if_none_match = live.is_some_and(|live| live.if_none_match);
-    let segments: &[&str] = live.map_or(&[], |live| live.path.segments());
-    let queries = live.map_or(RequestQueries::Packed(&RetainedQueries::EMPTY), |live| {
-        live.request.queries()
-    });
+    let uri = live.map_or(RequestUri::EMPTY, |live| live.request.uri());
     let accept = live.and_then(|live| live.accept);
     match transfer.role() {
         BlockRole::OutgoingBlock1 => {
@@ -5314,8 +5387,7 @@ where
                 ty,
                 code,
                 token,
-                segments,
-                queries,
+                uri,
                 accept,
                 content_format,
                 echo,
@@ -5360,8 +5432,7 @@ where
                 ty,
                 code,
                 token,
-                segments,
-                queries,
+                uri,
                 accept,
                 content_format,
                 echo,
@@ -5396,8 +5467,7 @@ fn issue_block1<Mem, T, const REQUESTS: usize>(
     ty: Type,
     code: Code,
     token: Mem::Token,
-    path: &[&str],
-    queries: RequestQueries<'_>,
+    uri: RequestUri<'_>,
     accept: Option<ContentFormat>,
     content_format: Option<ContentFormat>,
     echo: Option<crate::message::Echo>,
@@ -5423,8 +5493,7 @@ where
         ty,
         code,
         token,
-        path,
-        queries,
+        uri,
         accept,
         content_format,
         echo,
@@ -5450,8 +5519,7 @@ fn issue_q_block1_window<Mem, T, const REQUESTS: usize>(
     first_ty: Type,
     code: Code,
     token: Mem::Token,
-    path: &[&str],
-    queries: RequestQueries<'_>,
+    uri: RequestUri<'_>,
     accept: Option<ContentFormat>,
     content_format: Option<ContentFormat>,
     echo: Option<crate::message::Echo>,
@@ -5488,8 +5556,7 @@ where
             ty,
             code,
             token,
-            path,
-            queries,
+            uri,
             accept,
             content_format,
             echo,
@@ -5522,8 +5589,7 @@ fn send_block1_issued<Mem, T, const REQUESTS: usize>(
     ty: Type,
     code: Code,
     token: Mem::Token,
-    path: &[&str],
-    queries: RequestQueries<'_>,
+    uri: RequestUri<'_>,
     accept: Option<ContentFormat>,
     content_format: Option<ContentFormat>,
     echo: Option<crate::message::Echo>,
@@ -5549,8 +5615,7 @@ where
         ty,
         code,
         token,
-        path,
-        queries,
+        uri,
         accept,
         content_format,
         echo,
@@ -5585,8 +5650,7 @@ fn stage_block1_issued<Mem, T, const REQUESTS: usize>(
     ty: Type,
     code: Code,
     token: Mem::Token,
-    path: &[&str],
-    queries: RequestQueries<'_>,
+    uri: RequestUri<'_>,
     accept: Option<ContentFormat>,
     content_format: Option<ContentFormat>,
     echo: Option<crate::message::Echo>,
@@ -5646,8 +5710,7 @@ where
         code,
         mid,
         token,
-        path,
-        queries,
+        uri,
         accept,
         content_format,
         echo,
@@ -5685,8 +5748,7 @@ fn encode_block1_request<Mem, E, const REQUESTS: usize>(
     code: Code,
     mid: MessageId,
     token: Mem::Token,
-    path: &[&str],
-    queries: RequestQueries<'_>,
+    uri: RequestUri<'_>,
     accept: Option<ContentFormat>,
     content_format: Option<ContentFormat>,
     echo: Option<crate::message::Echo>,
@@ -5733,17 +5795,11 @@ where
         if if_none_match && block.num() == 0 {
             push_opt(&mut opts, Opt::if_none_match())?;
         }
-        for segment in path {
-            push_opt(&mut opts, Opt::uri_path(segment))?;
+        for option in uri.options() {
+            push_opt(&mut opts, option)?;
         }
         if let Some(ref encoded) = cf {
             push_opt(&mut opts, Opt::content_format(encoded))?;
-        }
-        for query in queries.values() {
-            push_opt(
-                &mut opts,
-                Opt::new(crate::message::OptionNumber::URI_QUERY, query),
-            )?;
         }
         if let Some(ref encoded) = acc {
             push_opt(&mut opts, Opt::accept(encoded))?;
