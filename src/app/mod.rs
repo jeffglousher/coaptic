@@ -319,7 +319,7 @@ struct DeferredRow<K: OwnedToken = crate::message::Token> {
     deadline_ms: u64,
     selection: DeferredSelection,
     q_selectors: DeferredQSelectors,
-    snapshot: Option<(SlotId, client::ReplyMeta)>,
+    snapshot: Option<(SlotId, client::ReplyHeader)>,
     completed: bool,
     observe: Option<DeferredObserve>,
 }
@@ -479,7 +479,7 @@ fn deferred_reply_metadata<K: OwnedToken>(
     response: &Response<'_, K>,
     meta: SendResponse<'_, K>,
     now_ms: u64,
-) -> Result<client::ReplyMeta, ResponseError> {
+) -> Result<client::ReplyHeader, ResponseError> {
     let mut options = OptionsBuilder::<{ client::RESPONSE_OPTION_COUNT }>::new();
     let cf = response.format().map(ContentFormat::encode);
     let age = response.max_age_secs().map(encode_uint);
@@ -509,7 +509,7 @@ fn deferred_reply_metadata<K: OwnedToken>(
     let message = Message::new(Type::NonConfirmable, response.code(), meta.mid)
         .with_token(meta.token)
         .with_options(options.as_slice());
-    client::ReplyMeta::deferred(&message, meta.dest, now_ms)
+    client::ReplyHeader::deferred(&message, meta.dest, now_ms)
         .map_err(|_| ResponseError::DeferredMetadataBounds)
 }
 
@@ -6887,8 +6887,8 @@ fn complete_deferred_q<S, T, const REQUESTS: usize>(
     meta: SendResponse<'_, S::Token>,
     response: &Response<'_, S::Token>,
     selectors: &DeferredQSelectors,
-    snapshot: &mut Option<(SlotId, client::ReplyMeta)>,
-    metadata: client::ReplyMeta,
+    snapshot: &mut Option<(SlotId, client::ReplyHeader)>,
+    metadata: client::ReplyHeader,
     oscore: &mut oscore::Field<REQUESTS, S::Token>,
     closed: &mut Option<DedupClosed>,
 ) -> Result<(), Error<T::Error>>

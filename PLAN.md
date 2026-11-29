@@ -1,11 +1,18 @@
 # Project plan
 
-Updated 2026-11-28 after bringing up the native Linux comparison target.
+Updated 2026-11-29 UTC after qualifying reply memory on Windows, Linux and the ESP32-S3 ABI.
 Current effort: **performance**, with reliability as an acceptance condition.
 This is the current status and work order. Detailed results live in linked
 [evidence and history](architecture/requirements/PROJECT-HISTORY-20261117.md).
 
 ## Current position
+
+[Reply ownership measurements](architecture/requirements/REPLY-OWNERSHIP-20261129.md)
+show that in-place collection saves 688 bytes in the native benchmark Apps and
+in the one-Call ESP32-S3 layout. The Xtensa App saves another 136 bytes per
+deferred slot. Both native peers sustained 800 reads/s. Linux libcoap still
+used less CPU for the paced small unprotected read, while the combined Coaptic
+build had higher median capacity in all four workloads on each host.
 
 The manual Home Assistant app adds native amd64 Linux to Windows and ESP32-S3.
 Across 262,144 verified Linux reads, Coaptic led all four capacity pairs for

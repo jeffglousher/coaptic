@@ -101,7 +101,7 @@ struct Received<'a, T: OwnedToken> {
     header: crate::message::Header,
     token: T,
     options: &'a [u8],
-    origin: &'a super::client::ReplyMeta,
+    origin: &'a super::client::ReplyHeader,
 }
 
 impl<T: OwnedToken> core::fmt::Debug for Received<'_, T> {
@@ -1011,7 +1011,7 @@ impl<'a, T: OwnedToken> Response<'a, T> {
 
     pub(super) fn from_client(
         header: crate::message::ParsedMessage<'a, T>,
-        origin: &'a super::client::ReplyMeta,
+        origin: &'a super::client::ReplyHeader,
         payload: &'a [u8],
     ) -> Self {
         let mut response = Self::new(header.code()).payload_borrowed(payload);
