@@ -7,6 +7,20 @@ use crate::storage::{
     PendingCons, SlotId, Storage,
 };
 
+impl<S: Storage + DatagramSlots> Engine<S> {
+    // Transfer a transient packet to the send operation. Its async counterpart
+    // owns the same release across suspension and cancellation.
+    pub(super) fn send_owned_packet<T: DatagramIo>(
+        &mut self,
+        io: &mut T,
+        tx: SlotId,
+    ) -> Result<(), DatagramIoError<T::Error>> {
+        let outcome = self.send_tx(io, tx);
+        let _ = self.release_tx(tx);
+        outcome.map(|_| ())
+    }
+}
+
 /// An initial send failed. Transport errors may already have transmitted bytes;
 /// clock and commit errors explicitly follow successful complete acceptance.
 #[derive(Debug)]

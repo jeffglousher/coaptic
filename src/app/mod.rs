@@ -3214,7 +3214,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-#[coaptic_io::dual_io(send_qblock_recover_io_async, bound(crate::app::async_server::ProtocolIo), calls(send_response => send_response_async, client::recover_qblock2 => client::recover_qblock2_async, oscore::send_qblock1_recover => oscore::send_qblock1_recover_async), methods(send_tx => send_owned_packet_async))]
+#[coaptic_io::dual_io(send_qblock_recover_io_async, bound(crate::app::async_server::ProtocolIo), calls(send_response => send_response_async, client::recover_qblock2 => client::recover_qblock2_async, oscore::send_qblock1_recover => oscore::send_qblock1_recover_async), methods(send_owned_packet => send_owned_packet_async))]
 fn send_qblock_recover<Mem, T, const CALLS: usize, const REQUESTS: usize>(
     engine: &mut Engine<Mem>,
     io: &mut T,
@@ -3253,10 +3253,7 @@ where
                 let _ = engine.release_tx(tx);
                 return Err(Error::Block(e));
             }
-            let send = engine.send_tx(io, tx);
-            let _ = engine.release_tx(tx);
-            send?;
-            Ok(())
+            engine.send_owned_packet(io, tx).map_err(Error::from)
         }
         BlockRole::IncomingQBlock1 => {
             let mut nums = [0u32; 16];
@@ -7788,7 +7785,7 @@ where
     Replay::Hit(send_empty_ack(engine, io, peer, parsed.message_id()))
 }
 
-#[coaptic_io::dual_io(send_replay_bytes_async, bound(crate::app::async_server::ProtocolIo), methods(send_tx => send_owned_packet_async))]
+#[coaptic_io::dual_io(send_replay_bytes_async, bound(crate::app::async_server::ProtocolIo), methods(send_owned_packet => send_owned_packet_async))]
 fn send_replay_bytes<S, T>(
     engine: &mut Engine<S>,
     io: &mut T,
@@ -7806,10 +7803,7 @@ where
         let _ = engine.release_tx(tx);
         return Err(Error::Slot(e));
     }
-    let send = engine.send_tx(io, tx);
-    let _ = engine.release_tx(tx);
-    send?;
-    Ok(())
+    engine.send_owned_packet(io, tx).map_err(Error::from)
 }
 
 #[coaptic_io::dual_io(send_pinned_tx_async, bound(crate::app::async_server::ProtocolIo), methods(send_tx => send_tx_async))]
@@ -8250,7 +8244,7 @@ where
     send_empty(engine, io, dest, Message::empty_rst(mid))
 }
 
-#[coaptic_io::dual_io(send_empty_async, bound(crate::app::async_server::ProtocolIo), methods(send_tx => send_owned_packet_async))]
+#[coaptic_io::dual_io(send_empty_async, bound(crate::app::async_server::ProtocolIo), methods(send_owned_packet => send_owned_packet_async))]
 fn send_empty<S, T>(
     engine: &mut Engine<S>,
     io: &mut T,
@@ -8272,14 +8266,11 @@ where
         let _ = engine.release_tx(tx);
         return Err(Error::Slot(e));
     }
-    let send = engine.send_tx(io, tx);
-    let _ = engine.release_tx(tx);
-    send?;
-    Ok(())
+    engine.send_owned_packet(io, tx).map_err(Error::from)
 }
 
 // RFC 8974 capacity refusal: called only after a syntactically valid request exceeds S::Token capacity.
-#[coaptic_io::dual_io(send_token_capacity_refusal_async, bound(crate::app::async_server::ProtocolIo), methods(send_tx => send_owned_packet_async), calls(send_empty_ack => send_empty_ack_async))]
+#[coaptic_io::dual_io(send_token_capacity_refusal_async, bound(crate::app::async_server::ProtocolIo), methods(send_owned_packet => send_owned_packet_async), calls(send_empty_ack => send_empty_ack_async))]
 fn send_token_capacity_refusal<S, T>(
     engine: &mut Engine<S>,
     io: &mut T,
@@ -8350,10 +8341,7 @@ where
         let _ = engine.release_tx(tx);
         return Err(Error::Slot(error));
     }
-    let outcome = engine.send_tx(io, tx);
-    let _ = engine.release_tx(tx);
-    outcome?;
-    Ok(())
+    engine.send_owned_packet(io, tx).map_err(Error::from)
 }
 
 /// Failure of [`App::poll`] or [`Outgoing::send`].
