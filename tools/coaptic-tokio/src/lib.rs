@@ -3,7 +3,7 @@
 //! The caller owns and drives the Tokio runtime, enabling its I/O and time
 //! drivers. This crate creates no runtime, thread, task, or packet queue.
 //! Tokio's reactor and executor allocate independently of Coaptic's bounded
-//! pools. Receive scratch is supplied once by the caller and reused.
+//! pools. The portable adapter reuses caller-supplied receive scratch.
 
 use coaptic::{Endpoint, storage::AsyncDatagramIo};
 use std::{io, time::Duration};
@@ -41,11 +41,7 @@ impl coaptic::platform::AsyncTimer for Clock {
     }
 }
 
-/// Caller-owned Tokio UDP socket and reusable truncation-detection scratch.
-///
-/// Scratch must hold one byte more than the largest supplied receive buffer.
-/// Accepted bytes are copied once into that buffer. Oversized datagrams are
-/// consumed with [`io::ErrorKind::InvalidData`] before copying any prefix.
+/// Caller-owned Tokio UDP socket and its receive strategy.
 pub struct Udp<S> {
     socket: UdpSocket,
     scratch: S,
@@ -54,7 +50,10 @@ pub struct Udp<S> {
 impl<S: AsMut<[u8]>> Udp<S> {
     /// Adopt an existing Tokio socket without rebinding or changing options.
     ///
-    /// Keep its originating runtime alive and driven. Empty scratch is refused.
+    /// Scratch must hold one byte more than the largest supplied receive buffer.
+    /// Accepted bytes are copied once. Oversized datagrams return InvalidData
+    /// before copying any prefix. Keep the originating runtime alive and driven.
+    /// Empty scratch is refused.
     /// On error both arguments are dropped. Do not receive through another
     /// handle to the same socket while this adapter owns App I/O.
     pub fn new(socket: UdpSocket, mut scratch: S) -> io::Result<Self> {
@@ -76,7 +75,9 @@ impl<S: AsMut<[u8]>> Udp<S> {
         socket.set_nonblocking(true)?;
         Self::new(UdpSocket::from_std(socket)?, scratch)
     }
+}
 
+impl<S> Udp<S> {
     /// Bound local endpoint, including a port selected by the OS.
     pub fn local_endpoint(&self) -> io::Result<Endpoint> {
         self.socket.local_addr().map(Endpoint::from)
@@ -98,7 +99,7 @@ impl<S: AsMut<[u8]>> Udp<S> {
     }
 }
 
-impl<S: AsMut<[u8]>> coaptic::storage::DatagramTransport for Udp<S> {
+impl<S> coaptic::storage::DatagramTransport for Udp<S> {
     type Error = io::Error;
 }
 
@@ -117,20 +118,76 @@ impl<S: AsMut<[u8]>> AsyncDatagramIo for Udp<S> {
         // datagram. The scratch borrow cannot outlive this future.
         let received = self.socket.recv_from(scratch).await;
         #[cfg(windows)]
-        let received = received.map_err(|error| {
-            const WSAEMSGSIZE: i32 = 10040;
-            // Winsock consumes datagrams larger than the guard buffer.
-            if error.raw_os_error() == Some(WSAEMSGSIZE) {
-                return io::ErrorKind::InvalidData.into();
-            }
-            error
-        });
+        let received = received.map_err(datagram_error);
         let (len, peer) = received?;
         if len > buf.len() {
             return Err(io::ErrorKind::InvalidData.into());
         }
         buf[..len].copy_from_slice(&scratch[..len]);
         Ok((len, Endpoint::from(peer)))
+    }
+
+    async fn send(&mut self, dest: Endpoint, bytes: &[u8]) -> io::Result<usize> {
+        self.socket
+            .send_to(bytes, std::net::SocketAddr::from(dest))
+            .await
+    }
+}
+
+#[cfg(windows)]
+fn datagram_error(error: io::Error) -> io::Error {
+    const WSAEMSGSIZE: i32 = 10040;
+    if error.raw_os_error() == Some(WSAEMSGSIZE) {
+        return io::ErrorKind::InvalidData.into();
+    }
+    error
+}
+
+/// Receive directly into the caller's datagram slot using kernel truncation detection.
+#[cfg(any(windows, target_os = "linux"))]
+pub struct Direct;
+
+#[cfg(any(windows, target_os = "linux"))]
+impl Udp<Direct> {
+    /// Adopt a socket without receive scratch. Oversized datagrams are consumed
+    /// and return InvalidData. On that error the destination may contain a prefix
+    /// and the caller must discard it. A cancelled pending receive consumes nothing.
+    pub fn direct(socket: UdpSocket) -> Self {
+        Self {
+            socket,
+            scratch: Direct,
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+impl AsyncDatagramIo for Udp<Direct> {
+    async fn recv(&mut self, buf: &mut [u8]) -> io::Result<(usize, Endpoint)> {
+        #[cfg(windows)]
+        {
+            let (n, peer) = self.socket.recv_from(buf).await.map_err(datagram_error)?;
+            Ok((n, peer.into()))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::net::{RecvFlags, recvfrom};
+            let capacity = buf.len();
+            self.socket
+                .async_io(tokio::io::Interest::READABLE, || {
+                    let (_, len, address) = recvfrom(
+                        &self.socket,
+                        &mut *buf,
+                        RecvFlags::TRUNC | RecvFlags::DONTWAIT,
+                    )?;
+                    if len > capacity {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    let address = address.ok_or(io::ErrorKind::InvalidData)?;
+                    let peer = std::net::SocketAddr::try_from(address).map_err(io::Error::from)?;
+                    Ok((len, peer.into()))
+                })
+                .await
+        }
     }
 
     async fn send(&mut self, dest: Endpoint, bytes: &[u8]) -> io::Result<usize> {
