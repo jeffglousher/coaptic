@@ -492,7 +492,6 @@ impl<'a, 'wire, K: OwnedToken> ReplyCapture<'a, 'wire, K> {
 #[derive(Clone, Copy, Debug)]
 struct InboxRow<K: OwnedToken = Token> {
     call: Call<K>,
-    meta: Result<ReplyMeta, CallFailure>,
     storage: ReplyStorage,
 }
 
@@ -548,27 +547,17 @@ impl ReplyStorage {
     }
 }
 
-// An existing Call owns its row even when an earlier row is vacant.
-fn existing_or_vacant<T>(
-    rows: &mut [Option<T>],
-    matches: impl Fn(&T) -> bool,
-) -> Option<&mut Option<T>> {
-    let mut free = None;
-    for slot in rows {
-        match slot {
-            Some(row) if matches(row) => return Some(slot),
-            None if free.is_none() => free = Some(slot),
-            _ => {}
-        }
-    }
-    free
-}
-
-/// Bounded completed-reply table (not a seventh memory area).
+/// Bounded completed-reply table. The small owner rows alone govern occupancy.
+/// A collected response borrows metadata in place after its owner is removed.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ClientInbox<const CALLS: usize, K: OwnedToken = Token> {
     rows: [Option<InboxRow<K>>; CALLS],
-    held: Option<ReplyMeta>,
+    replies: [Option<Result<ReplyMeta, CallFailure>>; CALLS],
+}
+
+struct InboxSlot<'a, K: OwnedToken> {
+    row: &'a mut Option<InboxRow<K>>,
+    reply: &'a mut Option<Result<ReplyMeta, CallFailure>>,
 }
 
 impl<const CALLS: usize, K: OwnedToken> ClientInbox<CALLS, K> {
@@ -588,12 +577,31 @@ impl<const CALLS: usize, K: OwnedToken> ClientInbox<CALLS, K> {
     pub(crate) const fn new() -> Self {
         Self {
             rows: [None; CALLS],
-            held: None,
+            replies: [None; CALLS],
         }
     }
 
-    fn slot_for(&mut self, call: Call<K>) -> Option<&mut Option<InboxRow<K>>> {
-        existing_or_vacant(&mut self.rows, |row| row.call == call)
+    fn slot_for(&mut self, call: Call<K>) -> Option<InboxSlot<'_, K>> {
+        // A later matching Call takes precedence over an earlier vacancy.
+        let mut free = None;
+        for (index, row) in self.rows.iter().enumerate() {
+            match row {
+                Some(owner) if owner.call == call => {
+                    free = Some(index);
+                    break;
+                }
+                None if free.is_none() => free = Some(index),
+                _ => {}
+            }
+        }
+        free.map(|index| InboxSlot {
+            row: &mut self.rows[index],
+            reply: &mut self.replies[index],
+        })
+    }
+
+    fn reply_at(&self, index: usize) -> &Result<ReplyMeta, CallFailure> {
+        self.replies[index].as_ref().expect("occupied reply")
     }
 
     pub(super) fn holds_datagram(&self, rx: SlotId) -> bool {
@@ -624,16 +632,11 @@ impl<const CALLS: usize, K: OwnedToken> ClientInbox<CALLS, K> {
         Option<SlotId>,
     ) {
         let row = self.rows[index].take().expect("completed reply");
-        let response = match row.meta {
-            Ok(meta) => {
-                self.held = Some(meta);
-                Ok(self.held.as_ref().expect("stored reply").response())
-            }
-            Err(error) => {
-                self.held = None;
-                Err(error)
-            }
-        };
+        let response = self
+            .reply_at(index)
+            .as_ref()
+            .map(ReplyMeta::response)
+            .map_err(|failure| *failure);
         (response, row.storage.body(), row.storage.datagram())
     }
 }
@@ -811,11 +814,13 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
         let mut credits = active;
         // Each live Call owns one credit until its terminal failure. A successful
         // reply that outlives its Call still owns a credit until collection.
-        for reply in inbox.rows.iter().flatten() {
+        for (index, slot) in inbox.rows.iter().enumerate() {
+            let Some(reply) = slot else { continue };
+            let success = inbox.reply_at(index).is_ok();
             let has_live = active != 0 && self.get(reply.call).is_some();
-            if reply.meta.is_ok() && !has_live {
+            if success && !has_live {
                 credits += 1;
-            } else if reply.meta.is_err() && reply.storage.complete() && has_live {
+            } else if !success && reply.storage.complete() && has_live {
                 credits -= 1;
             }
         }
@@ -1365,7 +1370,7 @@ where
             return Ok(None);
         };
         let row = self.inbox.rows[index].as_ref().expect("completed reply");
-        let len = if let Ok(meta) = &row.meta {
+        let len = if let Ok(meta) = self.inbox.reply_at(index) {
             let bytes = row.storage.complete_payload(meta, &self.engine)?;
             if bytes.len() > output.len() {
                 return Err(ResponseBufferError::TooSmall {
@@ -1408,7 +1413,7 @@ where
         };
         let row = self.inbox.rows[index].as_ref().expect("completed reply");
         let storage = row.storage;
-        let result = match &row.meta {
+        let result = match self.inbox.reply_at(index) {
             Ok(meta) => {
                 let bytes = storage.complete_payload(meta, &self.engine)?;
                 Ok(read(
@@ -4264,8 +4269,8 @@ where
     let slot = inbox.slot_for(call);
     if full_responses
         && !slot
-            .as_deref()
-            .and_then(Option::as_ref)
+            .as_ref()
+            .and_then(|slot| slot.row.as_ref())
             .is_some_and(|row| row.storage.datagram().is_some())
         && super::admission::free_rx(engine) < super::admission::RX_HEADROOM
     {
@@ -4290,15 +4295,17 @@ where
         replace_reply(
             engine,
             slot,
-            Some(InboxRow {
-                call,
-                meta: Ok(metadata.retain()),
-                storage: if full_responses {
-                    ReplyStorage::Datagram(rx)
-                } else {
-                    ReplyStorage::Inline
+            Some((
+                InboxRow {
+                    call,
+                    storage: if full_responses {
+                        ReplyStorage::Datagram(rx)
+                    } else {
+                        ReplyStorage::Inline
+                    },
                 },
-            }),
+                Ok(metadata.retain()),
+            )),
         );
         if full_responses {
             return Ok(());
@@ -4354,25 +4361,25 @@ fn finish_assembled<Mem, const CALLS: usize, const REQUESTS: usize>(
 // assembly can change state in place without moving its first fragment's header.
 fn replace_reply<Mem: Storage + BodySlots + DatagramSlots>(
     engine: &mut Engine<Mem>,
-    slot: &mut Option<InboxRow<Mem::Token>>,
-    next: Option<InboxRow<Mem::Token>>,
+    slot: InboxSlot<'_, Mem::Token>,
+    next: Option<(InboxRow<Mem::Token>, Result<ReplyMeta, CallFailure>)>,
 ) {
-    if let Some(previous) = slot.as_ref() {
+    if let Some(previous) = slot.row.as_ref() {
         if let Some(rx) = previous.storage.datagram() {
             let _ = engine.release_rx(rx);
         }
         if let Some(body) = previous.storage.body()
-            && next.as_ref().and_then(|row| row.storage.body()) != Some(body)
+            && next.as_ref().and_then(|(row, _)| row.storage.body()) != Some(body)
         {
             let _ = engine.release_rx_body(body);
         }
     }
-    *slot = next;
+    (*slot.row, *slot.reply) = next.unzip();
 }
 
 fn store_block_reply<Mem: Storage + BodySlots + DatagramSlots>(
     engine: &mut Engine<Mem>,
-    slot: Option<&mut Option<InboxRow<Mem::Token>>>,
+    slot: Option<InboxSlot<'_, Mem::Token>>,
     call: Call<Mem::Token>,
     body: SlotId,
     meta: ReplyCapture<'_, '_, Mem::Token>,
@@ -4382,7 +4389,7 @@ fn store_block_reply<Mem: Storage + BodySlots + DatagramSlots>(
         let _ = engine.release_rx_body(body);
         return None;
     };
-    if let Some(row) = slot.as_mut()
+    if let Some(row) = slot.row.as_mut()
         && let ReplyStorage::Partial {
             body: current,
             observe_age,
@@ -4394,7 +4401,9 @@ fn store_block_reply<Mem: Storage + BodySlots + DatagramSlots>(
         }
         return Some((
             observe_age,
-            row.meta
+            slot.reply
+                .as_ref()
+                .expect("occupied reply")
                 .as_ref()
                 .expect("partial reply metadata")
                 .received_at_ms,
@@ -4410,11 +4419,7 @@ fn store_block_reply<Mem: Storage + BodySlots + DatagramSlots>(
     replace_reply(
         engine,
         slot,
-        Some(InboxRow {
-            call,
-            meta: Ok(meta.retain()),
-            storage,
-        }),
+        Some((InboxRow { call, storage }, Ok(meta.retain()))),
     );
     Some((observe_age, received_at_ms))
 }
@@ -5875,11 +5880,13 @@ fn fail_call_row<Mem, const CALLS: usize, const REQUESTS: usize>(
         replace_reply(
             engine,
             slot,
-            Some(InboxRow {
-                call,
-                meta: Err(failure),
-                storage: ReplyStorage::Inline,
-            }),
+            Some((
+                InboxRow {
+                    call,
+                    storage: ReplyStorage::Inline,
+                },
+                Err(failure),
+            )),
         );
     }
     for i in 0..engine.capacities().rx_body_slots.unwrap_or(0) {
