@@ -118,6 +118,13 @@ fn assert_custom(message: &ParsedMessage<'_>) {
             b"selection",
             "FETCH follow-ups retain the selection body"
         );
+        assert!(
+            message
+                .get_options(OptionNumber::URI_QUERY)
+                .map(|option| option.value())
+                .eq([b"x=1".as_slice(), b"", b"x=2", b"x=1"]),
+            "FETCH follow-ups retain ordered queries alongside custom options"
+        );
     }
     let values: Vec<_> = message
         .options()
@@ -398,6 +405,10 @@ fn custom_fetch_small_selection_survives_block2_followups() {
                 let mut request = client
                     .fetch("selected")
                     .payload(b"selection")
+                    .query("x=1")
+                    .query("")
+                    .query("x=2")
+                    .query("x=1")
                     .content_format(ContentFormat::OCTET_STREAM)
                     .accept(ContentFormat::OCTET_STREAM)
                     .custom_options(&CUSTOM)

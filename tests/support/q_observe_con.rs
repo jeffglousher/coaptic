@@ -139,7 +139,7 @@ impl coaptic::storage::AsyncDatagramIo for Io {
         DatagramIo::send(self, peer, bytes)
     }
 }
-struct Timer;
+pub(super) struct Timer;
 
 #[test]
 fn cancelled_q_first_content_binds_only_after_a_packet_commits() {

@@ -5671,10 +5671,14 @@ where
     }
 
     let mid = ids.next_for(engine, io, now_ms)?;
-    if meta.block2.is_some()
-        && response.code().is_success()
+    // A separate response can fit the TX datagram and still exceed the client's
+    // block size. A nonzero NUM always selects a range, even for a short body.
+    if meta.block2.is_some_and(|block| {
+        response.observe_seq().is_some()
+            || block.num() != 0
+            || response.payload().len() > usize::from(block.size())
+    }) && response.code().is_success()
         && response.code() != Code::VALID
-        && response.observe_seq().is_some()
     {
         return start_outgoing(
             engine,
