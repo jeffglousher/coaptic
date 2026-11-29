@@ -1553,17 +1553,18 @@ where
     /// No wire message is sent; use `Outgoing::deregister` for Observe signaling.
     /// Returns false for unknown/already terminal ordinary calls.
     pub fn cancel(&mut self, call: Call<S::Token>) -> bool {
-        if self.lives.get(call).is_none()
-            || (self.inbox.contains(call) && !client_observe_live(&self.engine, call))
-        {
+        let Some(live) = self.lives.get_mut(call) else {
+            return false;
+        };
+        if self.inbox.contains(call) && !client_observe_live(&self.engine, call) {
             return false;
         }
-        fail_call(
+        fail_call_row(
             &mut self.engine,
             &mut self.inbox,
-            &mut self.lives,
             &mut self.oscore,
             call,
+            Some(live),
             CallFailure::Cancelled,
             true,
         );
@@ -6093,13 +6094,13 @@ pub(crate) fn qblock_give_up<Mem, const CALLS: usize, const REQUESTS: usize>(
     Mem: Storage + DatagramSlots + PendingCons + Exchanges + BodySlots + ObserveSlots,
 {
     let call = Call::new(key.token(), key.endpoint());
-    if lives.get(call).is_some() {
-        fail_call(
+    if let Some(live) = lives.get_mut(call) {
+        fail_call_row(
             engine,
             inbox,
-            lives,
             oscore,
             call,
+            Some(live),
             CallFailure::TimedOut,
             true,
         );
