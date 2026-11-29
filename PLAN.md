@@ -17,10 +17,13 @@ all four workloads with a fixed client. The C server still used less CPU on
 small unprotected reads. Two six-order Linux controls resolved an apparent
 4 KiB regression. [Measurements and controls](architecture/requirements/BLOCK-RANGES-AND-CALL-MEMORY-20261129.md)
 
-Against the original project baseline `b8f44fa`, the `4ebed6e` Windows
-capacity comparison saved 9.4% and 6.1% server CPU per read at 64 bytes
-and 4 KiB unprotected. Established OSCORE used 3.2% more at 64 bytes
-and saved 7.2% at 4 KiB. The 50% target remains open for each mode.
+Against the original project baseline `b8f44fa`, the `f08ca15` Windows
+server used less CPU in all 24 capacity pairs. Median paired savings were
+6.5% and 9.0% for 64-byte and 4 KiB unprotected reads, and 5.9% and 6.0%
+with established OSCORE. At 800/s the unprotected 4 KiB result rose 9.6%
+with three of six pairs using less CPU. Both 50% targets remain open.
+Stock libcoap used less server CPU for both unprotected sizes while Coaptic
+served more reads in every capacity pair. [Latest Windows comparison](architecture/requirements/MATCHED-WINDOWS-F08CA15-20261129.md)
 
 The Windows worker spent about 20,600 cycles sending the empty ACK and
 16,400 sending the separate data response for a small unprotected read.
@@ -44,8 +47,7 @@ varied. [Call memory, timings and controls](architecture/requirements/CALL-PATHS
 
 The occupied-transfer and pending-CON changes lacked a repeatable gain.
 Two router changes moved the same 224-byte copy closer to the handler.
-Verify the by-value request view on the target ABI and compare the final
-source with stock C and `b8f44fa`. New physical ESP32-S3 timings require
+Verify the by-value request view on the target ABI. New physical ESP32-S3 timings require
 the board on a recorded interface. [Send and dispatch evidence](architecture/requirements/NATIVE-SEND-AND-DISPATCH-20261129.md)
 
 Adversarial review found that revoking a managed OSCORE association could
