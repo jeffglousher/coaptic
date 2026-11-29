@@ -49,3 +49,32 @@ A separate process-local `smaps` experiment attributed the resident pages. Sixte
 | **Whole-process RSS** | **5,916** | **2,684** |
 
 Median proportional set size was 4,679.5 KiB for Coaptic and 1,718.5 KiB for libcoap. Median private dirty memory was 414 and 192 KiB. Most of the RSS difference came from pages mapped from the main executable. Median RSS was stable between the warm and final samples. The ELF load segments contained 9,002,956 file-backed bytes for the Rust benchmark and 339,125 for the C benchmark. Each file also contains debug information. Mapping-level data identifies the executable as the dominant owner, but does not identify the specific functions resident on each page. The C fixture statically linked libcoap, and both processes also mapped shared libraries.
+
+## One configured Linux server
+
+The general benchmark executable links multiple service configurations. To measure what this costs, a second executable retained the selected HostControl server and omitted the command-line entry points for unused profiles, transports and peers. It used the same current-thread Tokio runtime, buffered UDP adapter, allocated Default pools, handler and OSCORE choice. Capacities stayed at four RX and four TX datagrams, eight duplicate entries, four Observe entries, one RX body and two TX bodies. Both Rust servers reported a 14,112-byte inline App and an 11,872-byte driver future. The generic benchmark accepts additional CLI selections. This experiment changes only the fixture.
+
+The original Rust server, C server and fixed client reproduced their earlier binary hashes. Twelve wire checks verified both empty ACKs and the matching confirmable messages. Two reversed rounds verified 3,072 reads in 24 memory windows and another 153,600 reads in 24 throughput windows with memory-map sampling off. The comparison below uses medians after the verified reads, in KiB except for ELF code size.
+
+| Quantity | General Rust benchmark | One configured Rust server | libcoap |
+| --- | ---: | ---: | ---: |
+| ELF .text, bytes | 7,668,796 | 930,776 | 238,443 |
+| Server RSS, KiB | 5,822 | 3,394 | 2,754 |
+| Server PSS, KiB | 4,628 | 2,178.5 | 1,753.5 |
+| Executable RSS, KiB | 3,556 | 1,096 | 328 |
+| Private dirty, KiB | 412 | 362 | 192 |
+| Heap RSS, KiB | 90 | 90 | 22 |
+| Stack RSS, KiB | 134 | 136 | 16 |
+
+Selecting just the measured server removed 2,428 of the 3,068 KiB RSS difference (79%) and 2,449.5 of the 2,874.5 KiB PSS difference (85%). Heap RSS stayed at 90 KiB. The remaining whole-process gap is 640 KiB RSS or 425 KiB PSS. That residual includes differences in executable text, runtime, stack, allocator and protocol state. This result explains a bias in the full-fixture memory comparison. It does not reduce the library's pool memory or establish a minimum deployment size.
+
+These short capacity checks give **general Rust / one configured Rust / libcoap**. CPU and latency are per complete verified read in microseconds. Only two orders were run. Use the larger cohorts above for throughput conclusions.
+
+| Mode | Bytes | Verified reads/s | Server CPU µs | Client CPU µs | Median latency µs | p99 latency µs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| oscore | 4096 | 12,657 / 12,717 / 9,917 | 68.75 / 68.75 / 81.25 | 78.91 / 77.34 / 100.78 | 76.25 / 75.62 / 101.08 | 114.99 / 112.38 / 134.46 |
+| oscore | 64 | 56,840 / 57,858 / 54,217 | 14.06 / 14.06 / 16.41 | 16.41 / 15.62 / 17.19 | 16.73 / 16.77 / 17.88 | 30.14 / 26.51 / 27.11 |
+| unprotected | 4096 | 15,238 / 15,253 / 13,757 | 59.38 / 58.59 / 66.41 | 64.84 / 64.06 / 72.66 | 63.29 / 63.64 / 70.58 | 92.37 / 88.60 / 96.71 |
+| unprotected | 64 | 63,308 / 63,466 / 57,765 | 14.06 / 13.28 / 14.84 | 14.84 / 14.06 / 16.41 | 15.26 / 14.94 / 16.54 | 24.43 / 26.83 / 26.58 |
+
+The receipt includes every window, the source diff for the single-service fixture and all executable hashes. [Comparison and memory receipts](NATIVE-LINUX-LIBCOAP-20261129.json.gz)

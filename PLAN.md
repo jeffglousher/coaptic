@@ -29,11 +29,24 @@ slot in the async deferred/Block2 tests. The single-owner path removed all
 eight. Call admission scan fusion and query builder changes gave mixed or
 adverse end-to-end results. [Worker profile and controls](architecture/requirements/PACKET-OWNERSHIP-AND-CPU-20261129.md)
 
-The current batch measures Call path storage, borrowed response transfer
-metadata, and redundant pending-CON reads. Qualify each against its own
-source-matched control at fixed capacity, including multi-segment requests
-with repeated queries and unrelated occupied body slots. The next physical
-ESP32-S3 CPU comparison requires the board on a recorded interface.
+On native Linux, a second six-order comparison put Coaptic ahead of stock
+libcoap on small OSCORE and unprotected 4 KiB reads in all six pairs.
+The general Rust benchmark linked multiple service configurations. Building
+only the measured server reduced RSS from 5,822 to 3,394 KiB while stock C
+used 2,754 KiB. The selected App retained its 14,112 inline bytes and all
+configured capacities. [Linux measurements](architecture/requirements/NATIVE-LINUX-LIBCOAP-20261129.md)
+
+At `f08ca15`, retaining one path per Call saves 136 bytes on Windows and
+72 bytes on Xtensa. Follow-ups borrow their canonical option and payload
+ranges from the original encode. The four-segment unprotected blockwise
+tail improved in six paired rounds. Protected tail and whole-read CPU
+varied. [Call memory, timings and controls](architecture/requirements/CALL-PATHS-AND-TRANSFER-METADATA-20261129.md)
+
+The occupied-transfer and pending-CON changes lacked a repeatable gain.
+Two router changes moved the same 224-byte copy closer to the handler.
+Verify the by-value request view on the target ABI and compare the final
+source with stock C and `b8f44fa`. New physical ESP32-S3 timings require
+the board on a recorded interface. [Send and dispatch evidence](architecture/requirements/NATIVE-SEND-AND-DISPATCH-20261129.md)
 
 Adversarial review found that revoking a managed OSCORE association could
 admit a new Call while an earlier terminal result still occupied its inbox
