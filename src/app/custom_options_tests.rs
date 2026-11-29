@@ -11,6 +11,7 @@ use std::{collections::VecDeque, vec::Vec};
 
 const PEER: Endpoint = Endpoint::v4([192, 0, 2, 1], 5683);
 const BODY: [u8; 2000] = [0x5a; 2000];
+const UPLOAD_QUERY: &[u8] = &[b'q'; 96];
 const A: OptionNumber = OptionNumber::new(65000);
 const B: OptionNumber = OptionNumber::new(65002);
 const CUSTOM: [Opt<'static>; 3] = [
@@ -117,6 +118,22 @@ fn assert_custom(message: &ParsedMessage<'_>) {
             message.payload(),
             b"selection",
             "FETCH follow-ups retain the selection body"
+        );
+        assert!(
+            message
+                .get_options(OptionNumber::URI_QUERY)
+                .map(|option| option.value())
+                .eq([b"x=1".as_slice(), b"", b"x=2", b"x=1"]),
+            "FETCH follow-ups retain ordered queries alongside custom options"
+        );
+    }
+    if message.code() == Code::POST {
+        assert!(
+            message
+                .get_options(OptionNumber::URI_QUERY)
+                .map(|option| option.value())
+                .eq([b"part=all".as_slice(), b"", UPLOAD_QUERY, b"part=all"]),
+            "each upload fragment and response selector retains the ordered queries"
         );
     }
     let values: Vec<_> = message
@@ -360,6 +377,10 @@ fn custom_options_sync_async_wire_retry_and_fragment_continuations() {
                 let mut request = client
                     .post("echo")
                     .payload(&BODY)
+                    .query("part=all")
+                    .query("")
+                    .query(core::str::from_utf8(UPLOAD_QUERY).unwrap())
+                    .query("part=all")
                     .content_format(ContentFormat::OCTET_STREAM)
                     .accept(ContentFormat::OCTET_STREAM)
                     .custom_options(&CUSTOM)
@@ -398,6 +419,10 @@ fn custom_fetch_small_selection_survives_block2_followups() {
                 let mut request = client
                     .fetch("selected")
                     .payload(b"selection")
+                    .query("x=1")
+                    .query("")
+                    .query("x=2")
+                    .query("x=1")
                     .content_format(ContentFormat::OCTET_STREAM)
                     .accept(ContentFormat::OCTET_STREAM)
                     .custom_options(&CUSTOM)

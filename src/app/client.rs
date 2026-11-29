@@ -26,9 +26,10 @@
 //! backoff is evicted. Error-body block follow-ups are not sent during backoff.
 //! Upload continuation and cleanup select request-body roles separately from
 //! server response bodies, even at identical peer/Token/tag keys.
-//! Each live call retains up to 256 URI-query bytes plus lengths for Block2
-//! continuation identity. With the default four Calls this bounded state adds
-//! about 1.1 KiB on 64-bit hosts, separate from assembled-body storage.
+//! Each Call can retain up to 256 URI-query bytes. FETCH, Observe and custom
+//! requests borrow those values from their retained request encoding for later
+//! blocks. Other requests keep the query values and their lengths in the same
+//! inline storage. Assembled bodies use a separate pool.
 //! Unknown critical response options reject the response (RST for CON);
 //! unknown elective options are retained in `Response::received_options`.
 //! New Observe representations retain their initial Content-Format, including
@@ -714,16 +715,19 @@ impl RetainedQueries {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ObserveRequest {
     bytes: [u8; OBSERVE_REQUEST_BYTES],
-    len: usize,
+    len: u16,
+    query_count: u8,
 }
 
 impl ObserveRequest {
+    fn wire(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+
     fn same_target(&self, other: &Self) -> bool {
         use crate::message::OptionNumber as N;
-        let left =
-            crate::message::extended::decode(&self.bytes[..self.len]).expect("encoded identity");
-        let right =
-            crate::message::extended::decode(&other.bytes[..other.len]).expect("encoded identity");
+        let left = crate::message::extended::decode(self.wire()).expect("encoded identity");
+        let right = crate::message::extended::decode(other.wire()).expect("encoded identity");
         let cache_key = |number: N| {
             !number.is_no_cache_key()
                 && !matches!(number, N::BLOCK1 | N::BLOCK2 | N::Q_BLOCK1 | N::Q_BLOCK2)
@@ -741,10 +745,62 @@ impl ObserveRequest {
     }
 }
 
+/// Plain requests can have paths larger than the canonical identity capacity.
+/// Requests with an identity already retain their query values in wire order.
+#[derive(Clone, Copy, Debug)]
+#[allow(clippy::large_enum_variant)] // Inline storage belongs to the bounded Call row.
+enum RetainedRequest {
+    Queries(RetainedQueries),
+    Identity(ObserveRequest),
+}
+
+impl RetainedRequest {
+    fn identity(&self) -> Option<&ObserveRequest> {
+        match self {
+            Self::Queries(_) => None,
+            Self::Identity(identity) => Some(identity),
+        }
+    }
+
+    fn queries(&self) -> RequestQueries<'_> {
+        match self {
+            Self::Queries(queries) => RequestQueries::Packed(queries),
+            Self::Identity(identity) => RequestQueries::Encoded(identity),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RequestQueries<'a> {
+    Packed(&'a RetainedQueries),
+    Encoded(&'a ObserveRequest),
+}
+
+impl<'a> RequestQueries<'a> {
+    fn values(self) -> impl Iterator<Item = &'a [u8]> {
+        use crate::message::OptionNumber;
+        let (packed, encoded) = match self {
+            Self::Packed(queries) => (Some(queries), None),
+            Self::Encoded(identity) => (None, Some(identity)),
+        };
+        packed
+            .into_iter()
+            .flat_map(RetainedQueries::values)
+            .chain(encoded.into_iter().flat_map(|identity| {
+                // Canonical wire has a four-byte header and no Token. Stop
+                // after the recorded URI queries, before reaching the payload.
+                crate::message::Options::new(&identity.wire()[4..])
+                    .filter(|option| option.number() == OptionNumber::URI_QUERY)
+                    .map(|option| option.value())
+                    .take(usize::from(identity.query_count))
+            }))
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct LiveCall<K: OwnedToken = Token> {
     call: Call<K>,
-    queries: RetainedQueries,
+    request: RetainedRequest,
     accept: Option<ContentFormat>,
     request_tag: BodyTag,
     if_match: BodyTag,
@@ -759,7 +815,6 @@ struct LiveCall<K: OwnedToken = Token> {
     observe: OutgoingObserve,
     observed: Option<(u32, u64)>,
     observed_format: Option<Option<ContentFormat>>,
-    request_identity: Option<ObserveRequest>,
     /// When the outstanding request may be forgotten (`0` = never).
     due_ms: u64,
     deadline_ms: Option<u64>,
@@ -901,7 +956,7 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
                     && row.call.peer == peer
                     && row.code == code
                     && row.path.segments() == path.segments()
-                    && row.queries.values().eq(queries.values())
+                    && row.request.queries().values().eq(queries.values())
             })
             .map(|row| row.backoff_until_ms)
             .max()
@@ -1022,7 +1077,11 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
                     && entry.call.peer == row.call.peer
                     && entry.code == row.code
                     && entry.path.segments() == row.path.segments()
-                    && entry.queries.values().eq(row.queries.values())
+                    && entry
+                        .request
+                        .queries()
+                        .values()
+                        .eq(row.request.queries().values())
             })
         });
         if let Some(other) = other {
@@ -1053,7 +1112,7 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
                 && live.observe == OutgoingObserve::Register
                 && live.due_ms != 0
                 && target.is_none_or(|call| live.call == call)
-                && live.request_identity.as_ref() == Some(identity)
+                && live.request.identity() == Some(identity)
                 && is_live(live.call))
             .then_some((index, live))
         });
@@ -2036,7 +2095,7 @@ where
             etag: self.etag,
             if_match: self.if_match,
             if_none_match: self.if_none_match,
-            queries: &retained_queries,
+            queries: RequestQueries::Packed(&retained_queries),
             q_block1: self.q_block1,
             q_block2: self.q_block2,
             block2: self.block2,
@@ -2049,15 +2108,17 @@ where
             None
         } else {
             Some(
-                request_identity_identity(&spec).map_err(|error| match error {
-                    EncodeError::BufferTooSmall if !self.custom_options.is_empty() => {
-                        Error::CustomRequestTooLarge
+                request_identity_identity(&spec, retained_queries.count).map_err(|error| {
+                    match error {
+                        EncodeError::BufferTooSmall if !self.custom_options.is_empty() => {
+                            Error::CustomRequestTooLarge
+                        }
+                        EncodeError::BufferTooSmall if observe == OutgoingObserve::Off => {
+                            Error::FetchRequestTooLarge
+                        }
+                        EncodeError::BufferTooSmall => Error::ObserveRequestTooLarge,
+                        other => Error::Message(SlotMessageError::Encode(other)),
                     }
-                    EncodeError::BufferTooSmall if observe == OutgoingObserve::Off => {
-                        Error::FetchRequestTooLarge
-                    }
-                    EncodeError::BufferTooSmall => Error::ObserveRequestTooLarge,
-                    other => Error::Message(SlotMessageError::Encode(other)),
                 })?,
             )
         };
@@ -2068,8 +2129,8 @@ where
                     && live.observe == OutgoingObserve::Register
                     && live.due_ms != 0
                     && live
-                        .request_identity
-                        .as_ref()
+                        .request
+                        .identity()
                         .is_some_and(|original| original.same_target(identity))
                     && (!self.app.inbox.contains(live.call)
                         || client_observe_live(&self.app.engine, live.call))
@@ -2218,7 +2279,10 @@ where
         let call = Call::new(token, dest);
         let live = LiveCall {
             call,
-            queries: retained_queries,
+            request: match request_identity {
+                Some(identity) => RetainedRequest::Identity(identity),
+                None => RetainedRequest::Queries(retained_queries),
+            },
             accept: self.accept,
             request_tag: self.request_tag,
             if_match,
@@ -2233,7 +2297,6 @@ where
             observe,
             observed,
             observed_format,
-            request_identity,
             deadline_ms,
             q_pace_ms: 0,
             backoff_until_ms: 0,
@@ -2318,7 +2381,7 @@ struct ClientSend<'a, K: OwnedToken = Token> {
     etag: Option<&'a [u8]>,
     if_match: Option<&'a [u8]>,
     if_none_match: bool,
-    queries: &'a RetainedQueries,
+    queries: RequestQueries<'a>,
     q_block1: bool,
     q_block2: bool,
     block2: Option<BlockValue>,
@@ -2403,11 +2466,13 @@ fn with_client_options<R>(
 
 fn request_identity_identity(
     spec: &ClientSend<'_, impl OwnedToken>,
+    query_count: u8,
 ) -> Result<ObserveRequest, EncodeError> {
     with_client_options(spec, true, |options| {
         let mut identity = ObserveRequest {
             bytes: [0; OBSERVE_REQUEST_BYTES],
             len: 0,
+            query_count,
         };
         let message = Message::new(Type::Confirmable, spec.code, MessageId::new(0))
             .with_options(options)
@@ -2418,7 +2483,8 @@ fn request_identity_identity(
                     &[]
                 },
             );
-        identity.len = crate::message::encode(&message, &mut identity.bytes)?;
+        let len = crate::message::encode(&message, &mut identity.bytes)?;
+        identity.len = u16::try_from(len).map_err(|_| EncodeError::BufferTooSmall)?;
         Ok(identity)
     })?
 }
@@ -3219,6 +3285,134 @@ mod async_request_tests {
     }
 
     #[test]
+    fn retained_request_preserves_query_bounds_and_cooldown_identity() {
+        use crate::message::OptionNumber;
+
+        let state = State::default();
+        let mut app = App::with_resources(crate::resources::SmallDevice::new())
+            .deterministic_for_tests()
+            .allow_unprotected()
+            .bind(AsyncOnly(&state))
+            .unwrap();
+        let queries = ["x=1", "", "x=2", "x=1"];
+        let custom = [Opt::new(OptionNumber::new(65000), b"private")];
+        let mut builder = app.get("sensor").to(PEER).custom_options(&custom);
+        for query in queries {
+            builder = builder.query(query);
+        }
+        let prepared = builder.prepare(0, None).unwrap();
+        let (_, mut live) = prepared.live.expect("prepared Call");
+        assert!(matches!(live.request, RetainedRequest::Identity(_)));
+        assert!(
+            live.request
+                .queries()
+                .values()
+                .eq(queries.map(str::as_bytes))
+        );
+        drop(prepared);
+
+        live.backoff_until_ms = 1_000;
+        app.lives.rows[0] = Some(live);
+        let same = RetainedQueries::new(&queries).unwrap();
+        let reordered = RetainedQueries::new(&["", "x=1", "x=2", "x=1"]).unwrap();
+        assert_eq!(
+            app.lives.backoff_until(PEER, Code::GET, &live.path, &same),
+            Some(1_000)
+        );
+        assert_eq!(
+            app.lives
+                .backoff_until(PEER, Code::GET, &live.path, &reordered),
+            None
+        );
+        app.lives.rows[0] = None;
+
+        macro_rules! segment {
+            () => {
+                "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+            };
+        }
+        const LONG_PATH: &str = concat!(
+            segment!(),
+            "/",
+            segment!(),
+            "/",
+            segment!(),
+            "/",
+            segment!(),
+            "/",
+            segment!(),
+            "/",
+            segment!()
+        );
+        assert!(LONG_PATH.len() > OBSERVE_REQUEST_BYTES);
+        let full = [b'q'; 255];
+        let query = core::str::from_utf8(&full).unwrap();
+        let prepared = app
+            .get(LONG_PATH)
+            .to(PEER)
+            .query(query)
+            .query("x")
+            .prepare(0, None)
+            .unwrap();
+        let (_, live) = prepared.live.expect("prepared Call");
+        assert!(matches!(live.request, RetainedRequest::Queries(_)));
+        assert!(live.request.queries().values().eq([query.as_bytes(), b"x"]));
+        drop(prepared);
+        assert!(matches!(
+            app.get(LONG_PATH)
+                .to(PEER)
+                .query(query)
+                .query("xx")
+                .prepare(0, None),
+            Err(Error::Message(SlotMessageError::Encode(
+                EncodeError::OptionValueTooLong
+            )))
+        ));
+        for (fetch, observe, with_custom) in [
+            (false, false, true),
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (true, false, true),
+            (true, true, true),
+        ] {
+            for last_query in ["x", "xx"] {
+                let request = if fetch {
+                    app.fetch(LONG_PATH)
+                        .content_format(ContentFormat::OCTET_STREAM)
+                } else {
+                    app.get(LONG_PATH)
+                };
+                let mut request = request.to(PEER).query(query).query(last_query);
+                if observe {
+                    request = request.observe();
+                }
+                if with_custom {
+                    request = request.custom_options(&custom);
+                }
+                let error = match request.prepare(0, None) {
+                    Err(error) => error,
+                    Ok(_) => panic!("canonical request exceeds its capacity"),
+                };
+                if last_query == "xx" {
+                    assert!(matches!(
+                        error,
+                        Error::Message(SlotMessageError::Encode(EncodeError::OptionValueTooLong))
+                    ));
+                } else if with_custom {
+                    assert!(matches!(error, Error::CustomRequestTooLarge));
+                } else if observe {
+                    assert!(matches!(error, Error::ObserveRequestTooLarge));
+                } else {
+                    assert!(matches!(error, Error::FetchRequestTooLarge));
+                }
+            }
+        }
+        assert_eq!(state.entered.get(), 0);
+        assert_eq!(app.engine.tx_occupied(), 0);
+    }
+
+    #[test]
     fn native_async_small_device_independent_storage_ceilings() {
         let mut timer = NeverTimer;
         let state = State::default();
@@ -3384,7 +3578,7 @@ impl<S: super::AppStorage, T: crate::storage::DatagramTransport, const C: usize,
             live.code,
             self.call.token(),
             live.path.segments(),
-            &live.queries,
+            live.request.queries(),
             live.accept,
             live.content_format,
             live.echo,
@@ -3703,7 +3897,7 @@ fn send_client_block1<Mem, T, const REQUESTS: usize>(
     code: Code,
     token: Mem::Token,
     path: &[&str],
-    queries: &RetainedQueries,
+    queries: RequestQueries<'_>,
     accept: Option<ContentFormat>,
     payload: &[u8],
     request_tag: BodyTag,
@@ -3785,7 +3979,7 @@ fn stage_client_block1<Mem, T, const REQUESTS: usize>(
     code: Code,
     token: Mem::Token,
     path: &[&str],
-    queries: &RetainedQueries,
+    queries: RequestQueries<'_>,
     accept: Option<ContentFormat>,
     payload: &[u8],
     request_tag: BodyTag,
@@ -4660,9 +4854,9 @@ where
         *encoded = block.encode();
     }
     let retained_request = live
-        .and_then(|live| live.request_identity.as_ref())
+        .and_then(|live| live.request.identity())
         .map(|identity| {
-            crate::message::decode_with_token::<Mem::Token>(&identity.bytes[..identity.len])
+            crate::message::decode_with_token::<Mem::Token>(identity.wire())
                 .expect("encoded request identity")
         });
     let cf = live
@@ -4693,8 +4887,8 @@ where
         if let Some(ref encoded) = cf {
             push_opt(&mut opts, Opt::content_format(encoded))?;
         }
-        if let Some(live) = live {
-            for query in live.queries.values() {
+        if let Some(RetainedRequest::Queries(queries)) = live.map(|live| &live.request) {
+            for query in queries.values() {
                 push_opt(
                     &mut opts,
                     Opt::new(crate::message::OptionNumber::URI_QUERY, query),
@@ -4720,10 +4914,10 @@ where
             push_opt(&mut opts, Opt::request_tag(tag))?;
         }
         if let Some(request) = retained_request.as_ref() {
-            for option in request
-                .options()
-                .filter(|option| !option.number().is_known())
-            {
+            for option in request.options().filter(|option| {
+                option.number() == crate::message::OptionNumber::URI_QUERY
+                    || !option.number().is_known()
+            }) {
                 push_opt(&mut opts, option)?;
             }
         }
@@ -4772,7 +4966,7 @@ where
                 code,
                 token,
                 live.path.segments(),
-                &live.queries,
+                live.request.queries(),
                 live.accept,
                 retained_request
                     .as_ref()
@@ -4864,7 +5058,7 @@ where
             live.code,
             parsed.token(),
             live.path.segments(),
-            &live.queries,
+            live.request.queries(),
             live.accept,
             live.content_format,
             live.echo,
@@ -5103,7 +5297,9 @@ where
     let etag = live.and_then(|live| live.etag.as_slice());
     let if_none_match = live.is_some_and(|live| live.if_none_match);
     let segments: &[&str] = live.map_or(&[], |live| live.path.segments());
-    let queries = live.map_or(&RetainedQueries::EMPTY, |live| &live.queries);
+    let queries = live.map_or(RequestQueries::Packed(&RetainedQueries::EMPTY), |live| {
+        live.request.queries()
+    });
     let accept = live.and_then(|live| live.accept);
     match transfer.role() {
         BlockRole::OutgoingBlock1 => {
@@ -5201,7 +5397,7 @@ fn issue_block1<Mem, T, const REQUESTS: usize>(
     code: Code,
     token: Mem::Token,
     path: &[&str],
-    queries: &RetainedQueries,
+    queries: RequestQueries<'_>,
     accept: Option<ContentFormat>,
     content_format: Option<ContentFormat>,
     echo: Option<crate::message::Echo>,
@@ -5255,7 +5451,7 @@ fn issue_q_block1_window<Mem, T, const REQUESTS: usize>(
     code: Code,
     token: Mem::Token,
     path: &[&str],
-    queries: &RetainedQueries,
+    queries: RequestQueries<'_>,
     accept: Option<ContentFormat>,
     content_format: Option<ContentFormat>,
     echo: Option<crate::message::Echo>,
@@ -5327,7 +5523,7 @@ fn send_block1_issued<Mem, T, const REQUESTS: usize>(
     code: Code,
     token: Mem::Token,
     path: &[&str],
-    queries: &RetainedQueries,
+    queries: RequestQueries<'_>,
     accept: Option<ContentFormat>,
     content_format: Option<ContentFormat>,
     echo: Option<crate::message::Echo>,
@@ -5390,7 +5586,7 @@ fn stage_block1_issued<Mem, T, const REQUESTS: usize>(
     code: Code,
     token: Mem::Token,
     path: &[&str],
-    queries: &RetainedQueries,
+    queries: RequestQueries<'_>,
     accept: Option<ContentFormat>,
     content_format: Option<ContentFormat>,
     echo: Option<crate::message::Echo>,
@@ -5490,7 +5686,7 @@ fn encode_block1_request<Mem, E, const REQUESTS: usize>(
     mid: MessageId,
     token: Mem::Token,
     path: &[&str],
-    queries: &RetainedQueries,
+    queries: RequestQueries<'_>,
     accept: Option<ContentFormat>,
     content_format: Option<ContentFormat>,
     echo: Option<crate::message::Echo>,
