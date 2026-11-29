@@ -303,6 +303,54 @@ mod tests {
     }
 
     #[test]
+    fn transient_send_releases_on_cancellation_and_short_write() {
+        for poll_once in [false, true] {
+            let (mut engine, tx, _) = packet(Type::NonConfirmable);
+            engine.set_tx_endpoint(tx, PEER).unwrap();
+            let address = engine.access_tx(tx).unwrap().as_bytes().as_ptr() as usize;
+            let ready = Cell::new(false);
+            let entered = Cell::new(0);
+            let dropped = Cell::new(false);
+            let mut io = Io {
+                ready: &ready,
+                entered: &entered,
+                dropped: &dropped,
+                address,
+                result: Ok(Some(0)),
+            };
+            {
+                let mut send = pin!(engine.send_owned_packet_async(&mut io, tx));
+                if poll_once {
+                    assert!(
+                        send.as_mut()
+                            .poll(&mut Context::from_waker(Waker::noop()))
+                            .is_pending()
+                    );
+                }
+            }
+            assert_eq!(entered.get(), usize::from(poll_once));
+            assert_eq!(dropped.get(), poll_once);
+            assert_eq!(engine.tx_occupied(), 0);
+
+            let next = engine.acquire_tx().unwrap();
+            engine.write_tx(next, &[0x60, 0, 3, 1], PEER).unwrap();
+            io.address = engine.access_tx(next).unwrap().as_bytes().as_ptr() as usize;
+            ready.set(true);
+            let outcome = pin!(engine.send_owned_packet_async(&mut io, next))
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()));
+            assert!(matches!(
+                outcome,
+                Poll::Ready(Err(DatagramIoError::SendLength {
+                    expected: 4,
+                    actual: 0
+                }))
+            ));
+            assert_eq!(engine.tx_occupied(), 0);
+        }
+    }
+
+    #[test]
     fn dropping_unpolled_send_releases_existing_slot_without_io() {
         let (mut engine, tx, _) = packet(Type::Confirmable);
         let address = engine.access_tx(tx).unwrap().as_bytes().as_ptr() as usize;
