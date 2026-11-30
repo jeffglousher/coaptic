@@ -200,7 +200,7 @@ impl<const SLOTS: usize, const BYTES: usize> DatagramPool<SLOTS, BYTES> {
     /// Pending CON RTO for an occupied slot, if marked.
     #[must_use]
     pub fn pending_rto(&self, id: SlotId) -> Option<PendingRto> {
-        self.pending_mark(id).map(PendingMark::rto)
+        self.pending_mark(id).map(|m| m.rto)
     }
 
     fn pending_mark(&self, id: SlotId) -> Option<PendingMark> {

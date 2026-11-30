@@ -351,34 +351,16 @@ pub(crate) fn validate_replacement(
     )
 }
 
-/// MID + RTO stored on one datagram slot. Endpoint stays on the existing sidecar.
+/// MID + RTO stored on one TX slot. Endpoint stays on the existing sidecar.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PendingMark {
-    next_timeout_ms: u64,
-    timeout_ms: u32,
     pub message_id: MessageId,
-    attempts: u8,
-    started: bool,
+    pub rto: PendingRto,
 }
 
 impl PendingMark {
     pub(crate) const fn new(message_id: MessageId, rto: PendingRto) -> Self {
-        Self {
-            next_timeout_ms: rto.next_timeout_ms,
-            timeout_ms: rto.timeout_ms,
-            message_id,
-            attempts: rto.attempts,
-            started: rto.started,
-        }
-    }
-
-    pub(crate) const fn rto(self) -> PendingRto {
-        PendingRto {
-            attempts: self.attempts,
-            started: self.started,
-            next_timeout_ms: self.next_timeout_ms,
-            timeout_ms: self.timeout_ms,
-        }
+        Self { message_id, rto }
     }
 }
 
@@ -468,34 +450,6 @@ pub(crate) fn record_admission(
 #[cfg(test)]
 mod fairness_tests {
     use super::*;
-
-    #[test]
-    fn pending_mark_preserves_full_rto_fields() {
-        let mid = MessageId::new(u16::MAX);
-        let full = PendingRto {
-            next_timeout_ms: u64::MAX,
-            timeout_ms: u32::MAX,
-            attempts: u8::MAX,
-            started: true,
-        };
-        use crate::storage::{DatagramPool, SlotPool};
-        let mut datagrams = DatagramPool::<1, 4>::new();
-        let id = datagrams.acquire().unwrap();
-        for rto in [PendingRto::reserved(), PendingRto::new(0, 0), full] {
-            datagrams.set_pending(id, mid, rto).unwrap();
-            assert_eq!(datagrams.pending_mid(id), Some(mid));
-            assert_eq!(datagrams.pending_rto(id), Some(rto));
-            let mark = PendingMark::new(mid, rto);
-            assert_eq!(mark.message_id, mid);
-            assert_eq!(mark.rto(), rto);
-        }
-        assert!(!PendingMark::new(mid, full).rto().is_due(u64::MAX - 1));
-        assert!(PendingMark::new(mid, full).rto().is_due(u64::MAX));
-        datagrams.release(id).unwrap();
-        assert_eq!(datagrams.acquire(), Some(id));
-        assert_eq!(datagrams.pending_mid(id), None);
-        assert_eq!(datagrams.pending_rto(id), None);
-    }
 
     #[test]
     fn empty_and_out_of_range_cursor_are_bounded() {

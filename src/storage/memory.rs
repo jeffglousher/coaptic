@@ -577,8 +577,7 @@ where
         let due = super::pending::due_snapshot(expected, now_ms)?;
         match due.mark {
             Some(mark) => {
-                DatagramBytes::set_pending(&mut self.tx, due.id, mark.message_id, mark.rto())
-                    .ok()?;
+                DatagramBytes::set_pending(&mut self.tx, due.id, mark.message_id, mark.rto).ok()?;
             }
             None => {
                 DatagramBytes::clear_pending_mid(&mut self.tx, due.id).ok()?;
