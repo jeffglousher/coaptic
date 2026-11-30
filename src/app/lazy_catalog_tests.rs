@@ -50,7 +50,9 @@ fn dispatch<'a, const N: usize>(
     catalog: impl FnOnce() -> &'a mut [u8],
 ) -> Response<'a> {
     let (wire, len) = request_wire(code, path, None, 1);
-    let request = Request::from_decoded(decode(&wire[..len]).unwrap(), PEER, None).unwrap();
+    let request =
+        crate::app::request::DecodedTestRequest::new(decode(&wire[..len]).unwrap(), PEER).unwrap();
+    let request = request.view();
     site.dispatch_with_catalog(request, catalog)
 }
 

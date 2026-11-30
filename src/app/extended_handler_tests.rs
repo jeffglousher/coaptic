@@ -27,24 +27,24 @@ fn extended_token_request_dispatch_and_discovery() {
         Message::con(Code::GET, MessageId::new(9), token()).with_options(options.as_slice());
     let mut wire = [0; 64];
     let n = message.encode(&mut wire).unwrap();
-    let request = Request::from_decoded(
+    let request = crate::app::request::DecodedTestRequest::new(
         decode_with_token::<LongToken>(&wire[..n]).unwrap(),
         Endpoint::v4([192, 0, 2, 1], 5683),
-        None,
     )
     .unwrap();
+    let request = request.view();
     let mut scratch = LinkFormatScratch::<1>::new();
     let response = site.dispatch(request, scratch.as_mut());
     assert_eq!(response.payload(), b"value");
     let bad_method =
         Message::con(Code::POST, MessageId::new(10), token()).with_options(options.as_slice());
     let n = bad_method.encode(&mut wire).unwrap();
-    let request = Request::from_decoded(
+    let request = crate::app::request::DecodedTestRequest::new(
         decode_with_token::<LongToken>(&wire[..n]).unwrap(),
         Endpoint::v4([192, 0, 2, 1], 5683),
-        None,
     )
     .unwrap();
+    let request = request.view();
     assert_eq!(
         site.dispatch(request, scratch.as_mut()).code(),
         Code::METHOD_NOT_ALLOWED
@@ -57,12 +57,12 @@ fn extended_token_request_dispatch_and_discovery() {
     let discovery = Message::con(Code::GET, MessageId::new(11), token())
         .with_options(discovery_options.as_slice());
     let n = discovery.encode(&mut wire).unwrap();
-    let request = Request::from_decoded(
+    let request = crate::app::request::DecodedTestRequest::new(
         decode_with_token::<LongToken>(&wire[..n]).unwrap(),
         Endpoint::v4([192, 0, 2, 1], 5683),
-        None,
     )
     .unwrap();
+    let request = request.view();
     assert_eq!(
         site.dispatch(request, scratch.as_mut()).payload(),
         b"</sensor>"

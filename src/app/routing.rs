@@ -8,7 +8,7 @@
 
 use crate::message::{Code, OwnedToken, Token};
 
-use super::request::Request;
+use super::request::{Request, RequestParts};
 use super::response::Response;
 
 /// Function pointer stored in a [`MethodRouter`].
@@ -32,7 +32,7 @@ impl<T: OwnedToken> SnapshotSource<T> {
     pub(crate) fn snapshot(
         self,
         interest: &crate::storage::ObserveInterest<T>,
-        association: Option<super::Association>,
+        association: Option<&super::Association>,
     ) -> Option<Response<'static, T>> {
         match self {
             Self::Plain(source) => Some(source()),
@@ -42,10 +42,10 @@ impl<T: OwnedToken> SnapshotSource<T> {
                     &selection.bytes[..usize::from(selection.len)],
                 )
                 .ok()?;
-                let request = Request::from_decoded(parsed, interest.endpoint().physical(), None)
-                    .ok()?
-                    .with_association(association);
-                Some(source(request))
+                let mut parts =
+                    RequestParts::from_decoded(&parsed, interest.endpoint().physical()).ok()?;
+                parts.set_handler_context(None, association, false);
+                Some(source(parts.view(parsed)))
             }
         }
     }

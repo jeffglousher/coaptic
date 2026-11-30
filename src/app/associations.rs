@@ -177,7 +177,7 @@ pub(crate) trait ContextStorage<const REQUESTS: usize, K: OwnedToken = Token> {
     fn has_live_requests(&self) -> bool;
     #[cfg(feature = "oscore")]
     fn checkpoints(&self, commit: &mut super::oscore::CheckpointCommit<'_>) -> bool;
-    fn association(&self, peer: Endpoint) -> Option<Association>;
+    fn association(&self, peer: Endpoint) -> Option<&Association>;
     #[cfg(feature = "oscore")]
     fn is_some(&self) -> bool;
 }
@@ -291,14 +291,14 @@ impl<const R: usize, const A: usize, K: OwnedToken> ContextStorage<R, K> for Sto
             .flatten()
             .all(|row| commit(row.association, row.context.replay_checkpoint()))
     }
-    fn association(&self, peer: Endpoint) -> Option<Association> {
+    fn association(&self, peer: Endpoint) -> Option<&Association> {
         #[cfg(feature = "oscore")]
         {
             self.lookup_rows()
                 .iter()
                 .flatten()
                 .filter(|row| !row.revoked)
-                .filter_map(|row| row.association)
+                .filter_map(|row| row.association.as_ref())
                 .find(|a| a.route == peer)
         }
         #[cfg(not(feature = "oscore"))]
@@ -338,7 +338,7 @@ impl<const R: usize, K: OwnedToken> ContextStorage<R, K> for Option<BoundedSecur
         self.as_ref()
             .is_some_and(|ctx| commit(None, ctx.replay_checkpoint()))
     }
-    fn association(&self, _: Endpoint) -> Option<Association> {
+    fn association(&self, _: Endpoint) -> Option<&Association> {
         None
     }
     fn is_some(&self) -> bool {
