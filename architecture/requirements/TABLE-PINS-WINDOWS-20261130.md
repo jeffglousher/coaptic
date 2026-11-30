@@ -40,20 +40,20 @@ Working-set deltas are candidate minus the mean of the two previous runs, with t
 | unprotected-64-800 | +35 / 2 | +35 / 2 | -1 / 8 | +35 / 2 |
 | unprotected-64-cap | +39 / 6 | +38 / 8 | +12 / 10 | +38 / 8 |
 
-The candidate’s post-read working set was higher in all 32 paired windows. Private commit changed in both directions across the cells. Independently, x64 layout probes with equivalent production storage source found AllocMemory at 664→592 bytes and Engine at 760→688 bytes. Plain and blockwise allocated App instantiations in that synchronous probe also each saved 72 bytes. The 12 checked allocator request layouts were identical. The matched asynchronous fixture reports its own inline App and borrowed loop future in every row.
+The candidate’s warm and post-read working sets were higher than both previous launches in all 32 comparisons. After reads, the smallest gap to either control was 8 KiB. Paired cell medians ranged from +25 to +39 KiB. Private commit changed in both directions across the cells. Independently, x64 layout probes with equivalent production storage source found AllocMemory at 664→592 bytes and Engine at 760→688 bytes. Plain and blockwise allocated App instantiations in that synchronous probe also each saved 72 bytes. The 12 checked allocator request layouts were identical. The matched asynchronous fixture reports its own inline App and borrowed loop future in every row.
 
 ## OSCORE capacity repeat and page attribution
 
-The broad 64-byte OSCORE capacity signal was −5.04% achieved rate, +6.07% charged server CPU, +4.51% cycles and +23.29% p99 against the paired previous mean. A separate 18-window repeat used all six orders of candidate and identical previous controls, with 432,000 verified reads. Its signed metrics split three to three and remained inside the median identical-control spread. Server/client cycle correlation was 0.99944 across all 18 windows. Compiler and profiler exclusions passed at the measurement boundaries. An optional host counter hook did not attach, so other system load cannot be classified.
+The broad 64-byte OSCORE capacity signal was −5.04% achieved rate, +6.07% charged server CPU, +4.51% cycles and +23.29% p99 against the paired previous mean. The broad p99 increase sits within its 26.0% identical-arm spread. A separate 18-window repeat used all six orders of candidate and identical previous controls, with 432,000 verified reads. Rate, charged server CPU, server and client cycles, and p99 each split three orders in either direction. The paired median for each fell within its median identical-control spread. Individual orders varied substantially. Rate exceeded the magnitude of its own order’s control difference in five of six orders. Working set rose in all six, by 26 to 44 KiB. Server/client cycle correlation was 0.99944 across all 18 windows. Compiler and profiler exclusions passed at the measurement boundaries. An optional host counter hook did not attach, so other system load cannot be classified.
 
 | Measure | Repeat delta | Identical previous spread |
 | --- | ---: | ---: |
 | rate | -0.98% | 4.53% |
-| sCPU | -0.66% | 4.48% |
-| sCycles | +0.86% | 3.28% |
-| cCycles | +1.21% | 3.96% |
+| Server process CPU | -0.66% | 4.48% |
+| Server cycles | +0.86% | 3.28% |
+| Client cycles | +1.21% | 3.96% |
 | p99 | +2.22% | 9.24% |
-| sWS | +0.63% | 0.16% |
+| Server working set | +0.63% | 0.16% |
 
 A separate 18-window page classification used the same orders and checkpoint immediately after CPU/read capture. It verified 432,000 additional reads. QueryWorkingSet enumerated resident pages of the exact server process, and VirtualQueryEx classified their allocation type. Mapped-file identity was used internally to distinguish the server PE from other images. Only page category totals were exported. A privatized image page can retain the image allocation type, so the receipt preserves the separate count with the shareable bit clear. No pages were touched or locked by the probe. [QueryWorkingSet](https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-queryworkingset) [VirtualQueryEx](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualqueryex)
 
@@ -67,7 +67,7 @@ A separate 18-window page classification used the same orders and checkpoint imm
 | Mapped data | +0 | 0 | 0 |
 | Committed private bytes | -6 | 8 | 0 |
 
-The page enumeration was 28–32 KiB below the process working-set snapshot in every window. Its paired median delta matched the process counter, at +23 KiB. The main image added nine resident pages in all six paired rounds despite a smaller on-disk .text section. The probe classifies executable-image residency as a whole and does not identify specific code or data sections. The warm checkpoint shows the extra working set before the measured reads. The pin-only candidate stays withheld on this measured whole-process regression.
+The main image added nine 4 KiB shareable resident pages in each of six rounds. Private residency fell in every round, by 6–14 KiB. The process working-set increases ranged from 18 to 30 KiB, with a median of 23 KiB in this cohort. The page enumeration was 28–32 KiB below the process counter. Paired deltas agreed in five rounds. In the sixth, classification gave +22 KiB and the process counter gave +18 KiB. The on-disk .text section was smaller in the candidate. The probe classifies executable-image residency as a whole and does not identify specific code or data sections. The warm checkpoint shows the extra working set before the measured reads. The pin-only candidate stays withheld on this measured whole-process regression.
 
 ## Direct original and scoped profiling
 
