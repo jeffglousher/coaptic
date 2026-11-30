@@ -81,11 +81,11 @@ da22d5e8afe84cf0da12542960479fbec1d7ccecf36208a39bb4246cce37ee9b
 and f0380ea6c01ece178ea966dfe92da0575c99c8c4b7cf955ffd63427296f869c9.
 
 The Linux eight-cell cohort compared the integrated release, the previous
-release, an identical repeat and stock libcoap at revision 851533c. It
+release, a second run of the previous ELF and stock libcoap at revision 851533c. It
 verified 96 windows, 515,200 reads and 3,065,600 datagrams in each direction,
 with four refusal checks and separate wire checks. Each 4 KiB workload ran in
 four orders, and each 64-byte workload ran in two. A
-six-order follow-up at 800 reads/s for both 64-byte security modes verified
+six-order follow-up using the integrated ELF twice and stock libcoap at 800 reads/s for both 64-byte security modes verified
 36 windows, 172,800 reads and 345,600 datagrams in each direction. The Linux
 table uses that follow-up for its 64-byte paced rows. The other rows use the
 eight-cell cohort, and the phase results remain separate. The integrated
@@ -180,6 +180,17 @@ The integrated build used less server CPU in 13 of 16 capacity pairs and 10
 of 16 paced pairs. The capacity medians saved 3.5–8.7%. The 50% server CPU target remains open separately for unprotected and
 established OSCORE traffic. The paced
 64-byte unprotected server also still costs more than stock libcoap on Windows.
+
+At single-reader capacity the Windows kernel alone used more than half the original **total** server CPU in 15 of 16 paired comparisons. Half the original total is the whole budget for a 50% reduction. For example, the 4 KiB unprotected read had a median budget of 54.90 µs and already spent 68.62 µs in kernel mode, before counting Rust or runtime user-mode work. Reducing application work can save CPU. Meeting the full target in these conditions also requires reducing kernel work per verified read. The split comes from process accounting during profiler-off runs. It includes kernel work charged to the process and does not assign every kernel cycle to a specific syscall.
+
+| Security | Body B | Half original total µs | Current user µs | Current kernel µs | Paired kernel excess over budget µs | Pairs over budget |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| unprotected | 64 | 13.51 | 7.81 | 17.58 | 4.07 | 4/4 |
+| unprotected | 4096 | 54.90 | 31.67 | 68.62 | 13.72 | 4/4 |
+| OSCORE | 64 | 14.00 | 7.49 | 19.53 | 5.21 | 4/4 |
+| OSCORE | 4096 | 62.29 | 43.29 | 76.01 | 13.20 | 3/4 |
+
+Each quantity is per verified read. The excess is computed within rounds. Separate medians of user and kernel time need not add to the displayed median total. In the one pair below budget, the protected 4 KiB server used 61.23 µs in kernel mode against 62.29 µs available. One Windows accounting tick contributes 2.11 µs/read at that window length. The estimate belongs to this matched single-reader workload. [Original and integrated process counters](OBSERVE-IDLE-WINDOWS-20261130.json.gz)
 
 Against the same-path immediate baseline, Windows paced throughput was stable
 and server cycles per read fell 0.38–2.51% across the four cells. The integrated executable missed 13 paced periods across its 16 paced

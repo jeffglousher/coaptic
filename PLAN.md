@@ -1,11 +1,27 @@
 # Project plan
 
-Updated 2026-11-30 UTC after checking ordinary Observe dispatch on Windows, native Linux and the ESP32-S3 target ABI.
+Updated 2026-11-30 UTC after checking separate-response admission across independent peers.
 Current effort: **performance**, with reliability as an acceptance condition.
 This is the current status and work order. Detailed results live in linked
 [evidence and history](architecture/requirements/PROJECT-HISTORY-20261117.md).
 
 ## Current position
+
+With two independent clients on native Linux, Coaptic and stock libcoap each
+served about 38,000 verified unprotected 64-byte reads/s. With four clients,
+Coaptic refused the fourth request while three response CONs awaited ACKs.
+Libcoap completed all four. Both served all four original sockets after ACK
+release. A local regression raises the TX capacity from four to five, which
+also adds one exchange row. With five slots, all four responses can remain
+pending together and the control reserve stays available. Duplicates replay
+the original ACK in both configurations. [Peer counts, costs and recovery](architecture/requirements/MULTIPEER-READS-20261130.md)
+
+Windows kernel CPU alone exceeded the entire 50% target budget in 15 of 16
+single-reader capacity pairs. At the current wire exchange, the target requires
+a reduction in kernel time per read as well as investigation of user-mode work.
+Caching response validity increased protected refusal time by 3.79% and left
+ordinary reads within run-to-run variation. The candidate was discarded.
+[Original CPU budgets](architecture/requirements/OBSERVE-IDLE-20261130.md) · [Response validation trials](architecture/requirements/RESPONSE-VALIDATION-20261130.md)
 
 Ordinary GET at `0dcfd38` skips a nested 3,264-byte Observe helper frame
 on the ESP32-S3 target. Measured single-reader capacity exceeded stock libcoap
