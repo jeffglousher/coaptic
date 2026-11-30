@@ -1,11 +1,17 @@
 # Project plan
 
-Updated 2026-11-30 UTC during qualification of the allocated protocol tables.
+Updated 2026-11-30 UTC during qualification of Observe wake scheduling.
 Current effort: **performance**, with reliability as an acceptance condition.
 This is the current status and work order. Detailed results live in linked
 [evidence and history](architecture/requirements/PROJECT-HISTORY-20261117.md).
 
 ## Current position
+
+At `27dad9b`, 32 pending Observe subscriptions on one held peer required one
+congestion check per wake decision, down from 32. Median Windows wake time
+fell from 3,812 to 513 ns. Authenticated notification delivery resumed after
+the other association's ACK on the same physical endpoint. The normal-read
+CPU goals remain open in both security modes. [Wake decisions and delivery](architecture/requirements/OBSERVE-SHARED-PEER-20261130.md)
 
 The three empty table pin headers at `42be1f7` cost 72 inline bytes on
 x64 and 40 on the allocated ESP32-S3 target. Removing them increased
