@@ -1,0 +1,28 @@
+{
+  "source": "5b62e88f8dca520b7e645c8ba0f7d2b1c09c4251",
+  "results": {
+    "all": {
+      "passed": 1745,
+      "ignored": 1,
+      "failed": 0,
+      "suites": 51,
+      "log_sha256": "8eb7ee70e1ddf26c2e71079d58a1b4579dfefae9a60d40c1c66b8eec334257e9",
+      "cargo_features": "--all-features",
+      "clippy_all_targets_deny_warnings_sha256": "d9e93308bbe7a337979e82af8d44604655dcc516121e5c049e51bc19b845c8bd"
+    },
+    "minimal": {
+      "passed": 1074,
+      "ignored": 1,
+      "failed": 0,
+      "suites": 51,
+      "log_sha256": "4cff054f9432de4321c740267ab8fb66d8734eef6853648996015b4aad112e83",
+      "cargo_features": "--no-default-features",
+      "clippy_all_targets_deny_warnings_sha256": "2a56d69e919c4480e825a16425ce708c02eed47dce13cb1a6715eb9d2cc1c27c"
+    }
+  },
+  "production_files": {
+    "src/app/mod.rs": "43698361bc7e580fc6993950897cd8d6c9a8a99f1da63f1e1f7eb00bd47d2ae5",
+    "src/app/tests.rs": "3c2d25a0d0929c202d9ad52e8280e2ae371116f1ed53727eed10271a56143b8f",
+    "src/storage/engine.rs": "5cc8e8dd8e505f06fa2688fc92dc0a8421b73e46b05c3e4e2957120121ef244e"
+  }
+}
