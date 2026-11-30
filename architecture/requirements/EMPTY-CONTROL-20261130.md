@@ -1,0 +1,21 @@
+# Empty ACK staging saved a copy but did not improve complete reads
+
+We withheld the `5b62e88` trial. A separate confirmable response generates an empty four-byte ACK on the server's receive path. Recognizing its exact shape in the received slot saved one copy and a general decode per ACK. The isolated poll got faster. Ordinary protected reads at 800/s showed higher server CPU on both hosts, and the throughput and latency improvements did not repeat across matched network trials.
+
+## What the experiment changed
+
+Only an exact version-1, empty-token, empty-code, four-byte ACK or RST qualified. Token storage still checked its ability to represent the empty token. The normal control handler still resolved the owner, retired the transmitted CON and advanced Observe, Call and blockwise state. Every other shape went through the full decoder. The fixture counted both empty ACKs per block on all servers. A verified read saved four staging bytes at 64 bytes and 16 at 4 KiB.
+
+In a release Linux in-memory poll, handling a matched empty ACK took 7.46 ns less with fixed storage and 34.29 ns less with allocated storage. The identical-launch spreads were 2.10 and 8.29 ns. Both changes repeated in all six orders. Counter builds verified the reduction in copied bytes. A separate batched control timed 37,748,736 idle polls. Its allocated result moved −0.008 ns against a 0.076 ns identical spread. The first probe used the earlier table-layout trial. The batched idle and real UDP results use the production layout. [Isolated poll and copy counts](EMPTY-CONTROL-LINUX-POLL-20261130.json.gz) · [Batched idle controls](EMPTY-CONTROL-LINUX-IDLE-20261130.json.gz)
+
+## What happened on sockets
+
+The native Linux UDP comparison verified 550,400 reads with 2,483,200 datagrams in each direction. All p99 and capacity-rate changes fit within the variation between identical previous binaries. At 800/s the 4 KiB unprotected case saved 3.02 µs of scheduled server time per read, with 0.25 µs identical spread. The 64-byte OSCORE case cost 0.64 µs more against a 0.36 µs spread. It used more scheduled server time than both previous launches in each of four orders. The receipt includes separate server and client CPU, run-queue time, p50, p99, rate and RSS for the two Rust builds, the identical repeat and stock C. [All Linux UDP results](EMPTY-CONTROL-LINUX-UDP-20261130.json.gz)
+
+Windows verified 2,219,120 reads in 214 windows. The first cohort showed higher unprotected capacity p99 at both sizes. Independent six-order repeats narrowed that difference to +1.25 and +1.20 µs, within identical spreads of 10.25 and 5.20 µs. The 4 KiB repeat had 1.85% lower throughput and 1.85% higher server cycles. The broad comparison gave the opposite directions. Small paced OSCORE server CPU charge rose 17.36% while cycles fell 2.38%. The Windows process CPU tick and the short windows limit the precision of that CPU measurement. Against the original project the trial fell short of the 50% server CPU reduction in both modes. [Windows peer comparison, original baselines, repeat controls and profiling overhead](EMPTY-CONTROL-WINDOWS-20261130.md)
+
+The process-scoped sampler found the Windows worker waiting in 88 of 99 candidate observations on the unprotected run and 95 of 102 under OSCORE. The stack walker itself added about 6.3 ms to p99. A rare decoder frame cannot quantify exclusive decoder CPU. The CPU, throughput and latency results used for the decision came from observer-off runs. The full Windows regression gates passed 1,745 and 1,074 tests, with strict Clippy in both configurations. [Correctness and source identities](EMPTY-CONTROL-CHECKS-20261130.json)
+
+## Independent Windows socket-readiness control
+
+A synchronous single-socket fixture at production revision `0be7740` compared Mio readiness with Winsock select inside one release executable. Across 86,400 verified reads, paced server cycles moved +7.56% and −0.68% in two reversed orders. In the capacity bracket, select reduced completed reads/s by 3.49% and used 9.17% more server cycles per read. Both APIs returned the same successful packets. Fewer empty receive attempts in the capacity control did not make the complete read cheaper. We kept the existing adapter. [Readiness measurements, controls and wire counts](WINDOWS-READINESS-CONTROL-20261130.json.gz)
