@@ -1,11 +1,18 @@
 # Project plan
 
-Updated 2026-11-30 UTC after qualifying allocated receive-slot memory.
+Updated 2026-11-30 UTC during qualification of the allocated protocol tables.
 Current effort: **performance**, with reliability as an acceptance condition.
 This is the current status and work order. Detailed results live in linked
 [evidence and history](architecture/requirements/PROJECT-HISTORY-20261117.md).
 
 ## Current position
+
+Removing three empty pin-vector headers from allocated storage at `42be1f7`
+reduced the Linux server App by 72 bytes and an allocated ESP32-S3 target
+App by 40 bytes. Heap requests and fixed-profile layouts stayed the same.
+Across eight matched Linux workloads, changes in throughput, p99 and server
+scheduled CPU stayed within the identical-executable spread.
+[Memory, wire checks and Linux peer comparison](architecture/requirements/TABLE-PINS-20261130.md)
 
 Removing the outgoing retry record from four allocated receive slots saved 96
 requested bytes on Windows. Native Linux 4 KiB OSCORE capacity fell by 1.0%
