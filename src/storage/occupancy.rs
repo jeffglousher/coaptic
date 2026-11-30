@@ -207,28 +207,26 @@ impl<const N: usize, const PINS: usize> Occupancy<N, PINS> {
 
 /// Runtime occupancy for the `alloc` backend. Flags are allocated once.
 #[cfg(feature = "alloc")]
-pub(crate) struct HeapOccupancy<Pins = alloc::vec::Vec<bool>> {
+pub(crate) struct HeapOccupancy {
     occupied: alloc::vec::Vec<bool>,
-    pinned: Pins,
+    pinned: alloc::vec::Vec<bool>,
     cursor: usize,
     count: usize,
 }
 
 #[cfg(feature = "alloc")]
-impl HeapOccupancy<[bool; 0]> {
+impl HeapOccupancy {
     /// Tables have no Access/pin path; pool references remain payload state.
+    /// Keep the empty Vec header inline, omitting only its unused backing array.
     pub(crate) fn new_unpinned(n: usize) -> Result<Self, crate::error::BuildError> {
         Ok(Self {
             occupied: super::alloc_memory::try_array(n, || Ok(false))?,
-            pinned: [],
+            pinned: alloc::vec::Vec::new(),
             cursor: 0,
             count: 0,
         })
     }
-}
 
-#[cfg(feature = "alloc")]
-impl HeapOccupancy {
     pub(crate) fn new(n: usize) -> Result<Self, crate::error::BuildError> {
         Ok(Self {
             occupied: super::alloc_memory::try_array(n, || Ok(false))?,
@@ -237,37 +235,34 @@ impl HeapOccupancy {
             count: 0,
         })
     }
-}
 
-#[cfg(feature = "alloc")]
-impl<Pins: AsRef<[bool]> + AsMut<[bool]>> HeapOccupancy<Pins> {
     pub(crate) fn acquire(&mut self) -> Option<SlotId> {
         if self.count == self.occupied.len() {
             return None;
         }
-        let id = acquire(&mut self.occupied, self.pinned.as_mut(), &mut self.cursor)?;
+        let id = acquire(&mut self.occupied, &mut self.pinned, &mut self.cursor)?;
         self.count += 1;
         debug_assert_eq!(self.count, occupied_count(&self.occupied));
         Some(id)
     }
 
     pub(crate) fn release(&mut self, id: SlotId) -> Result<(), SlotError> {
-        release(&mut self.occupied, self.pinned.as_ref(), id)?;
+        release(&mut self.occupied, &self.pinned, id)?;
         self.count -= 1;
         debug_assert_eq!(self.count, occupied_count(&self.occupied));
         Ok(())
     }
 
     pub(crate) fn try_pin(&mut self, id: SlotId) -> Result<(), SlotError> {
-        try_pin(&self.occupied, self.pinned.as_mut(), id)
+        try_pin(&self.occupied, &mut self.pinned, id)
     }
 
     pub(crate) fn pin_flag_mut(&mut self, id: SlotId) -> Option<&mut bool> {
-        self.pinned.as_mut().get_mut(id.index())
+        self.pinned.get_mut(id.index())
     }
 
     pub(crate) fn is_pinned(&self, id: SlotId) -> bool {
-        is_pinned(self.pinned.as_ref(), id)
+        is_pinned(&self.pinned, id)
     }
 
     pub(crate) fn advance(&mut self, steps: usize) {
@@ -510,7 +505,7 @@ mod tests {
             let mut model = alloc::vec![false; n];
             let mut cursor = 0;
             assert_eq!(occ.slot_count(), n);
-            assert_eq!(core::mem::size_of_val(&occ.pinned), 0);
+            assert_eq!(occ.pinned.capacity(), 0);
             for round in 0..(2 * n + 3) {
                 let steps = round * 5 + 1;
                 occ.advance(steps);
