@@ -432,6 +432,10 @@ fn malformed_block2_is_bad_option() {
     assert_eq!(parsed.code, Code::BAD_OPTION);
     assert_ne!(parsed.code, Code::CONTENT, "must not ignore bad Block2");
     assert_eq!(parsed.content_format, Some(ContentFormat::PROBLEM_DETAILS));
+    assert_eq!(
+        &parsed.payload[..parsed.payload_len],
+        b"\xa2\x20\x6aBad Option\x23\x18\x82",
+    );
     assert_eq!(app.engine_mut().rx_occupied(), 0);
     assert_eq!(app.engine_mut().tx_occupied(), 0);
 }
@@ -439,8 +443,13 @@ fn malformed_block2_is_bad_option() {
 #[test]
 fn unrecognized_critical_option_is_bad_option() {
     let peer = Endpoint::v4([192, 0, 2, 1], 5683);
-    let extra = [Opt::new(OptionNumber::new(65001), &[])];
+    let extra = [
+        Opt::new(OptionNumber::new(65001), &[]),
+        Opt::new(OptionNumber::new(65001), &[]),
+        Opt::new(OptionNumber::new(65003), &[]),
+    ];
     let (wire, n) = encode_req_extra(Code::GET, &["sensors", "temp"], &extra, &[]);
+    let request = decode(&wire[..n]).unwrap();
     let mut app = app_with_site(Loopback {
         inbox: Some((peer, wire, n)),
         last_send: None,
@@ -455,13 +464,87 @@ fn unrecognized_critical_option_is_bad_option() {
         "must not dispatch unknown critical"
     );
     assert_eq!(parsed.content_format, Some(ContentFormat::PROBLEM_DETAILS));
-    let (_, wire, n) = app.transport().last_send.as_ref().unwrap();
-    let decoded = decode(&wire[..*n]).unwrap();
-    let details = crate::ProblemDetails::decode(decoded.payload()).unwrap();
-    assert_eq!(details.unprocessed_options().next(), Some(65001));
-    assert_eq!(details.unprocessed_options().len(), 1);
+    let first = app.transport().last_send.unwrap();
+    let format = ContentFormat::PROBLEM_DETAILS.encode();
+    let options = [Opt::content_format(&format)];
+    let mut expected = [0; 256];
+    let expected_len = encode(
+        &Message::new(
+            Type::Acknowledgement,
+            Code::BAD_OPTION,
+            request.message_id(),
+        )
+        .with_token(request.token())
+        .with_options(&options)
+        .with_payload(b"\xa3\x20\x6aBad Option\x23\x18\x82\x27\x19\xfd\xe9"),
+        &mut expected,
+    )
+    .unwrap();
+    assert_eq!(first.0, peer);
+    assert_eq!(&first.1[..first.2], &expected[..expected_len]);
+
+    app.transport_mut().last_send = None;
+    app.transport_mut().inbox = Some((peer, wire, n));
+    app.poll(1).expect("duplicate");
+    let replay = app.transport().last_send.unwrap();
+    assert_eq!(replay.0, first.0);
+    assert_eq!(&replay.1[..replay.2], &first.1[..first.2]);
     assert_eq!(app.engine_mut().rx_occupied(), 0);
     assert_eq!(app.engine_mut().tx_occupied(), 0);
+}
+
+#[cfg(feature = "oscore")]
+#[test]
+fn protected_unknown_critical_option_replays_the_authenticated_refusal() {
+    use crate::oscore::{DeriveParams, SecurityContext};
+
+    let context = |sender, recipient| {
+        SecurityContext::derive(DeriveParams {
+            master_secret: &[3; 16],
+            master_salt: &[],
+            sender_id: sender,
+            recipient_id: recipient,
+            id_context: &[],
+        })
+        .unwrap()
+    };
+    let mut client = context(&[1], &[2]);
+    let peer = Endpoint::v4([192, 0, 2, 1], 5683);
+    let token = Token::from_checked(&[7]);
+    let opts = [Opt::new(OptionNumber::new(65001), &[])];
+    let request = Message::new(Type::Confirmable, Code::GET, MessageId::new(17))
+        .with_token(token)
+        .with_options(&opts);
+    let mut wire = [0; 256];
+    let n = client.protect_request(&request, &mut wire).unwrap();
+    let mut app = app_with_site(Loopback {
+        inbox: Some((peer, wire, n)),
+        last_send: None,
+    });
+    app.set_oscore(&mut Some(context(&[2], &[1]))).unwrap();
+    app.poll(0).unwrap();
+    let first = app.transport().last_send.unwrap();
+    let outer = decode(&first.1[..first.2]).unwrap();
+    assert!(outer.oscore().is_some());
+    let mut scratch = [0; 256];
+    let reply = client
+        .unprotect_response(&outer, client.lookup(token).unwrap(), &mut scratch)
+        .unwrap();
+    assert_eq!(reply.code(), Code::BAD_OPTION);
+    assert_eq!(
+        reply.content_format(),
+        Some(Ok(ContentFormat::PROBLEM_DETAILS))
+    );
+    assert_eq!(
+        reply.payload(),
+        b"\xa3\x20\x6aBad Option\x23\x18\x82\x27\x19\xfd\xe9"
+    );
+
+    app.transport_mut().last_send = None;
+    app.transport_mut().inbox = Some((peer, wire, n));
+    app.poll(1).unwrap();
+    let replay = app.transport().last_send.unwrap();
+    assert_eq!(&replay.1[..replay.2], &first.1[..first.2]);
 }
 
 #[test]

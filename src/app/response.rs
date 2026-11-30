@@ -429,6 +429,29 @@ impl<'a, T: OwnedToken> Response<'a, T> {
         Self::new(code).with_problem(Some(title), None)
     }
 
+    /// Construct a fresh 4.02 with the first unknown critical option, if any.
+    pub(super) fn bad_option(number: Option<crate::message::OptionNumber>) -> Self {
+        const TITLE: &str = "Bad Option";
+        if let Some(number) = number {
+            let mut bytes = [0; INLINE_PAYLOAD];
+            let result = ProblemDetails::new(Code::BAD_OPTION)
+                .title(TITLE)
+                .with_unprocessed_options(&[u64::from(number.get())])
+                .and_then(|details| details.encode(&mut bytes));
+            if let Ok(len) = result {
+                let mut response = Self::new(Code::BAD_OPTION);
+                response.set_problem_payload(Payload::Inline {
+                    bytes,
+                    len: len as u16,
+                });
+                return response;
+            }
+        }
+        // A malformed known option supplies no number. Also keep a valid
+        // 4.02 if a future payload limit prevents encoding the third field.
+        Self::titled_problem(Code::BAD_OPTION, TITLE)
+    }
+
     /// Add RFC 9290 unprocessed option numbers to a problem response.
     /// Existing valid problem fields are preserved. Other payloads are replaced
     /// with a problem map carrying this response's code. Apply this after
@@ -1769,6 +1792,23 @@ mod assembled_hold_tests {
                 panic!("expected an inline problem");
             };
             assert_eq!(stored, bytes);
+        }
+    }
+
+    #[test]
+    fn fresh_bad_option_uses_the_shortest_cbor_integer() {
+        use crate::message::{OptionNumber, Token};
+        let prefix = b"\xa3\x20\x6aBad Option\x23\x18\x82\x27";
+        for (number, integer) in [
+            (13, &[0x0d][..]),
+            (23, &[0x17]),
+            (24, &[0x18, 0x18]),
+            (255, &[0x18, 0xff]),
+            (256, &[0x19, 0x01, 0x00]),
+            (65535, &[0x19, 0xff, 0xff]),
+        ] {
+            let problem = Response::<Token>::bad_option(Some(OptionNumber::new(number)));
+            assert_eq!(problem.payload().strip_prefix(prefix), Some(integer));
         }
     }
 }

@@ -3850,14 +3850,7 @@ where
             oscore: oscore_req,
             request: parsed.code(),
         };
-        let mut response = Response::titled_problem(Code::BAD_OPTION, "Bad Option");
-        if let Some(number) = options.unknown_critical {
-            // A single u16 option fits the fixed problem payload. Preserve a
-            // valid 4.02 fallback if the compact encoder's limits ever change.
-            response = response
-                .unprocessed_options(&[u64::from(number.get())])
-                .unwrap_or(response);
-        }
+        let response = Response::bad_option(options.unknown_critical);
         let outcome = send_response(
             engine,
             io,

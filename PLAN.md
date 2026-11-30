@@ -7,6 +7,11 @@ This is the current status and work order. Detailed results live in linked
 
 ## Current position
 
+An unknown critical option at `f79ec0c` produces its complete 4.02 problem
+in one encode. Verified Windows in-memory dispatch saved 33.0% and 33.7%
+in two cohorts, faster in all 18 comparisons. A small healthy GET slowdown
+in the first cohort did not repeat in twelve further pairs. [Measurements and wire checks](architecture/requirements/CRITICAL-OPTION-ENCODE-20261130.md)
+
 Public problem text setters at `3b96c2b` borrow the surviving text. They took
 5.1–14.4% less time in ten Windows setter workloads, with all six pairs faster
 in each workload. Healthy Windows and Linux server code matched the previously
