@@ -7,6 +7,13 @@ This is the current status and work order. Detailed results live in linked
 
 ## Current position
 
+Public problem text setters at `3b96c2b` borrow the surviving text. They took
+5.1–14.4% less time in ten Windows setter workloads, with all six pairs faster
+in each workload. Healthy Windows and Linux server code matched the previously
+timed binaries, and both new executables passed wire checks. The constrained
+Site frame fell another 144 bytes. Physical ESP32-S3 timing and both original
+project server CPU targets remain open. [Results and limits](architecture/requirements/PUBLIC-PROBLEM-TEXT-20261130.md)
+
 At `6544d19`, twelve built-in refusal sites construct the final problem directly.
 Verified Windows dispatch took 11.4% less time for 4.04 and 13.7% less for 4.05.
 ESP32-S3 code reserves 816 fewer bytes between Site entry and a registered
