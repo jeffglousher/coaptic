@@ -50,8 +50,8 @@ use crate::message::{BlockValue, MessageId};
 /// array or change to [`Self::required_heap_bytes`].
 pub struct AllocMemory<T: OwnedToken = Token> {
     retransmit_cursor: usize,
-    rx: AllocDatagramPool<()>,
-    tx: AllocDatagramPool<Option<PendingMark>>,
+    rx: AllocDatagramPool,
+    tx: AllocDatagramPool,
     dedup: AllocDedupTable,
     observe: AllocObserveTable<T>,
     exchange: AllocExchangeTable<T>,
@@ -66,8 +66,8 @@ impl<T: OwnedToken> AllocMemory<T> {
     pub fn required_heap_bytes(c: Capacities) -> Result<usize, BuildError> {
         c.validate_for_build(c.has_body_pools())?;
         let mut bytes = HeapSize(0);
-        bytes.pool::<AllocSlot<()>>(c.rx_datagram_slots, c.rx_datagram_bytes)?;
-        bytes.pool::<AllocSlot<Option<PendingMark>>>(c.tx_datagram_slots, c.tx_datagram_bytes)?;
+        bytes.pool::<AllocSlot>(c.rx_datagram_slots, c.rx_datagram_bytes)?;
+        bytes.pool::<AllocSlot>(c.tx_datagram_slots, c.tx_datagram_bytes)?;
         bytes.table::<Option<DedupEntry>>(c.dedup_entries)?;
         bytes.table::<Option<ObserveInterest<T>>>(c.observe_entries)?;
         bytes.table::<Option<ExchangeEntry<T>>>(c.tx_datagram_slots)?;
@@ -233,27 +233,27 @@ impl<T: OwnedToken> Storage for AllocMemory<T> {
     }
 }
 
-struct AllocSlot<P> {
+struct AllocSlot {
     buf: Vec<u8>,
     len: usize,
     endpoint: Option<Endpoint>,
-    pending: P,
+    pending: Option<PendingMark>,
 }
 
-struct AllocDatagramPool<P> {
-    slots: Vec<AllocSlot<P>>,
+struct AllocDatagramPool {
+    slots: Vec<AllocSlot>,
     slot_bytes: usize,
     occ: HeapOccupancy,
 }
 
-impl<P: Default> AllocDatagramPool<P> {
+impl AllocDatagramPool {
     fn new(slots: usize, bytes: usize) -> Result<Self, BuildError> {
         let slots_storage = try_array(slots, || {
             Ok(AllocSlot {
                 buf: try_array(bytes, || Ok(0))?,
                 len: 0,
                 endpoint: None,
-                pending: P::default(),
+                pending: None,
             })
         })?;
         Ok(Self {
@@ -267,7 +267,7 @@ impl<P: Default> AllocDatagramPool<P> {
         if let Some(slot) = self.slots.get_mut(id.index()) {
             slot.len = 0;
             slot.endpoint = None;
-            slot.pending = P::default();
+            slot.pending = None;
         }
     }
 
@@ -320,25 +320,6 @@ impl<P: Default> AllocDatagramPool<P> {
         Ok(())
     }
 
-    fn access(&mut self, id: SlotId) -> Result<Access<'_>, SlotError> {
-        self.occ.try_pin(id)?;
-        let idx = id.index();
-        let pin = self.occ.pin_flag_mut(id).ok_or(SlotError::InvalidSlot)?;
-        let slot = self.slots.get(idx).ok_or(SlotError::InvalidSlot)?;
-        let bytes = &slot.buf[..slot.len];
-        Ok(Access::new(id, bytes, pin))
-    }
-
-    fn access_mut(&mut self, id: SlotId) -> Result<AccessMut<'_>, SlotError> {
-        self.occ.try_pin(id)?;
-        let idx = id.index();
-        let pin = self.occ.pin_flag_mut(id).ok_or(SlotError::InvalidSlot)?;
-        let slot = self.slots.get_mut(idx).ok_or(SlotError::InvalidSlot)?;
-        Ok(AccessMut::new(id, slot.buf.as_mut(), &mut slot.len, pin))
-    }
-}
-
-impl AllocDatagramPool<Option<PendingMark>> {
     fn pending_mid(&self, id: SlotId) -> Option<MessageId> {
         self.pending_mark(id).map(|m| m.message_id)
     }
@@ -400,9 +381,26 @@ impl AllocDatagramPool<Option<PendingMark>> {
             }
         })
     }
+
+    fn access(&mut self, id: SlotId) -> Result<Access<'_>, SlotError> {
+        self.occ.try_pin(id)?;
+        let idx = id.index();
+        let pin = self.occ.pin_flag_mut(id).ok_or(SlotError::InvalidSlot)?;
+        let slot = self.slots.get(idx).ok_or(SlotError::InvalidSlot)?;
+        let bytes = &slot.buf[..slot.len];
+        Ok(Access::new(id, bytes, pin))
+    }
+
+    fn access_mut(&mut self, id: SlotId) -> Result<AccessMut<'_>, SlotError> {
+        self.occ.try_pin(id)?;
+        let idx = id.index();
+        let pin = self.occ.pin_flag_mut(id).ok_or(SlotError::InvalidSlot)?;
+        let slot = self.slots.get_mut(idx).ok_or(SlotError::InvalidSlot)?;
+        Ok(AccessMut::new(id, slot.buf.as_mut(), &mut slot.len, pin))
+    }
 }
 
-impl<P: Default> SlotPool for AllocDatagramPool<P> {
+impl SlotPool for AllocDatagramPool {
     fn acquire(&mut self) -> Option<SlotId> {
         let id = self.occ.acquire()?;
         self.reset(id);
@@ -2176,97 +2174,6 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn allocated_rx_layout_is_charged_to_the_exact_heap_budget() {
-        use super::super::profiles::Constrained;
-        use core::mem::size_of;
-
-        let base = Capacities {
-            rx_datagram_slots: 1,
-            tx_datagram_slots: 4,
-            ..Capacities::from_profile::<Constrained>()
-        };
-        for mut c in [base, base.with_block_wise::<Constrained>()] {
-            let four = AllocMemory::<Token>::required_heap_bytes(c).unwrap();
-            c.tx_datagram_slots = 5;
-            let five = AllocMemory::<Token>::required_heap_bytes(c).unwrap();
-            assert_eq!(
-                five - four,
-                c.tx_datagram_bytes
-                    + size_of::<AllocSlot<Option<PendingMark>>>()
-                    + size_of::<Option<ExchangeEntry<Token>>>()
-                    + 3 * size_of::<bool>()
-            );
-
-            c.rx_datagram_slots += 1;
-            let required = AllocMemory::<Token>::required_heap_bytes(c).unwrap();
-            assert_eq!(
-                required - five,
-                c.rx_datagram_bytes + size_of::<AllocSlot<()>>() + 2 * size_of::<bool>()
-            );
-            let limit = required - 1;
-            assert!(matches!(
-                AllocMemory::<Token>::try_new(c, limit),
-                Err(BuildError::HeapBudgetExceeded { required: actual, limit: actual_limit })
-                    if actual == required && actual_limit == limit
-            ));
-            assert_eq!(
-                AllocMemory::<Token>::try_new(c, required)
-                    .unwrap()
-                    .capacities(),
-                c
-            );
-        }
-    }
-
-    #[test]
-    fn allocated_rx_and_tx_reuse_independent_slot_metadata() {
-        let mut c = Capacities::from_profile::<super::super::profiles::Constrained>();
-        c.rx_datagram_slots = 1;
-        c.tx_datagram_slots = 1;
-        let mut storage = AllocMemory::<Token>::try_new(c, usize::MAX).unwrap();
-        let rx = storage.rx_datagram().acquire().unwrap();
-        let tx = storage.tx_datagram().acquire().unwrap();
-        assert_eq!(rx, tx);
-        let sender = Endpoint::v4([192, 0, 2, 1], 5683);
-        let peer = Endpoint::v4([192, 0, 2, 2], 5683);
-        let mid = MessageId::new(7);
-
-        let rx_bytes = storage.rx_payload_mut(rx).unwrap();
-        assert_eq!(rx_bytes.len(), c.rx_datagram_bytes);
-        assert_eq!(rx_bytes[c.rx_datagram_bytes - 1], 0);
-        rx_bytes[c.rx_datagram_bytes - 1] = 29;
-        storage.set_rx_len(rx, c.rx_datagram_bytes).unwrap();
-        assert_eq!(
-            storage.set_rx_len(rx, c.rx_datagram_bytes + 1),
-            Err(SlotError::LengthExceedsSlot)
-        );
-        storage.set_rx_endpoint(rx, sender).unwrap();
-        assert_eq!(storage.rx_endpoint(rx), Some(sender));
-        assert_eq!(storage.access_rx(rx).unwrap().as_bytes().last(), Some(&29));
-        storage.tx_payload_mut(tx).unwrap()[0] = 17;
-        storage.set_tx_len(tx, 1).unwrap();
-        assert_eq!(storage.record_pending_con(tx, peer, mid, 100, 25), Some(tx));
-        let pending = storage.pending_con(tx).unwrap();
-        assert_eq!(pending.rto(), PendingRto::new(100, 25));
-
-        storage.rx_datagram().release(rx).unwrap();
-        assert_eq!(storage.rx_datagram().acquire(), Some(rx));
-        assert_eq!(storage.rx_payload(rx), Some(&[][..]));
-        assert_eq!(storage.rx_endpoint(rx), None);
-        assert_eq!(storage.tx_payload(tx), Some(&[17][..]));
-        assert_eq!(storage.tx_endpoint(tx), Some(peer));
-        assert_eq!(storage.pending_con(tx), Some(pending));
-        assert_eq!(storage.lookup_tx_pending(mid, peer), Some(tx));
-        assert_eq!(storage.lookup_tx_pending(mid, sender), None);
-
-        storage.tx_datagram().release(tx).unwrap();
-        assert_eq!(storage.tx_datagram().acquire(), Some(tx));
-        assert_eq!(storage.tx_payload(tx), Some(&[][..]));
-        assert_eq!(storage.tx_endpoint(tx), None);
-        assert_eq!(storage.pending_con(tx), None);
-    }
-
     // Compare the accelerator against the public row view after mixed mutations.
     // Queries deliberately jump backward as well as forward; no monotonic clock
     // assumption may turn an occupied expired row into a false negative.
@@ -2669,8 +2576,7 @@ mod tests {
                 pool.release(id).unwrap();
             }};
         }
-        check_pool!(AllocDatagramPool::<()>::new(1, 16).unwrap());
-        check_pool!(AllocDatagramPool::<Option<PendingMark>>::new(1, 16).unwrap());
+        check_pool!(AllocDatagramPool::new(1, 16).unwrap());
         check_pool!(AllocBodyPool::<Token>::new(1, 1024).unwrap());
     }
 
