@@ -344,7 +344,7 @@ impl AllocDatagramPool<Option<PendingMark>> {
     }
 
     fn pending_rto(&self, id: SlotId) -> Option<PendingRto> {
-        self.pending_mark(id).map(|m| m.rto)
+        self.pending_mark(id).map(PendingMark::rto)
     }
 
     fn pending_mark(&self, id: SlotId) -> Option<PendingMark> {
@@ -651,7 +651,7 @@ impl<T: OwnedToken> PendingCons for AllocMemory<T> {
         match due.mark {
             Some(mark) => {
                 self.tx
-                    .set_pending(due.id, mark.message_id, mark.rto)
+                    .set_pending(due.id, mark.message_id, mark.rto())
                     .ok()?;
             }
             None => {
