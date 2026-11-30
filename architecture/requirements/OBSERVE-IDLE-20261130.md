@@ -121,6 +121,8 @@ outside this component ledger. The corresponding Linux adapter, App and loop fut
 | Capacity | OSCORE | 64 | 37,171 / 16,035 | 27.0 / 54.7 | 27.0 / 62.2 | 26.3 / 57.0 | 41.7 / 98.8 |
 | Capacity | OSCORE | 4096 | 8,468 / 3,824 | 118.2 / 238.6 | 118.2 / 259.7 | 115.2 / 245.2 | 192.1 / 401.2 |
 
+The large Windows OSCORE advantage is relative to stock libcoap. On this C build, each protected data response requests 8,388,880 bytes of temporary ciphertext space. A separate C-only experiment limited that reservation to the actual output size and removed most of its CPU disadvantage. This helps explain why the Windows protected gap is much larger than the Linux gap. It does not affect the comparison to original Coaptic. [Matched ACK and C allocator control](MATCHED-ACK-20261125.md)
+
 ### Linux
 
 | Load | Security | Body B | Reads/s | Server CPU µs/read | Client CPU µs/read | p50 µs | p99 µs |
@@ -180,8 +182,9 @@ established OSCORE traffic. The paced
 64-byte unprotected server also still costs more than stock libcoap on Windows.
 
 Against the same-path immediate baseline, Windows paced throughput was stable
-and server cycles per read fell 0.38–2.51% across the four cells. Median missed
-periods were zero. Three capacity cells saved 1.07–1.83% in server cycles.
+and server cycles per read fell 0.38–2.51% across the four cells. The integrated executable missed 13 paced periods across its 16 paced
+windows (5 / 5 unprotected and 2 / 1 protected, small / large). Every
+scheduled read completed. Median missed periods per cell were zero. Three capacity cells saved 1.07–1.83% in server cycles.
 The OSCORE 4 KiB capacity cell initially showed 1.54% higher cycles, 1.78%
 lower throughput, and 18.39% higher p99. A six-order repeat compared the
 integrated executable with two instances of the identical previous binary.
