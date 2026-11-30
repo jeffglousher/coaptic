@@ -92,7 +92,7 @@ The profiler observed one server worker in each mode at 800/s. Its stack sampler
 For the 64-byte unprotected stack trace, the most frequent leaf symbols and the nearest Coaptic frames below them show where the observer found this worker. These counts include blocked time in socket calls.
 
 - Leaf observations included `ntdll!NtDeviceIoControlFile` (1,679), `ntdll!NtSetIoCompletion` (249), `ntdll!ZwRemoveIoCompletionEx` (160).
-- Nearest Coaptic frame observations included `coaptic::storage::async_io::impl$3::send_tx_async` (1,797), `coaptic::storage::async_io::impl$3::recv_from_async` (520), `coaptic::app::dispatch_rx_io_async` (183).
+- The nearest Coaptic frame was `send_tx_async` in 1,797 samples and `recv_from_async` in 520. Another 190 samples had a dispatch-related nearest frame, including 183 naming `dispatch_rx_io_async` itself. The dispatch column below uses all 190.
 
 [Full per-window data and complete symbolized stack counts](HANDLER-REQUEST-VIEW-20261130.json.gz)
 
@@ -149,3 +149,9 @@ Each difference uses the mean of the two combined-build arms in its round. It gi
 We retained the borrowed handler. The copies were eliminated in both target specializations and the native future uses 112 fewer bytes. In the final isolation, unprotected 4 KiB p99 was 8.26 µs higher against previous main in the median round, with five of eight rounds higher and a 23.43 µs median spread between identical executables. The same combined build had lower p99 than the intermediate view in six rounds. This leaves a possible small Windows tail cost. The tests support neither a general latency improvement nor a repeatable 20% regression. The paced protected CPU increases in the four-arm comparison did not reproduce against the repeated original.
 
 Stock libcoap's protected Windows result includes its temporary encryption-buffer allocation policy. A separate C-only benchmark changed the allocation size and substantially improved its protected throughput. The stock binary and both empty acknowledgments are retained in the comparisons here. [C buffer control](MATCHED-ACK-20261125.md)
+
+## Independent rebuild of the measured Windows programs
+
+A stale Cargo output in a separate [registration trial](ROUTE-REGISTRATION-20261130.md) prompted a check of the read benchmarks. The previous server, intermediate request view and combined handler were rebuilt from their recorded inputs. Cargo reported fresh compilation of both the core and the linked server in each build. All three reproduced their own measured executable code byte for byte, with matching mapped and on-disk `.text`. Their three code hashes are distinct. The library configurations, compiler and benchmark lockfile are recorded with the comparison.
+
+The whole executable hashes differ after relinking. Among the PE sections, only `.rdata` changed. For the combined handler the 22 changed bytes comprise six debug timestamp bytes and the 16-byte CodeView identifier. Only section hashes are available for that comparison on the two earlier arms. The audit also checked the server and fixed client hashes in all 416 windows of the three main cohorts. The original project and stock C arms were checked against their frozen binaries and source records. [Compiler records, sections and window identities](WINDOWS-HANDLER-PROVENANCE-20261130.json.gz)

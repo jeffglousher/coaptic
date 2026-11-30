@@ -49,6 +49,9 @@ for checks. Humans and agents may author and review.
 - Describe security, blockwise transfers and storage as options of one App.
   Compare equivalent workloads and identify the measured sources. Keep failures
   and limitations; no whole-RFC or certification claim from a passing suite.
+- When switching source snapshots in a shared Cargo target, verify that the
+  measured library and fixture rebuilt, or match their emitted code to a
+  source-verified build. Keep that evidence with the timing results.
 
 ## Keep it clear
 

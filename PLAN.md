@@ -68,6 +68,11 @@ Coaptic used 8.11 fewer server CPU microseconds per read and 751 KiB more RSS.
 Sampling at startup found most of the process RSS gap already present at entry
 to main. [Native Linux controls and startup memory](architecture/requirements/NATIVE-LINUX-HANDLER-20261130.md)
 
+Two one-pass registration candidates reduced sparse 128-slot setup cost.
+Both slowed four-slot startup in all six qualified pairs. We kept the existing
+registration path and discarded a trial whose nominal original linked stale
+code. [Route registration trials and corrected build identities](architecture/requirements/ROUTE-REGISTRATION-20261130.md)
+
 Adversarial review found that revoking a managed OSCORE association could
 admit a new Call while an earlier terminal result still occupied its inbox
 slot, or deliver a second result for a collected overload response. Revoked
