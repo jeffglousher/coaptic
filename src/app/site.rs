@@ -358,16 +358,16 @@ impl<const N: usize, T: OwnedToken> Site<N, T> {
             }
             return match request.method() {
                 Some(method) => entry.methods.call(method, request),
-                None => Response::problem(Code::METHOD_NOT_ALLOWED).title("Method Not Allowed"),
+                None => Response::titled_problem(Code::METHOD_NOT_ALLOWED, "Method Not Allowed"),
             };
         }
         if self.well_known && path_is_well_known(request.path()) {
             return match request.method() {
                 Some(Method::Get) => link_format(self, catalog()),
-                _ => Response::problem(Code::METHOD_NOT_ALLOWED).title("Method Not Allowed"),
+                _ => Response::titled_problem(Code::METHOD_NOT_ALLOWED, "Method Not Allowed"),
             };
         }
-        Response::problem(Code::NOT_FOUND).title("Not Found")
+        Response::titled_problem(Code::NOT_FOUND, "Not Found")
     }
 
     /// Stable local identity, selected by exact segment comparison.

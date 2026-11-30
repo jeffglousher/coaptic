@@ -1,11 +1,22 @@
 # Project plan
 
-Updated 2026-11-30 UTC after matching handler builds on Windows, native Linux and the ESP32-S3 target ABI.
+Updated 2026-11-30 UTC after qualifying fresh problem responses on Windows, native Linux and the ESP32-S3 target ABI.
 Current effort: **performance**, with reliability as an acceptance condition.
 This is the current status and work order. Detailed results live in linked
 [evidence and history](architecture/requirements/PROJECT-HISTORY-20261117.md).
 
 ## Current position
+
+At `6544d19`, twelve built-in refusal sites construct the final problem directly.
+Verified Windows dispatch took 11.4% less time for 4.04 and 13.7% less for 4.05.
+ESP32-S3 code reserves 816 fewer bytes between Site entry and a registered
+handler. On Linux the latest Rust server beat stock libcoap in every paired
+4 KiB capacity run in both modes, while C used less resident memory. An apparent
+Windows healthy-read capacity regression did not repeat in the six-order
+identical-executable control. Against original Coaptic at Windows capacity the
+paired median server CPU savings were 5.0% / 11.0% unprotected and 4.6% / 1.7%
+with OSCORE (64 B / 4 KiB). Both 50% goals remain open. Physical timing still
+requires the board. [Refusal, peer and memory results](architecture/requirements/FRESH-PROBLEM-RESPONSES-20261130.md)
 
 At `4ebed6e`, separate replies honor the requested byte range even when
 the full representation fits a datagram. Deferred snapshots survive a
@@ -23,7 +34,7 @@ with the measured handler change (`1fa2f4b`) fell by a paired median
 fell by 1.2% and 6.0%. The small protected result varied by round. Coaptic
 completed more reads than stock C in all 16 capacity pairs. At 800/s C
 used less server CPU for both unprotected sizes. The two original-project
-50% goals remain open. [Latest Windows measurements](architecture/requirements/HANDLER-REQUEST-VIEW-20261130.md)
+50% goals remain open. [Handler-build measurements](architecture/requirements/HANDLER-REQUEST-VIEW-20261130.md)
 
 In the preceding six-round comparison against `b8f44fa`, the `f08ca15` Windows
 server used less CPU in all 24 capacity pairs. Median paired savings were

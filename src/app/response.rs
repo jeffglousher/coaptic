@@ -424,6 +424,11 @@ impl<'a, T: OwnedToken> Response<'a, T> {
         Self::new(code).with_problem(None, None)
     }
 
+    /// Construct a fresh title-only problem without encoding a preliminary map.
+    pub(super) fn titled_problem(code: Code, title: &str) -> Self {
+        Self::new(code).with_problem(Some(title), None)
+    }
+
     /// Add RFC 9290 unprocessed option numbers to a problem response.
     /// Existing valid problem fields are preserved. Other payloads are replaced
     /// with a problem map carrying this response's code. Apply this after
@@ -1307,6 +1312,33 @@ impl<P: MemoryProfile> AppAssembled<true> for P {
 
 pub(crate) type AssembledField<P, const BLOCK_WISE: bool, S> =
     <P as AppAssembled<BLOCK_WISE>>::Buf<S>;
+
+#[cfg(test)]
+#[test]
+fn titled_problem_matches_public_builder_bytes_and_fallback() {
+    use crate::message::Token;
+
+    let large = [b'x'; INLINE_PAYLOAD + 1];
+    let large = core::str::from_utf8(&large).unwrap();
+    for title in ["", "Bad Option", large] {
+        let direct = Response::<Token>::titled_problem(Code::BAD_OPTION, title);
+        let composed = Response::<Token>::problem(Code::BAD_OPTION).title(title);
+        assert_eq!(direct.code(), composed.code());
+        assert_eq!(direct.format(), composed.format());
+        assert_eq!(direct.payload(), composed.payload());
+        assert_eq!(direct.payload_src_len(), composed.payload_src_len());
+        let direct = direct.unprocessed_options(&[65001]).unwrap();
+        let composed = composed.unprocessed_options(&[65001]).unwrap();
+        assert_eq!(direct.payload(), composed.payload());
+    }
+    assert!(
+        Response::<Token>::titled_problem(Code::BAD_OPTION, large)
+            .problem_details()
+            .unwrap()
+            .title_text()
+            .is_none()
+    );
+}
 
 #[cfg(test)]
 mod assembled_hold_tests {

@@ -169,7 +169,7 @@ impl<T: OwnedToken> MethodRouter<T> {
     pub(crate) fn call(&self, method: Method, req: Request<'_, T>) -> Response<'static, T> {
         match self.handlers[method.index()] {
             Some(handler) => handler(req),
-            None => Response::problem(Code::METHOD_NOT_ALLOWED).title("Method Not Allowed"),
+            None => Response::titled_problem(Code::METHOD_NOT_ALLOWED, "Method Not Allowed"),
         }
     }
 }

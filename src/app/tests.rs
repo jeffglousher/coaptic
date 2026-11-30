@@ -1238,6 +1238,58 @@ fn wrong_method_is_not_allowed() {
     assert_eq!(details.title_text(), Some("Method Not Allowed"));
 }
 
+#[test]
+fn fresh_problem_dispatch_matches_public_builder_wire_and_success_control() {
+    let peer = Endpoint::v4([192, 0, 2, 1], 5683);
+    let mut app = app_with_site(Loopback {
+        inbox: None,
+        last_send: None,
+    });
+    for (offset, (method, path, expected)) in [
+        (
+            Code::GET,
+            &["missing"][..],
+            Response::<Token>::problem(Code::NOT_FOUND).title("Not Found"),
+        ),
+        (
+            Code::POST,
+            &["sensors", "temp"][..],
+            Response::problem(Code::METHOD_NOT_ALLOWED).title("Method Not Allowed"),
+        ),
+        (
+            Code::GET,
+            &["sensors", "temp"][..],
+            Response::content(b"21.5").content_format(ContentFormat::TEXT_PLAIN),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mid = 25 + offset as u16;
+        let (wire, len) = encode_req_mid(method, path, &[], mid);
+        let request = decode(&wire[..len]).unwrap();
+        let format = expected.format().unwrap().encode();
+        let opts = [Opt::content_format(&format)];
+        let mut wanted = [0; 256];
+        let expected_len = encode(
+            &Message::new(Type::Acknowledgement, expected.code(), MessageId::new(mid))
+                .with_token(request.token())
+                .with_options(&opts)
+                .with_payload(expected.payload()),
+            &mut wanted,
+        )
+        .unwrap();
+        app.transport_mut().last_send = None;
+        app.transport_mut().inbox = Some((peer, wire, len));
+        app.poll(offset as u64).unwrap();
+        let (dest, actual, actual_len) = app.transport().last_send.expect("response");
+        assert_eq!(dest, peer);
+        assert_eq!(&actual[..actual_len], &wanted[..expected_len]);
+    }
+    assert_eq!(app.engine_mut().rx_occupied(), 0);
+    assert_eq!(app.engine_mut().tx_occupied(), 0);
+}
+
 fn rfc8132_loopback(io: Loopback) -> App<profiles::Default, Loopback> {
     App::profile::<profiles::Default>()
         .deterministic_for_tests()
