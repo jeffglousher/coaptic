@@ -44,12 +44,12 @@ fn handler(_: Request<'_>) -> Response<'static> {
 
 fn dispatch<'a, const N: usize>(site: &Site<N>, scratch: &'a mut [u8]) -> Response<'a> {
     let wire = b"\x40\x01\x00\x01\xbb.well-known\x04core";
-    let request = Request::from_decoded(
+    let request = crate::app::request::DecodedTestRequest::new(
         decode(wire).unwrap(),
         Endpoint::v4([192, 0, 2, 1], 5683),
-        None,
     )
     .unwrap();
+    let request = request.view();
     site.dispatch(request, scratch)
 }
 

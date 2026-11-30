@@ -1596,7 +1596,10 @@ fn well_known_request() -> ([u8; 256], usize) {
 fn dispatch_well_known<'a, const N: usize>(site: &Site<N>, scratch: &'a mut [u8]) -> Response<'a> {
     let (wire, n) = well_known_request();
     let parsed = decode(&wire[..n]).expect("decode");
-    let req = Request::from_decoded(parsed, Endpoint::v4([192, 0, 2, 1], 5683), None).expect("req");
+    let req =
+        crate::app::request::DecodedTestRequest::new(parsed, Endpoint::v4([192, 0, 2, 1], 5683))
+            .expect("req");
+    let req = req.view();
     site.dispatch(req, scratch)
 }
 
@@ -1890,7 +1893,9 @@ fn discovery_uri_inbound_dot_refuses_before_dispatch_and_recovers() {
     assert_eq!(reply.code, Code::CONTENT);
     assert_eq!(&reply.payload[..reply.payload_len], b"21.5");
     let (wire, n) = encode_req(Code::GET, &[""], &[]);
-    let request = Request::from_decoded(decode(&wire[..n]).unwrap(), peer, None).unwrap();
+    let request =
+        crate::app::request::DecodedTestRequest::new(decode(&wire[..n]).unwrap(), peer).unwrap();
+    let request = request.view();
     assert_eq!(request.path(), &[""]);
 }
 
@@ -1987,12 +1992,18 @@ fn site_dispatch_table() {
 
     let (wire, n) = encode_req(Code::GET, &["sensors", "temp"], &[]);
     let parsed = decode(&wire[..n]).expect("decode");
-    let req = Request::from_decoded(parsed, Endpoint::v4([192, 0, 2, 1], 5683), None).expect("req");
+    let req =
+        crate::app::request::DecodedTestRequest::new(parsed, Endpoint::v4([192, 0, 2, 1], 5683))
+            .expect("req");
+    let req = req.view();
     assert_eq!(site.dispatch(req, &mut [0u8; 1]).code(), Code::CONTENT);
 
     let (wire, n) = encode_req(Code::GET, &["leds", "0"], &[]);
     let parsed = decode(&wire[..n]).expect("decode");
-    let req = Request::from_decoded(parsed, Endpoint::v4([192, 0, 2, 1], 5683), None).expect("req");
+    let req =
+        crate::app::request::DecodedTestRequest::new(parsed, Endpoint::v4([192, 0, 2, 1], 5683))
+            .expect("req");
+    let req = req.view();
     assert_eq!(site.dispatch(req, &mut [0u8; 1]).code(), Code::CONTENT);
     assert_eq!(site.dispatch(req, &mut [0u8; 1]).payload(), b"off");
 }
@@ -2003,7 +2014,10 @@ fn route_path_splits_static_uri() {
     site.route("sensors/temp", get(get_temp));
     let (wire, n) = encode_req(Code::GET, &["sensors", "temp"], &[]);
     let parsed = decode(&wire[..n]).expect("decode");
-    let req = Request::from_decoded(parsed, Endpoint::v4([192, 0, 2, 1], 5683), None).expect("req");
+    let req =
+        crate::app::request::DecodedTestRequest::new(parsed, Endpoint::v4([192, 0, 2, 1], 5683))
+            .expect("req");
+    let req = req.view();
     assert_eq!(site.dispatch(req, &mut [0u8; 1]).code(), Code::CONTENT);
 }
 
@@ -2013,7 +2027,10 @@ fn route_slash_path_ignores_leading_slash() {
     site.route("/leds/0", get(get_led));
     let (wire, n) = encode_req(Code::GET, &["leds", "0"], &[]);
     let parsed = decode(&wire[..n]).expect("decode");
-    let req = Request::from_decoded(parsed, Endpoint::v4([192, 0, 2, 1], 5683), None).expect("req");
+    let req =
+        crate::app::request::DecodedTestRequest::new(parsed, Endpoint::v4([192, 0, 2, 1], 5683))
+            .expect("req");
+    let req = req.view();
     assert_eq!(site.dispatch(req, &mut [0u8; 1]).code(), Code::CONTENT);
 }
 
@@ -2044,12 +2061,12 @@ fn checked_routes_refuse_without_mutation_and_replace_when_full() {
     );
     assert_eq!(site.len(), 1);
     let (wire, n) = encode_req(Code::GET, &["leds", "0"], &[]);
-    let req = Request::from_decoded(
+    let req = crate::app::request::DecodedTestRequest::new(
         decode(&wire[..n]).unwrap(),
         Endpoint::v4([192, 0, 2, 1], 5683),
-        None,
     )
     .unwrap();
+    let req = req.view();
     assert_eq!(site.dispatch(req, &mut [0; 1]).payload(), b"off");
     site.try_route(&["leds", "0"], post(post_led)).unwrap();
     assert_eq!(site.len(), 1);
@@ -2059,12 +2076,12 @@ fn checked_routes_refuse_without_mutation_and_replace_when_full() {
         Code::METHOD_NOT_ALLOWED
     );
     let (wire, n) = encode_req(Code::POST, &["leds", "0"], &[]);
-    let req = Request::from_decoded(
+    let req = crate::app::request::DecodedTestRequest::new(
         decode(&wire[..n]).unwrap(),
         Endpoint::v4([192, 0, 2, 1], 5683),
-        None,
     )
     .unwrap();
+    let req = req.view();
     assert_eq!(site.dispatch(req, &mut [0; 1]).code(), Code::CHANGED);
 }
 
@@ -2080,12 +2097,12 @@ fn checked_routes_support_root_and_zero_capacity() {
     let mut site = Site::<1>::new();
     site.try_route(&[], get(get_led)).unwrap();
     let (wire, n) = encode_req(Code::GET, &[], &[]);
-    let req = Request::from_decoded(
+    let req = crate::app::request::DecodedTestRequest::new(
         decode(&wire[..n]).unwrap(),
         Endpoint::v4([192, 0, 2, 1], 5683),
-        None,
     )
     .unwrap();
+    let req = req.view();
     assert_eq!(site.dispatch(req, &mut [0; 1]).payload(), b"off");
 }
 
@@ -2106,12 +2123,12 @@ fn checked_routes_refuse_invalid_adapter_count_without_mutation() {
     );
     assert_eq!(site.len(), 1);
     let (wire, n) = encode_req(Code::GET, &["leds", "0"], &[]);
-    let req = Request::from_decoded(
+    let req = crate::app::request::DecodedTestRequest::new(
         decode(&wire[..n]).unwrap(),
         Endpoint::v4([192, 0, 2, 1], 5683),
-        None,
     )
     .unwrap();
+    let req = req.view();
     assert_eq!(site.dispatch(req, &mut [0; 1]).payload(), b"off");
     site.try_route("new", get(get_temp)).unwrap();
     assert_eq!(site.len(), 2);
@@ -2134,16 +2151,22 @@ fn route_removal_preserves_other_identity_dispatch_and_catalog_with_holes() {
     );
     let peer = Endpoint::v4([192, 0, 2, 1], 5683);
     let (wire, n) = encode_req(Code::GET, &["second"], &[]);
-    let req = Request::from_decoded(decode(&wire[..n]).unwrap(), peer, None).unwrap();
+    let req =
+        crate::app::request::DecodedTestRequest::new(decode(&wire[..n]).unwrap(), peer).unwrap();
+    let req = req.view();
     assert_eq!(site.dispatch(req, &mut [0; 128]).payload(), b"21.5");
     let (wire, n) = encode_req(Code::GET, &[".well-known", "core"], &[]);
-    let req = Request::from_decoded(decode(&wire[..n]).unwrap(), peer, None).unwrap();
+    let req =
+        crate::app::request::DecodedTestRequest::new(decode(&wire[..n]).unwrap(), peer).unwrap();
+    let req = req.view();
     assert_eq!(site.dispatch(req, &mut [0; 128]).payload(), b"</second>");
     site.try_route("third", get(get_led)).unwrap();
     assert!(site.is_full());
     assert_eq!(site.observe_resource(&["second"]), second);
     let (wire, n) = encode_req(Code::GET, &["first"], &[]);
-    let req = Request::from_decoded(decode(&wire[..n]).unwrap(), peer, None).unwrap();
+    let req =
+        crate::app::request::DecodedTestRequest::new(decode(&wire[..n]).unwrap(), peer).unwrap();
+    let req = req.view();
     assert_eq!(site.dispatch(req, &mut [0; 128]).code(), Code::NOT_FOUND);
     assert!(site.remove_route("third").unwrap());
     // The original convenience API also inserts into the vacant slot.
@@ -2151,7 +2174,9 @@ fn route_removal_preserves_other_identity_dispatch_and_catalog_with_holes() {
     assert_eq!(site.len(), 2);
     assert_eq!(site.observe_resource(&["second"]), second);
     let (wire, n) = encode_req(Code::GET, &[".well-known", "core"], &[]);
-    let req = Request::from_decoded(decode(&wire[..n]).unwrap(), peer, None).unwrap();
+    let req =
+        crate::app::request::DecodedTestRequest::new(decode(&wire[..n]).unwrap(), peer).unwrap();
+    let req = req.view();
     assert_eq!(
         site.dispatch(req, &mut [0; 128]).payload(),
         b"</fourth>,</second>"
@@ -2344,7 +2369,10 @@ fn replacing_route_changes_handler() {
 
     let (wire, n) = encode_req(Code::GET, &["leds", "0"], &[]);
     let parsed = decode(&wire[..n]).expect("decode");
-    let req = Request::from_decoded(parsed, Endpoint::v4([192, 0, 2, 1], 5683), None).expect("req");
+    let req =
+        crate::app::request::DecodedTestRequest::new(parsed, Endpoint::v4([192, 0, 2, 1], 5683))
+            .expect("req");
+    let req = req.view();
     assert_eq!(
         site.dispatch(req, &mut [0u8; 1]).code(),
         Code::METHOD_NOT_ALLOWED
@@ -2352,7 +2380,10 @@ fn replacing_route_changes_handler() {
 
     let (wire, n) = encode_req(Code::POST, &["leds", "0"], &[]);
     let parsed = decode(&wire[..n]).expect("decode");
-    let req = Request::from_decoded(parsed, Endpoint::v4([192, 0, 2, 1], 5683), None).expect("req");
+    let req =
+        crate::app::request::DecodedTestRequest::new(parsed, Endpoint::v4([192, 0, 2, 1], 5683))
+            .expect("req");
+    let req = req.view();
     assert_eq!(site.dispatch(req, &mut [0u8; 1]).code(), Code::CHANGED);
 }
 
@@ -2423,9 +2454,24 @@ fn response_builders() {
 
 #[test]
 fn request_view_has_path_token_and_no_body() {
+    use crate::message::OwnedToken;
+
+    fn assert_send<T: OwnedToken + Send>() {
+        fn accepts_send(_: impl Send) {}
+        accepts_send(None::<Request<'_, T>>);
+    }
+    fn assert_sync<T: OwnedToken + Sync>() {
+        fn accepts_sync(_: impl Sync) {}
+        accepts_sync(None::<Request<'_, T>>);
+    }
+    assert_send::<Token>();
+    assert_sync::<Token>();
     let (wire, n) = encode_req(Code::GET, &["sensors", "temp"], &[]);
     let parsed = decode(&wire[..n]).expect("decode");
-    let req = Request::from_decoded(parsed, Endpoint::v4([192, 0, 2, 1], 5683), None).expect("req");
+    let req =
+        crate::app::request::DecodedTestRequest::new(parsed, Endpoint::v4([192, 0, 2, 1], 5683))
+            .expect("req");
+    let req = req.view();
     assert_eq!(req.path(), &["sensors", "temp"][..]);
     assert_eq!(req.token(), Token::new(&[0xA1]).expect("token"));
     assert!(!req.has_body());

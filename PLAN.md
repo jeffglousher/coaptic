@@ -1,6 +1,6 @@
 # Project plan
 
-Updated 2026-11-29 UTC after tracing separate responses on Windows.
+Updated 2026-11-30 UTC after matching handler builds on Windows, native Linux and the ESP32-S3 target ABI.
 Current effort: **performance**, with reliability as an acceptance condition.
 This is the current status and work order. Detailed results live in linked
 [evidence and history](architecture/requirements/PROJECT-HISTORY-20261117.md).
@@ -17,13 +17,21 @@ all four workloads with a fixed client. The C server still used less CPU on
 small unprotected reads. Two six-order Linux controls resolved an apparent
 4 KiB regression. [Measurements and controls](architecture/requirements/BLOCK-RANGES-AND-CALL-MEMORY-20261129.md)
 
-Against the original project baseline `b8f44fa`, the `f08ca15` Windows
+Against the original project `b8f44fa`, Windows server CPU at capacity
+with the measured handler change (`1fa2f4b`) fell by a paired median
+10.9% and 6.8% for 64-byte and 4 KiB unprotected reads. Established OSCORE
+fell by 1.2% and 6.0%. The small protected result varied by round. Coaptic
+completed more reads than stock C in all 16 capacity pairs. At 800/s C
+used less server CPU for both unprotected sizes. The two original-project
+50% goals remain open. [Latest Windows measurements](architecture/requirements/HANDLER-REQUEST-VIEW-20261130.md)
+
+In the preceding six-round comparison against `b8f44fa`, the `f08ca15` Windows
 server used less CPU in all 24 capacity pairs. Median paired savings were
 6.5% and 9.0% for 64-byte and 4 KiB unprotected reads, and 5.9% and 6.0%
 with established OSCORE. At 800/s the unprotected 4 KiB result rose 9.6%
 with three of six pairs using less CPU. Both 50% targets remain open.
 Stock libcoap used less server CPU for both unprotected sizes while Coaptic
-served more reads in every capacity pair. [Latest Windows comparison](architecture/requirements/MATCHED-WINDOWS-F08CA15-20261129.md)
+served more reads in every capacity pair. [Preceding Windows comparison](architecture/requirements/MATCHED-WINDOWS-F08CA15-20261129.md)
 
 The Windows worker spent about 20,600 cycles sending the empty ACK and
 16,400 sending the separate data response for a small unprotected read.
@@ -47,8 +55,23 @@ varied. [Call memory, timings and controls](architecture/requirements/CALL-PATHS
 
 The occupied-transfer and pending-CON changes lacked a repeatable gain.
 Two router changes moved the same 224-byte copy closer to the handler.
-Verify the by-value request view on the target ABI. New physical ESP32-S3 timings require
-the board on a recorded interface. [Send and dispatch evidence](architecture/requirements/NATIVE-SEND-AND-DISPATCH-20261129.md)
+In matched ESP32-S3 objects the `1fa2f4b` handler view eliminates that
+copy and forwards a borrowed association. The native driver future shrinks
+by 112 bytes at the same capacities. A custom callback still copies the
+36-byte view. Physical ESP32-S3 CPU and latency remain open until the
+board answers on a recorded interface. [Handler disassembly, Windows process profile and comparisons](architecture/requirements/HANDLER-REQUEST-VIEW-20261130.md)
+
+On native Linux both Rust builds were within identical-binary variation for
+4 KiB capacity after six order-balanced rounds. In a separate direct control
+the changed server beat stock C in all six unprotected 4 KiB rounds.
+Coaptic used 8.11 fewer server CPU microseconds per read and 751 KiB more RSS.
+Sampling at startup found most of the process RSS gap already present at entry
+to main. [Native Linux controls and startup memory](architecture/requirements/NATIVE-LINUX-HANDLER-20261130.md)
+
+Two one-pass registration candidates reduced sparse 128-slot setup cost.
+Both slowed four-slot startup in all six qualified pairs. We kept the existing
+registration path and discarded a trial whose nominal original linked stale
+code. [Route registration trials and corrected build identities](architecture/requirements/ROUTE-REGISTRATION-20261130.md)
 
 Adversarial review found that revoking a managed OSCORE association could
 admit a new Call while an earlier terminal result still occupied its inbox

@@ -4327,7 +4327,7 @@ where
         .flatten()
         .and_then(Result::ok);
     let has_query = uri.has_query();
-    let request = Request::from_uri(parsed, peer, None, uri);
+    let mut request = request::RequestParts::from_uri(parsed.code(), peer, uri);
     // Body assembly changes body slots only. Packet headroom proven on entry
     // still holds here. A continuation admitted under pressure needs a fresh
     // representation only if it reaches the handler.
@@ -4381,14 +4381,14 @@ where
     }
 
     let mut selection = RequestSelection::default();
-    let request_plan = request.as_ref().ok().map(|request| {
+    let request_plan = request.as_ref().ok().map(|parts| {
         let selection_supported = observe_action == Some(0)
             && selection
                 .get_or_encode(engine, &parsed, assembled)
                 .is_some();
         ObservePlan::from_request(
             site,
-            request,
+            &parts.view(parsed),
             &options,
             observe_action,
             has_query,
@@ -4475,18 +4475,16 @@ where
             | InboundBody::QWait(_)
             | InboundBody::Refused(_) => None,
         };
-        match request {
-            Ok(request) => {
+        match &mut request {
+            Ok(parts) => {
                 let retained = match assembled {
                     InboundBody::Complete(id) => engine
                         .rx_body_transfer(id)
                         .is_some_and(|t| t.if_none_match()),
                     _ => false,
                 };
-                let request = request
-                    .with_body(body)
-                    .with_association(oscore.association(peer))
-                    .with_retained_if_none_match(retained);
+                parts.set_handler_context(body, oscore.association(peer), retained);
+                let request = parts.view(parsed);
                 match dispatch {
                     Some(dispatch) => {
                         dispatch(request, deferred_candidate.map(|(_, handle)| handle))

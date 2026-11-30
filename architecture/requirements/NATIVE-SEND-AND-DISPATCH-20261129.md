@@ -30,7 +30,7 @@ A separate candidate changed the portable Tokio adapter from an awaited socket s
 | unprotected | 64 | 800 | 58.59 / 61.04 / 70.80 | 75.68 / 85.45 / 73.24 | 64.47 / 61.40 / 62.50 | 102.45 / 105.45 / 103.55 | 800 / 800 / 800 | 6.10 / 6.10 / 6.07 | 4.99 / 4.98 / 4.99 |
 | unprotected | 64 | Capacity | 23.76 / 23.44 / 23.44 | 23.76 / 23.76 / 23.44 | 22.80 / 22.70 / 22.80 | 34.95 / 41.20 / 30.75 | 42,562 / 42,245 / 42,734 | 6.09 / 6.09 / 6.06 | 5.13 / 5.13 / 5.13 |
 
-For small OSCORE reads, capacity increased from 36,995 to 38,152 reads/s, but repeating the original binary alone reached 37,860. The unprotected small-read throughput improved in two of six pairs. Direct polling also changes Tokio's cooperative accounting after spurious writability and leaves a canceled task's writer waker installed until a later writable event. The original adapter remains in use.
+For small OSCORE reads, capacity increased from 36,995 to 38,152 reads/s. Repeating the original binary alone reached 37,860. The unprotected small-read throughput improved in two of six pairs. Across the 800/s windows the client missed 22 pacing periods and completed every attempted read. Direct polling also changes Tokio's cooperative accounting after spurious writability and leaves a canceled task's writer waker installed until a later writable event. The original adapter remains in use.
 
 ## Which code the native benchmark includes
 

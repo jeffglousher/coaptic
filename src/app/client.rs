@@ -1635,7 +1635,7 @@ where
     {
         use super::associations::ContextStorage;
         self.association_valid =
-            self.app.oscore.association(association.route) == Some(association);
+            self.app.oscore.association(association.route) == Some(&association);
         self.to(association.route)
     }
 

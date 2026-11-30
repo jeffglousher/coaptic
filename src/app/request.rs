@@ -141,21 +141,27 @@ pub(crate) fn path_from_into(path: impl IntoPath) -> Result<Path<'static>, PathE
 /// eight-byte capacity. The decoded options and body remain borrowed.
 #[derive(Clone, Copy, Debug)]
 pub struct Request<'a, T: OwnedToken = Token> {
+    // Keep T by value so Request has the same Send and Sync requirements as T.
     message: ParsedMessage<'a, T>,
+    parts: &'a RequestParts<'a>,
+}
+
+/// Metadata scoped to dispatch, including the URI already validated on input.
+#[derive(Debug)]
+pub(crate) struct RequestParts<'a> {
     path: Path<'a>,
     queries: crate::message::OptionTail<'a>,
     peer: Endpoint,
-    association: Option<super::Association>,
+    association: Option<&'a super::Association>,
     method: Option<Method>,
     body: Option<&'a [u8]>,
     retained_if_none_match: bool,
 }
 
-impl<'a, T: OwnedToken> Request<'a, T> {
+impl<'a> RequestParts<'a> {
     pub(crate) fn from_decoded(
-        message: ParsedMessage<'a, T>,
+        message: &ParsedMessage<'a, impl OwnedToken>,
         peer: Endpoint,
-        body: Option<&'a [u8]>,
     ) -> Result<Self, PathError> {
         let mut uri = RequestUri::default();
         for (tail, option) in message.options().positioned() {
@@ -164,52 +170,78 @@ impl<'a, T: OwnedToken> Request<'a, T> {
                 break;
             }
         }
-        Self::from_uri(message, peer, body, uri)
+        Self::from_uri(message.code(), peer, uri)
     }
 
     pub(crate) fn from_uri(
-        message: ParsedMessage<'a, T>,
+        code: Code,
         peer: Endpoint,
-        body: Option<&'a [u8]>,
         uri: RequestUri<'a>,
     ) -> Result<Self, PathError> {
-        let method = Method::from_code(message.code());
         Ok(Self {
-            message,
             path: uri.path?,
             queries: uri.queries,
             peer,
             association: None,
-            method,
-            body,
+            method: Method::from_code(code),
+            body: None,
             retained_if_none_match: false,
         })
     }
 
-    pub(crate) fn with_retained_if_none_match(mut self, retained: bool) -> Self {
-        self.retained_if_none_match = retained;
-        self
-    }
-
-    pub(crate) fn with_body(mut self, body: Option<&'a [u8]>) -> Self {
+    pub(crate) fn set_handler_context(
+        &mut self,
+        body: Option<&'a [u8]>,
+        association: Option<&'a super::Association>,
+        retained_if_none_match: bool,
+    ) {
         self.body = body;
-        self
-    }
-
-    pub(crate) fn with_association(mut self, association: Option<super::Association>) -> Self {
         self.association = association;
-        self
+        self.retained_if_none_match = retained_if_none_match;
     }
 
+    pub(crate) fn view<'b, T: OwnedToken>(
+        &'b self,
+        message: ParsedMessage<'b, T>,
+    ) -> Request<'b, T> {
+        Request {
+            message,
+            parts: self,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) struct DecodedTestRequest<'a, T: OwnedToken> {
+    parts: RequestParts<'a>,
+    message: ParsedMessage<'a, T>,
+}
+
+#[cfg(test)]
+impl<'a, T: OwnedToken> DecodedTestRequest<'a, T> {
+    pub(super) fn new(message: ParsedMessage<'a, T>, peer: Endpoint) -> Result<Self, PathError> {
+        let parts = RequestParts::from_decoded(&message, peer)?;
+        Ok(Self { parts, message })
+    }
+
+    pub(super) fn view(&self) -> Request<'_, T> {
+        self.parts.view(self.message)
+    }
+}
+
+impl<'a, T: OwnedToken> Request<'a, T> {
     /// Authenticated association for this request, or None for unprotected/primary mode.
     pub const fn association(&self) -> Option<super::Association> {
-        self.association
+        match self.parts.association {
+            Some(association) => Some(*association),
+            None => None,
+        }
     }
 
     /// Request method, if `code` is a known class-0 method.
     #[must_use]
     pub const fn method(&self) -> Option<Method> {
-        self.method
+        self.parts.method
     }
 
     /// Wire code (GET / PUT / …).
@@ -221,13 +253,13 @@ impl<'a, T: OwnedToken> Request<'a, T> {
     /// Uri-Path segments in wire order (no leading slash).
     #[must_use]
     pub fn path(&self) -> &[&str] {
-        self.path.segments()
+        self.parts.path.segments()
     }
 
     /// Remote peer that sent this datagram.
     #[must_use]
     pub const fn peer(&self) -> Endpoint {
-        self.peer.physical()
+        self.parts.peer.physical()
     }
 
     /// This datagram's payload (empty if the 0xFF marker is absent).
@@ -245,13 +277,13 @@ impl<'a, T: OwnedToken> Request<'a, T> {
     /// The slice borrows body-area memory for this handler call only.
     #[must_use]
     pub const fn body(&self) -> Option<&'a [u8]> {
-        self.body
+        self.parts.body
     }
 
     /// Whether [`Self::body`] is present (including an empty complete body).
     #[must_use]
     pub const fn has_body(&self) -> bool {
-        self.body.is_some()
+        self.parts.body.is_some()
     }
 
     /// Token (echo this on the response).
@@ -299,7 +331,7 @@ impl<'a, T: OwnedToken> Request<'a, T> {
     /// Uri-Query values in wire order.
     #[must_use]
     pub fn uri_query(&self) -> StringOptions<'a> {
-        StringOptions::queries_from(self.queries)
+        StringOptions::queries_from(self.parts.queries)
     }
 
     /// Content-Format, if present.
@@ -348,7 +380,7 @@ impl<'a, T: OwnedToken> Request<'a, T> {
     /// Block1/Q-Block1 body. [`Self::message`] still exposes only the current datagram.
     #[must_use]
     pub fn if_none_match(&self) -> bool {
-        self.retained_if_none_match || self.message.if_none_match()
+        self.parts.retained_if_none_match || self.message.if_none_match()
     }
 
     /// Classify effective If-Match / If-None-Match against the current state.
@@ -356,11 +388,13 @@ impl<'a, T: OwnedToken> Request<'a, T> {
     /// invent 4.12. Complete Block1/Q-Block1 includes the retained NUM0 condition.
     #[must_use]
     pub fn precondition(&self, exists: bool, etag: Option<&[u8]>) -> Precondition {
-        if self.retained_if_none_match && exists {
+        if self.parts.retained_if_none_match && exists {
             return Precondition::FailedIfNoneMatch;
         }
         match self.message.precondition(exists, etag) {
-            Precondition::Unconditional if self.retained_if_none_match => Precondition::Satisfied,
+            Precondition::Unconditional if self.parts.retained_if_none_match => {
+                Precondition::Satisfied
+            }
             result => result,
         }
     }
