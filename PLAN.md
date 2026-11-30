@@ -7,12 +7,20 @@ This is the current status and work order. Detailed results live in linked
 
 ## Current position
 
-Removing three empty pin-vector headers from allocated storage at `42be1f7`
-reduced the Linux server App by 72 bytes and an allocated ESP32-S3 target
-App by 40 bytes. Heap requests and fixed-profile layouts stayed the same.
-Across eight matched Linux workloads, changes in throughput, p99 and server
-scheduled CPU stayed within the identical-executable spread.
-[Memory, wire checks and Linux peer comparison](architecture/requirements/TABLE-PINS-20261130.md)
+The three empty table pin headers at `42be1f7` cost 72 inline bytes on
+x64 and 40 on the allocated ESP32-S3 target. Removing them increased
+the measured Windows server working set in all 32 pairs. A separate
+post-read check attributed 36 KiB more resident pages to the executable
+and 13 KiB fewer to private memory. We withheld the layout change.
+[Table layout and host results](architecture/requirements/TABLE-PINS-20261130.md)
+
+Four independent Linux peers showed the cost of the control reserve.
+With four TX slots the server completed 14,411 of 19,200 unpaced reads.
+At five TX slots the same executable completed all 19,200 at 72,883
+reads/s, compared with 67,813 for stock libcoap. The extra TX slot and
+exchange row cost 1,699 requested bytes. Acknowledging one held response
+also restored service to the refused peer with the original four slots.
+[Four-peer admission, CPU, latency and memory](architecture/requirements/FOUR-PEER-HEADROOM-20261130.md)
 
 Removing the outgoing retry record from four allocated receive slots saved 96
 requested bytes on Windows. Native Linux 4 KiB OSCORE capacity fell by 1.0%

@@ -2,6 +2,8 @@
 
 A table row can refer to a pinned packet, but the pin belongs to the packet pool. Coaptic kept one empty vector header in each of its duplicate, exchange and Observe tables. At `42be1f7` those three tables use zero-sized pin storage. Datagram and body pools keep their pin flags and still refuse to release a pinned slot.
 
+We withheld the change from production. Its exact Windows server used more resident memory in all 32 comparisons with the previous binary. A separate matched process measurement at 64-byte OSCORE capacity found a median increase of 23 KiB after a read window. The main executable accounted for 36 KiB more resident image pages, while resident private pages fell by 13 KiB. Linux showed the smaller inline allocation and a neutral timing result. This working-set finding applies to the measured Windows executable. [Windows process accounting and peer comparisons](TABLE-PINS-WINDOWS-20261130.md)
+
 ## Where the bytes go
 
 Each pair gives bytes before and after the change. The App rows in this table use synchronous callback I/O. The native server measurements below use an async transport. Each App already includes its storage.
@@ -42,7 +44,7 @@ The Linux heap proof accepts the exact requested limit and rejects a limit one b
 
 The Rust server App including its UDP adapter fell from 13,568 to 13,496 inline bytes with table-only. Its separately reported loop future remains 11,704 bytes. These measured types do not include the complete outer setup future or the runtime.
 
-The baseline is `0be7740`. The prior `3ee127d` comparison differs only in test code. RX-only uses exact `7c18495`. Both table arms add patch SHA-256 `6dd8555833fcc60833d14425f9afae6756d84101a07c2ad6bf1717ff4d23ade0` to their respective base. The library, server and heap proof were freshly built for all four source arms. Each executable is independently identified. The archived prior RX ELF has a different checksum from the fresh factorial arm. Both table-only source files match `42be1f7` after newline normalization. [Factorial receipt with source, binary and heap proof hashes](TABLE-PINS-20261130.json.gz)
+The baseline is `0be7740`. The prior `3ee127d` comparison differs only in test code. RX-only uses exact `7c18495`. Both table arms add patch SHA-256 `6dd8555833fcc60833d14425f9afae6756d84101a07c2ad6bf1717ff4d23ade0` to their respective base. The library, server and heap proof were freshly built for all four source arms. Each executable is independently identified. The prior ELF recorded in the factorial receipt is the earlier baseline at `3ee127d` (SHA-256 begins `12909151`). The earlier RX-only candidate begins `5731d39a`; the newly built RX-only arm begins `ab5329a3`. Both RX executables have 923,144 bytes of code. [Earlier RX-only binaries](ALLOCATED-RX-20261130.json.gz) Both table-only source files match `42be1f7` after newline normalization. [Factorial receipt with source, binary and heap proof hashes](TABLE-PINS-20261130.json.gz)
 
 ## Focused factorial
 
@@ -68,7 +70,7 @@ Each cell below reports the median difference from the same-round mean of the tw
 | 4,096 OSCORE capacity | server scheduled µs/read | +1.36 | +1.60 | -1.00 | 5.72 |
 | 4,096 OSCORE capacity | server RSS KiB | +16.00 | +32.00 | -20.00 | 28.00 |
 
-At 4 KiB OSCORE capacity the paired scheduled CPU differences were +1.36 µs/read for RX-only, +1.60 for table-only, and −1.00 for the combination. Identical-baseline spread was 5.72 µs/read and 983 reads/s. These windows leave the interaction unresolved. The two small paced cells had stable rates. Table-only showed an adverse short-window OSCORE p99 estimate of +7.25 µs, against 6.35 µs identical-arm spread, and exceeded both controls in three of five rounds. The full comparison below checks the table-only arm with independently ordered controls. The factorial RSS observations varied across cells and do not resolve the 72-byte inline saving.
+At 4 KiB OSCORE capacity the paired scheduled CPU differences were +1.36 µs/read for RX-only, +1.60 for table-only, and −1.00 for the combination. Identical-baseline spread was 5.72 µs/read and 983 reads/s. These windows leave the interaction unresolved. The two small paced cells had stable rates. Table-only showed an adverse short-window OSCORE p99 estimate of +7.24 µs, against 6.35 µs identical-arm spread, and exceeded both controls in three of five rounds. The full comparison below checks the table-only arm with independently ordered controls. The factorial RSS observations varied across cells and do not resolve the 72-byte inline saving.
 
 ## Eight-cell table-only check
 
@@ -89,7 +91,7 @@ Each statistic below gives the same-round paired median in two comparisons. The 
 | 4,096 | OSCORE | 800 | +0.003 / +0.008 | -0.96 / -21.80 | -9.01 / -24.96 | -1.80 / -18.21 | -3.72 / -20.21 | -11 / +608 | +4 / +26 |
 | 4,096 | OSCORE | capacity | +92 / +1,822 | +0.42 / -13.13 | -1.94 / -18.73 | -0.62 / -10.65 | -0.55 / -12.71 | +40 / +400 | -30 / -56 |
 
-All eight table-only rate, p99 and scheduled server CPU estimates fell within the corresponding identical-arm spreads. The 4 KiB OSCORE capacity differences were +92 reads/s, −1.94 µs p99 and −0.62 µs scheduled server CPU per read, with identical-arm spreads of 485 reads/s, 19.85 µs and 2.83 µs/read. The +7.25 µs small paced OSCORE p99 estimate from the factorial did not repeat. Its full-cohort paired median was −4.69 µs against 4.93 µs identical-arm spread. The full comparison supports the inline reduction without evidence of repeatable material timing degradation on this host. RSS samples remain inconclusive for the table-only change itself.
+All eight table-only rate, p99 and scheduled server CPU estimates fell within the corresponding identical-arm spreads. The 4 KiB OSCORE capacity differences were +92 reads/s, −1.94 µs p99 and −0.62 µs scheduled server CPU per read, with identical-arm spreads of 485 reads/s, 19.85 µs and 2.83 µs/read. The +7.24 µs small paced OSCORE p99 estimate from the factorial did not repeat. Its full-cohort paired median was −4.69 µs against 4.93 µs identical-arm spread. The full comparison supports the inline reduction without evidence of repeatable material timing degradation on this host. RSS samples remain inconclusive for the table-only change itself.
 
 The small capacity gaps against libcoap favored table-only Coaptic by 5,282 reads/s in unprotected operation and 2,024 reads/s in OSCORE, in three and four paired rounds respectively. The large capacity rates varied by order. At 800 reads/s libcoap had an 18.64 µs paired p99 advantage on 64-byte unprotected reads in three of four rounds. Table-only Coaptic used less scheduled server CPU in all paced 4 KiB pairs, by 16.14 and 18.21 µs/read in the two modes. Libcoap used less server RSS in every matched round of all eight cells.
 
@@ -107,4 +109,6 @@ also used a different read shape, with a 7-byte body and two blocks for
 
 ## Correctness checks
 
-The exact product revision passed 1,744 tests with all features and 1,073 with default features disabled. Each configuration reported one ignored test and zero failures. Both all-target Clippy checks passed with warnings denied. The feature suites overlap. They exercise bounded admission, refusal and reuse, retransmission, cancellation and expiry. The full host fixtures verify the empty ACK for every request and the final ACK for each separate response.
+The exact product revision passed 1,744 tests with all features and 1,073 with default features disabled. Each configuration reported one ignored test and zero failures. Both all-target Clippy checks passed with warnings denied. The feature suites overlap. They exercise bounded admission, refusal and reuse, retransmission, cancellation and expiry. [Exact feature-suite results and Clippy log hashes](TABLE-PINS-CHECKS-20261130.json)
+
+The full host fixtures verify the empty ACK for every request and the final ACK for each separate response.
