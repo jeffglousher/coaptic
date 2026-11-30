@@ -2,6 +2,8 @@
 
 A request for a missing resource used to make Coaptic encode a code-only problem, decode it to check for an existing detail, then encode the same code with the title “Not Found.” At twelve built-in refusal sites the stack already knew the code and title, and it had just created the response. Those sites now give both fields to the existing encoder in one call. Public builders still preserve a handler's existing fields. The critical-option refusal still adds its option number. Echo, Max-Age, the OSCORE response context and the duplicate replay record retain their existing owners.
 
+The complete Windows checkout passed 1,740 all-feature and 1,071 no-default tests, including integration tests and doctests. Each run skipped the repository's opt-in idle microbenchmark. Both strict Clippy configurations and formatting passed. The new integration test checks the entire missing-resource and unbound-method datagrams, the successful subsequent read and released packet slots. The Linux wire checks below exercise authenticated errors.
+
 ## Time spent dispatching fresh requests on Windows
 
 Each release executable processed the same three requests through synchronous `App::poll` with a memory transport. The timer covered the poll. The fixture verified the entire datagram outside each timed interval. Six permutations compared the previous implementation, an identical repeat and the change. The fixture checked all 221,184 timed replies and 13,824 warmups. Each time below is the median of the windows' mean times. The percentage uses same-round pairs.
@@ -82,6 +84,21 @@ Each percentage is the median of four changes within the same round. Parentheses
 The Windows matrix verified 1,414,400 reads across 128 windows and 16 peer wire checks. The client missed 48 scheduled pacing periods. Every attempted read completed. The original was `b8f44fa`. The previous production implementation was `1fa2f4b`, merged in #823, and the candidate production implementation was `6544d19`. Both newly linked Coaptic executables required fresh compilation of the library and server. [Windows CPU, cycles, memory, latency and wire records](FRESH-PROBLEM-WINDOWS-20261130.json.gz)
 
 At 800/s the same original small unprotected server recorded 9.8 and 68.4 µs of charged CPU in two windows, while its cycle count stayed close at 217,051 and 212,073 cycles/read. Across all four pairs the latest build used fewer cycles for that workload even though its median paired charged time rose 103.5%. The reported time and cycles are separate observations. This paced CPU result cannot establish an efficiency change on its own.
+
+### Repeating the previous Windows executable
+
+Across the four-arm capacity matrix, the candidate served 1.8–3.8% fewer successful reads per second than the previous Rust server. In the small protected cell its median paired p99 increased 41.9%. A second comparison used the exact same two executables, repeating the previous server as a third arm. All six orders ran for each workload. All 1,130,400 reads verified, with the same wire shape and client.
+
+Each cell shows **candidate change / absolute spread between the two identical previous runs**, paired within round. A positive rate change means faster throughput. A positive CPU, cycle or latency change means higher cost.
+
+| Mode | Bytes | Server CPU | Server cycles | Reads/s | p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| unprotected | 64 | -0.00% / 2.74% | -0.31% / 2.39% | +0.21% / 2.85% | -7.79% / 8.27% |
+| unprotected | 4096 | -1.02% / 6.16% | +0.76% / 5.09% | -0.65% / 5.62% | -19.62% / 45.91% |
+| oscore | 64 | -0.00% / 1.23% | -1.25% / 2.04% | +1.31% / 2.31% | -5.17% / 23.16% |
+| oscore | 4096 | -0.88% / 1.80% | -0.34% / 1.30% | +0.33% / 1.34% | -0.27% / 3.53% |
+
+The large apparent penalty did not recur. In each cell the median changes in CPU, cycles, rate and p99 were inside the corresponding identical-executable spread. This leaves small changes unresolved. The measurable benefit of this patch is in fresh refusals and target frame reservations. [All balanced Windows controls](FRESH-PROBLEM-CAPACITY-CONTROL-20261130.json.gz)
 
 ### Linux controls
 
