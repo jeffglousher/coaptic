@@ -100,6 +100,12 @@ Each cell shows **candidate change / absolute spread between the two identical p
 
 The large apparent penalty did not recur. In each cell the median changes in CPU, cycles, rate and p99 were inside the corresponding identical-executable spread. This leaves small changes unresolved. The measurable benefit of this patch is in fresh refusals and target frame reservations. [All balanced Windows controls](FRESH-PROBLEM-CAPACITY-CONTROL-20261130.json.gz)
 
+### Longer Windows trials at 800 reads/s
+
+The unprotected cases each ran all six orders of candidate, previous and identical previous for 7,040 reads per window. All 253,440 reads verified. Every server and client user/kernel time increment fell on the 15.625 ms accounting grid, or 2.22 µs/read for one tick in these longer windows. Small-read server CPU changed +21.2% against an identical-run spread of 30.0%. At 4 KiB it changed −5.4% against 16.5% spread. The large charged-time differences from the broad run did not repeat beyond this control.
+
+There was a smaller 4 KiB signal. Server cycles rose 2.1% and p99 rose 2.5% (6.9 µs), each in five of six rounds. The identical spreads were 1.3% and 2.0%. In the earlier four-arm comparison the same two binaries had lower cycles and p99 in three of four pairs. We retained the repeatable refusal and stack improvements and leave a possible paced blockwise tail cost open. [Tick counts, per-window CPU, latency, cycles and memory](FRESH-PROBLEM-PACED-CONTROL-20261130.json.gz)
+
 ### Linux controls
 
 The native Linux matrix verified 297,600 reads. The established OSCORE client also authenticated the 4.04 and 4.05 replies and compared their problem payloads across the two Rust builds. On small successful reads Coaptic outpaced C in this cohort. In the initial 4 KiB runs, almost all the apparent loss against the previous Rust build occurred in one round. Six permutations then compared the candidate with two copies of the previous executable on the same pinned cores. The comparison verified 266,400 more reads. Median paired throughput differences were −0.73% unprotected and −0.60% with OSCORE. Scheduled server CPU increased by 0.42 and 0.32 µs/read respectively. The large second-round loss did not repeat. All measured tasks stayed on their assigned cores and the cgroup reported no CPU throttling. The earlier snapshots cannot establish why that round was slower. [Linux memory, packet checks, process counters and six-order controls](FRESH-PROBLEM-LINUX-20261130.json.gz)
