@@ -13,6 +13,11 @@ recipient and 64 ns less for the last of 32. Most complete exchanges stayed
 within identical-run variation. All four ordinary Linux capacity throughput
 changes were within that variation. [Managed routing and ordinary reads](architecture/requirements/MANAGED-ROUTING-20261130.md)
 
+The exact four-byte ACK shortcut saved 7–34 ns per matched in-memory ACK
+but produced mixed endpoint costs across 2,219,120 Windows and 550,400 Linux
+reads. Small paced OSCORE used more server time on both hosts. We withheld
+the change. [Empty ACK and readiness comparisons](architecture/requirements/EMPTY-CONTROL-20261130.md)
+
 At `27dad9b`, 32 pending Observe subscriptions on one held peer required one
 congestion check per wake decision, down from 32. Median Windows wake time
 fell from 3,812 to 513 ns. Authenticated notification delivery resumed after
