@@ -1,11 +1,18 @@
 # Project plan
 
-Updated 2026-11-30 UTC after checking separate-response admission across independent peers.
+Updated 2026-11-30 UTC after qualifying allocated receive-slot memory.
 Current effort: **performance**, with reliability as an acceptance condition.
 This is the current status and work order. Detailed results live in linked
 [evidence and history](architecture/requirements/PROJECT-HISTORY-20261117.md).
 
 ## Current position
+
+Removing the outgoing retry record from four allocated receive slots saved 96
+requested bytes on Windows. Native Linux 4 KiB OSCORE capacity fell by 1.0%
+and 1.25% in two focused comparisons. We withheld the standalone change.
+The compact retry record increased the protected ESP32-S3 poll frame by 48
+bytes while saving 32 bytes in the fixed App. It was also set aside.
+[Allocator, target and Linux measurements](architecture/requirements/ALLOCATED-RX-20261130.md) · [Windows controls and original CPU budgets](architecture/requirements/READ-MEMORY-WINDOWS-20261130.md)
 
 At 800 small reads/s on Linux, letting the verifier sleep until the socket
 was readable saved 15–20 µs of client process CPU per verified read. Median
