@@ -1794,4 +1794,21 @@ mod assembled_hold_tests {
             assert_eq!(stored, bytes);
         }
     }
+
+    #[test]
+    fn fresh_bad_option_uses_the_shortest_cbor_integer() {
+        use crate::message::{OptionNumber, Token};
+        let prefix = b"\xa3\x20\x6aBad Option\x23\x18\x82\x27";
+        for (number, integer) in [
+            (13, &[0x0d][..]),
+            (23, &[0x17]),
+            (24, &[0x18, 0x18]),
+            (255, &[0x18, 0xff]),
+            (256, &[0x19, 0x01, 0x00]),
+            (65535, &[0x19, 0xff, 0xff]),
+        ] {
+            let problem = Response::<Token>::bad_option(Some(OptionNumber::new(number)));
+            assert_eq!(problem.payload().strip_prefix(prefix), Some(integer));
+        }
+    }
 }
