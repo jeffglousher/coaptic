@@ -7,6 +7,12 @@ This is the current status and work order. Detailed results live in linked
 
 ## Current position
 
+At `f4dc8f9`, managed OSCORE ingress avoids a preliminary association-table
+walk. Native Linux server ingress took 114 ns less for a single matching
+recipient and 64 ns less for the last of 32. Most complete exchanges stayed
+within identical-run variation. All four ordinary Linux capacity throughput
+changes were within that variation. [Managed routing and ordinary reads](architecture/requirements/MANAGED-ROUTING-20261130.md)
+
 At `27dad9b`, 32 pending Observe subscriptions on one held peer required one
 congestion check per wake decision, down from 32. Median Windows wake time
 fell from 3,812 to 513 ns. Authenticated notification delivery resumed after
