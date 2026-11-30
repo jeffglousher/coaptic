@@ -1869,7 +1869,7 @@ impl DedupExpiry {
 
 struct AllocDedupTable {
     entries: Vec<Option<DedupEntry>>,
-    occ: HeapOccupancy,
+    occ: HeapOccupancy<[bool; 0]>,
     expiry: DedupExpiry,
 }
 
@@ -1927,7 +1927,7 @@ impl DedupStore for AllocDedupTable {
 
 struct AllocExchangeTable<T: OwnedToken = Token> {
     entries: Vec<Option<ExchangeEntry<T>>>,
-    occ: HeapOccupancy,
+    occ: HeapOccupancy<[bool; 0]>,
 }
 
 impl<T: OwnedToken> AllocExchangeTable<T> {
@@ -2050,7 +2050,7 @@ impl SlotPool for AllocDedupTable {
 
 struct AllocObserveTable<T: OwnedToken = Token> {
     entries: Vec<Option<ObserveInterest<T>>>,
-    occ: HeapOccupancy,
+    occ: HeapOccupancy<[bool; 0]>,
 }
 
 impl<T: OwnedToken> AllocObserveTable<T> {
