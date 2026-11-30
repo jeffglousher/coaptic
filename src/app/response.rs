@@ -494,7 +494,7 @@ impl<'a, T: OwnedToken> Response<'a, T> {
         Some(&out[..n])
     }
 
-    /// Set the RFC 9290 title (−1) and keep (or set) problem-details CBOR.
+    /// Rebuild the compact problem with this title and the fitting plain detail. An explicit Content-Format stays set.
     #[must_use]
     pub fn title(mut self, title: &str) -> Self {
         let detail = self.problem_field(Field::Detail);
@@ -503,7 +503,7 @@ impl<'a, T: OwnedToken> Response<'a, T> {
         self
     }
 
-    /// Set the RFC 9290 detail (−2) and keep (or set) problem-details CBOR.
+    /// Rebuild the compact problem with this detail and the fitting plain title. Overflow falls back to title-only or code-only.
     #[must_use]
     pub fn detail(mut self, detail: &str) -> Self {
         let title = self.problem_field(Field::Title);
