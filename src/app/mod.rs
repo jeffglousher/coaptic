@@ -1568,9 +1568,9 @@ impl<
     /// No I/O, allocation, cursor advancement or timer mutation occurs. The mutable
     /// borrow is required by the storage occupancy interface. In addition to
     /// [`Self::next_timeout`], scans RX slots and pending Observe interests.
-    /// Each interest scans deferred and congestion state; congestion checks may
-    /// scan the Observe and pending-CON tables. All scans are capacity-bounded
-    /// and use constant scratch space.
+    /// Each eligible interest checks its peer's congestion state. Consecutive
+    /// eligible interests on the same physical peer share one such check. The
+    /// Observe and pending-CON scans are bounded and use constant scratch space.
     #[must_use]
     pub fn next_poll_at(&mut self, now_ms: u64) -> Option<u64> {
         let pool = self.engine.storage_mut().rx_datagram();
@@ -1605,6 +1605,9 @@ impl<
         } else {
             observe.slot_count()
         };
+        // Consecutive eligible interests on one physical peer share its
+        // congestion result. The first one already contributed its wake time.
+        let mut previous_peer = None;
         for index in 0..n {
             let endpoint = self
                 .engine
@@ -1616,9 +1619,14 @@ impl<
                     .then(|| row.endpoint())
                 })
                 .flatten();
-            if let Some(endpoint) = endpoint
-                && let Some(due) = notification_wakeup(&self.engine, endpoint, now_ms)
-            {
+            let Some(physical) = endpoint.map(Endpoint::physical) else {
+                continue;
+            };
+            if previous_peer == Some(physical) {
+                continue;
+            }
+            previous_peer = Some(physical);
+            if let Some(due) = notification_wakeup(&self.engine, physical, now_ms) {
                 if due == now_ms {
                     return Some(now_ms);
                 }

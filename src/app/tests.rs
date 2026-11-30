@@ -16497,6 +16497,35 @@ fn association_notification_wakeup_observes_other_owner_physical_hold() {
 }
 
 #[test]
+fn shared_peer_wake_keeps_held_deadline_without_hiding_a_later_free_peer() {
+    use crate::storage::ObserveInterest;
+
+    let mut app = App::profile::<profiles::Default>()
+        .deterministic_for_tests()
+        .block_wise::<false>()
+        .route("watch", get(get_obs).observe(obs_snapshot))
+        .allow_unprotected()
+        .bind(Loopback::default())
+        .unwrap();
+    let held = Endpoint::v4([192, 0, 2, 1], 5683);
+    let free = Endpoint::v4([192, 0, 2, 2], 5683);
+    let resource = app.site.observe_resource(&["watch"]);
+    let mut first = ObserveInterest::new(Token::from_checked(&[1]), held).with_resource(resource);
+    first.record_notify(10, MessageId::new(42), false);
+    let second = ObserveInterest::new(Token::from_checked(&[2]), held).with_resource(resource);
+    let later = ObserveInterest::new(Token::from_checked(&[3]), free).with_resource(resource);
+    for row in [first, second, later] {
+        app.engine.insert_observe(row).unwrap();
+    }
+    assert_eq!(app.signal(&["watch"]), 3);
+    assert_eq!(app.next_poll_at(11), Some(11));
+    app.engine.take_observe(later.key()).unwrap();
+    let deadline = 10 + u64::from(ObserveTransmission::NON_TIMEOUT_MS);
+    assert_eq!(app.next_poll_at(11), Some(deadline));
+    assert_eq!(app.next_poll_at(deadline), Some(deadline));
+}
+
+#[test]
 fn selected_observe_retains_get_and_fetch_selection_through_deferred_completion() {
     fn selected(request: Request<'_>) -> Response<'static> {
         assert_eq!(request.path(), &["obs"]);

@@ -1,0 +1,29 @@
+{
+  "source": "54aa305186d932f64e92e44477763d50784b566f",
+  "results": {
+    "all": {
+      "passed": 1745,
+      "ignored": 1,
+      "failed": 0,
+      "suites": 51,
+      "log_sha256": "8be55286439253373d15d23978c93519d2992be1df9d8de1a47abb9926bb48b9"
+    },
+    "minimal": {
+      "passed": 1074,
+      "ignored": 1,
+      "failed": 0,
+      "suites": 51,
+      "log_sha256": "28d7ebdd6df3b462331810536ac93a3ec9c4ea2ace5eaa91f711dfb3cd01c52b"
+    }
+  },
+  "clippy": {
+    "all-features": {
+      "exit": 0,
+      "log_sha256": "96a793becf717bd14df389543c6fff08f8c7cbbda3d2f29869c3fa9107fcf589"
+    },
+    "no-default-features": {
+      "exit": 0,
+      "log_sha256": "c5d6cb6fc321ad4cc61ac846c4ffcd6f1e704eae09c65ccde0de952350d97057"
+    }
+  }
+}
