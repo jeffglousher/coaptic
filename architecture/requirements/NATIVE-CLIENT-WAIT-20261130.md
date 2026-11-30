@@ -1,0 +1,36 @@
+# Native Linux verifier socket-readability wait
+
+At 800 verified 64-byte reads/s, waiting for socket readability saved 15.9–18.5 µs of scheduled client CPU per read relative to the mean of two identical spin controls. It increased p50 by 3.4–4.3 µs. In established OSCORE, p99 increased in all six paired orders for each server. Libcoap’s unprotected p99 lead persisted in all six readiness-wait orders. Changing the Rust verifier’s in-flight wait therefore did not remove the server tail difference.
+
+## Source and procedure
+
+The measured Rust client ELF was `443375b4cfd78895e2071ba5778d2fe47d7ea27f7bbdbcc6fca1e354360fbaee`. It contained both wait policies and kept the existing synchronous UDP adapter, App, verification, operation deadline, and original spin warmup. The earlier spin-only native studies used `7cbf061e3948e77a1d816088eb4b275f9274fd206637f326bcc5dc7c8227490e`. The blocking Python verifier was a separate earlier comparison. This experiment changes only the selected in-flight policy within one Rust executable, so its differences do not include a change of verifier language. [Earlier integrated native server comparison](OBSERVE-IDLE-20261130.md)
+
+The client uses a Linux `rustix` socket poll while one CON Call is active. The wait ends at readability or at the earlier of the existing App poll opportunity and the absolute Call deadline. The App opportunity includes retained work and protocol timers such as retry expiry. If the App is already due, it polls immediately. Interrupted waits recompute the remaining duration from the same deadline, and socket poll does not consume the datagram. Idle pacing, deadlines and the `spin` and `sleep1` options retain their existing behavior. The socket mode does not insert a periodic sleep and does not change the Coaptic server.
+
+The same fixed Coaptic ELF `07e163186a8b6f2ae8ab8653789755a3972e605605d46b7ceefbb7691f9fc2ac` and libcoap ELF `595c0c1d522a03438bfd77b2001cb2c57b2e2aeeffe1d7816542c9fea74ec8ab` served every policy. The Rust server is the integrated `f79ec0c` plus Observe idle guard build. Both used the unchanged 64-byte separate-CON fixture. Each measured cell ran all six orders of spin, readable and identical spin. Each window used 32 spin warmups and 2,400 measured reads; server and client occupied distinct fixed physical cores. Profiling was off.
+
+All 72 windows sustained 800 reads/s and verified 172,800 full reads, with 345,600 datagrams in each direction. Independent start and end checks verified both empty ACKs in each server/security combination. Every timed window checked verified contents and datagram totals with one active Call. This gives exact ACK identity evidence at the independent wire gates and aggregate datagram evidence in the timed windows. There were no dropped starts. Late periods totaled 57 for spin, 63 for readable and 59 for identical spin, at most 12 in any window. The readable windows made 115,198 waits, typically two per read, with zero timed-out waits in the successful workload. Idle timeout and queued receipt are exercised separately by the socket unit check. [Raw windows and source identities](NATIVE-CLIENT-WAIT-20261130.json.gz)
+
+## CPU, latency and memory
+
+Each value group gives **median paired readable minus mean of the two spin arms / median absolute difference between the identical spin arms**. Scheduled CPU is thread execution time per verified read, summed separately for each endpoint. The raw data also reports process-accounted user and system time, plus run queue. Latencies are client operation clocks including full verification. RSS is a process sample, separate from inline App sizes or memory attributable to a policy.
+
+| Server | Security | Client scheduled CPU µs/read | Server scheduled CPU µs/read | p50 µs | p99 µs | Client RSS KiB | Server RSS KiB |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Coaptic | unprotected | −16.42 / 2.52 | +1.51 / 1.38 | +4.24 / 1.35 | +1.99 / 8.08 | −13 / 32 | +3 / 48 |
+| Coaptic | OSCORE | −16.90 / 1.65 | +1.87 / 0.43 | +3.45 / 0.52 | +12.03 / 4.68 | +16 / 52 | −5 / 38 |
+| libcoap | unprotected | −15.92 / 1.62 | +2.19 / 0.21 | +4.33 / 0.66 | +6.26 / 9.21 | +39 / 86 | +14 / 42 |
+| libcoap | OSCORE | −18.54 / 2.45 | +1.61 / 0.89 | +4.26 / 2.10 | +13.70 / 6.66 | −64 / 32 | −80 / 106 |
+
+Client scheduled CPU fell in all 24 paired orders. Process CPU also fell, by paired medians of 14.58–19.79 µs/read. The sample did not establish a consistent RSS improvement. C minus Coaptic unprotected p99 across the same round was −29.47 µs for spin, −21.29 µs for identical spin and −15.29 µs for readable. The readable difference favored C in all six rounds. OSCORE does not show that C tail advantage. Aggregate CPU and run queues do not attribute individual request latency to scheduling or socket processing. The data supports a client CPU and latency tradeoff for this workload.
+
+## Companion correctness checks
+
+The pre-change client, manifest and driver match the timed fixture’s archived source after newline normalization. Companion commit `4a059d84818f86f20ce30d3073afd070ec345fe6` adds formatting and a socket unit test for an expired deadline with a queued datagram. Review follow-up `4f8a888009f2dfbffdd700057afd3060d4ebc0e7` adds Python checks for the supported mode and requires at least one reported wait across a qualifying readable window. Both commits compile to the same Linux correctness ELF `401076df80eb7c26b7d7e161de18dc847a8cbfc7e9f13604e005587f4879e1fa`. The earlier performance ELF is identified above. The receipt retains window quantiles but omits individual latency samples. The reviewed tree landed on companion main as `572a43fbc740eeda560393802af9643bdb6c219d`. [Companion verifier PR](https://github.com/jeffglousher/coaptic-validation/pull/284)
+
+The final companion driver passed 40 Python tests. The Linux socket unit test and eight functional windows verified 6,400 reads, full datagram totals and independent before-and-after ACK checks. Each of the four readable windows reported 1,600 waits. A synthetic UDP peer dropped the first CON, observed a byte-identical retransmission at 2.395 s, then sent an empty ACK and delayed data CON. The client verified the body and ACKed that response. The report counted three waits and one timeout. A separate blackhole run hit the 80 ms operation deadline at 80.100 ms, cancelled one Call and recorded one wait and one timeout, with one request sent and no reply.
+
+The final Rust client source SHA-256 is `10d831cb10e65dd5b9fe231cb750cd1a0281115e307be237b625bf2209a72abc`. The manifest SHA-256 is `3a3b8d2d1faa1885fd65f017599b1434f9a92b91034856ad8f6f808db4b18770` and the final Python driver SHA-256 is `4b332d5f898e1d6615e5a3752d2139499941881bc900b04cd9ebad18951d8659`. The same Rust source passed the Windows release check. Cargo’s offline resolution removed one stale adapter dependency edge for the pinned core, and the committed lockfile was restored. [Build, unit and timer evidence](NATIVE-CLIENT-WAIT-20261130.json.gz)
+
+The receipt records both builds’ source, driver, fixture and manifest hashes. The two server processes and verifier were isolated to temporary benchmark apps. The apps and their owned files were removed after hash-verified export. No server setting or production runtime default changed.

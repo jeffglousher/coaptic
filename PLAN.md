@@ -7,6 +7,13 @@ This is the current status and work order. Detailed results live in linked
 
 ## Current position
 
+At 800 small reads/s on Linux, letting the verifier sleep until the socket
+was readable saved 15–20 µs of client process CPU per verified read. Median
+latency rose 3–4 µs, and OSCORE p99 rose 12–14 µs. Libcoap's small
+unprotected p99 lead persisted with the sleeping client in all six paired
+orders. The optional harness mode also recovered from a dropped request
+and expired a Call against a silent peer. [Client wait, wire checks and CPU costs](architecture/requirements/NATIVE-CLIENT-WAIT-20261130.md)
+
 With two independent clients on native Linux, Coaptic and stock libcoap each
 served about 38,000 verified unprotected 64-byte reads/s. With four clients,
 Coaptic refused the fourth request while three response CONs awaited ACKs.
