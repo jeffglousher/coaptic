@@ -1,11 +1,22 @@
 # Project plan
 
-Updated 2026-11-30 UTC after qualifying fresh problem responses on Windows, native Linux and the ESP32-S3 target ABI.
+Updated 2026-11-30 UTC after checking ordinary Observe dispatch on Windows, native Linux and the ESP32-S3 target ABI.
 Current effort: **performance**, with reliability as an acceptance condition.
 This is the current status and work order. Detailed results live in linked
 [evidence and history](architecture/requirements/PROJECT-HISTORY-20261117.md).
 
 ## Current position
+
+Ordinary GET at `0dcfd38` skips a nested 3,264-byte Observe helper frame
+on the ESP32-S3 target. Measured single-reader capacity exceeded stock libcoap
+in all four workloads on each host. C used less resident memory on both hosts.
+On native Linux its small unprotected response had a lower paced p99. In the
+instrumented slowest reads, most of the excess occurred before server receive
+returned. On Windows a 4 KiB OSCORE capacity slowdown against the preceding
+Rust build did not repeat in six balanced orders. Compared with original Coaptic
+at capacity, paired median server CPU fell 8.4% / 8.7% unprotected and
+3.5% / 5.1% with OSCORE (64 B / 4 KiB). Each 50% target remains open.
+[Peer measurements, process profiles and hardware status](architecture/requirements/OBSERVE-IDLE-20261130.md)
 
 An unknown critical option at `f79ec0c` produces its complete 4.02 problem
 in one encode. Verified Windows in-memory dispatch saved 33.0% and 33.7%

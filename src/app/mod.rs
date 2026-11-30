@@ -4567,20 +4567,24 @@ where
     } else {
         None
     };
-    if let Err(error) = apply_observe(
-        engine,
-        now_ms,
-        peer,
-        &mut response,
-        plan,
-        observe_selection,
-        oscore_req,
-    ) {
-        if let InboundBody::Complete(id) = assembled {
-            let _ = engine.release_rx_body(id);
+    if plan.register || plan.deregister || plan.delete {
+        if let Err(error) = apply_observe(
+            engine,
+            now_ms,
+            peer,
+            &mut response,
+            plan,
+            observe_selection,
+            oscore_req,
+        ) {
+            if let InboundBody::Complete(id) = assembled {
+                let _ = engine.release_rx_body(id);
+            }
+            let _ = engine.release_rx(rx);
+            return Err(error.into());
         }
-        let _ = engine.release_rx(rx);
-        return Err(error.into());
+    } else {
+        response.clear_observe();
     }
 
     let outcome = if response.is_separate() {
