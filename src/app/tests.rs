@@ -16776,6 +16776,90 @@ fn admission_reserve_refuses_before_handler_and_recovers() {
     assert_eq!(decode(&bytes[..n]).unwrap().code(), Code::CONTENT);
 }
 
+#[cfg(feature = "alloc")]
+#[test]
+fn separate_con_peers_share_ordinary_tx_capacity_and_recover_after_ack() {
+    const BODY: &[u8] = &[b'a'; 64];
+    for tx_slots in [4, 5] {
+        let capacities = crate::storage::Capacities {
+            rx_datagram_slots: 4,
+            rx_datagram_bytes: 1472,
+            tx_datagram_slots: tx_slots,
+            tx_datagram_bytes: 1472,
+            dedup_entries: 8,
+            observe_entries: 4,
+            rx_body_slots: Some(1),
+            rx_body_bytes: Some(1024),
+            tx_body_slots: Some(2),
+            tx_body_bytes: Some(1024),
+        };
+        let mut app = App::builder()
+            .routes::<1>()
+            .block_wise::<true>()
+            .deterministic_for_tests()
+            .allow_unprotected()
+            .route("bench", get(|_| Response::content(BODY).separate()))
+            .bind_alloc(RecordIo::default(), capacities)
+            .unwrap();
+        let mut pending = [None; 4];
+        for lane in 0..4u16 {
+            let peer = Endpoint::v4([192, 0, 2, 1], 10000 + lane);
+            let id = 100 + lane;
+            let (request, n) = encode_req_mid(Code::GET, &["bench"], &[], id);
+            app.transport_mut().inbox = Some((peer, request, n));
+            app.transport_mut().sent_n = 0;
+            app.poll(u64::from(lane)).unwrap();
+
+            let io = app.transport();
+            let (dest, bytes, n) = io.sent[0].unwrap();
+            let reply = decode(&bytes[..n]).unwrap();
+            assert_eq!(dest, peer);
+            assert_eq!(reply.message_id(), MessageId::new(id));
+            if usize::from(lane) == tx_slots - 1 {
+                assert_eq!(io.sent_n, 1);
+                assert_eq!(reply.ty(), Type::Acknowledgement);
+                assert_eq!(reply.code(), Code::SERVICE_UNAVAILABLE);
+                assert_eq!(reply.max_age(), Some(Ok(1)));
+                assert_eq!(reply.token().as_bytes(), &[0xA1]);
+                assert!(reply.payload().is_empty());
+            } else {
+                assert!(reply.is_empty_ack());
+                assert_eq!(io.sent_n, 2);
+                let (dest, bytes, n) = io.sent[1].unwrap();
+                let response = decode(&bytes[..n]).unwrap();
+                assert_eq!(dest, peer);
+                assert_eq!(response.ty(), Type::Confirmable);
+                assert_eq!(response.code(), Code::CONTENT);
+                assert_eq!(response.payload(), BODY);
+                assert_eq!(response.token().as_bytes(), &[0xA1]);
+                pending[usize::from(lane)] = Some((peer, response.message_id()));
+            }
+        }
+        assert_eq!(app.engine_mut().tx_occupied(), tx_slots - 1);
+        assert_eq!(app.metrics().admission_tx_refused, u32::from(tx_slots == 4));
+        for (peer, mid) in pending.into_iter().flatten() {
+            app.transport_mut().inject(peer, &Message::empty_ack(mid));
+            app.poll(10).unwrap();
+        }
+        assert_eq!(app.engine_mut().tx_occupied(), 0);
+        let peer = Endpoint::v4([192, 0, 2, 1], 10003);
+        let (request, n) = encode_req_mid(Code::GET, &["bench"], &[], 200);
+        app.transport_mut().inbox = Some((peer, request, n));
+        app.transport_mut().sent_n = 0;
+        app.poll(1010).unwrap();
+        assert_eq!(app.transport().sent_n, 2);
+        let (_, bytes, n) = app.transport().sent[1].unwrap();
+        let response = decode(&bytes[..n]).unwrap();
+        assert_eq!(response.code(), Code::CONTENT);
+        assert_eq!(response.ty(), Type::Confirmable);
+        assert_eq!(response.payload(), BODY);
+        app.transport_mut()
+            .inject(peer, &Message::empty_ack(response.message_id()));
+        app.poll(1011).unwrap();
+        assert_eq!(app.engine_mut().tx_occupied(), 0);
+    }
+}
+
 #[test]
 fn admission_control_send_failure_returns_reserve_and_counts() {
     let peer = Endpoint::v4([192, 0, 2, 1], 5683);
