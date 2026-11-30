@@ -429,6 +429,29 @@ impl<'a, T: OwnedToken> Response<'a, T> {
         Self::new(code).with_problem(Some(title), None)
     }
 
+    /// Construct a fresh 4.02 with the first unknown critical option, if any.
+    pub(super) fn bad_option(number: Option<crate::message::OptionNumber>) -> Self {
+        const TITLE: &str = "Bad Option";
+        if let Some(number) = number {
+            let mut bytes = [0; INLINE_PAYLOAD];
+            let result = ProblemDetails::new(Code::BAD_OPTION)
+                .title(TITLE)
+                .with_unprocessed_options(&[u64::from(number.get())])
+                .and_then(|details| details.encode(&mut bytes));
+            if let Ok(len) = result {
+                let mut response = Self::new(Code::BAD_OPTION);
+                response.set_problem_payload(Payload::Inline {
+                    bytes,
+                    len: len as u16,
+                });
+                return response;
+            }
+        }
+        // A malformed known option supplies no number. Also keep a valid
+        // 4.02 if a future payload limit prevents encoding the third field.
+        Self::titled_problem(Code::BAD_OPTION, TITLE)
+    }
+
     /// Add RFC 9290 unprocessed option numbers to a problem response.
     /// Existing valid problem fields are preserved. Other payloads are replaced
     /// with a problem map carrying this response's code. Apply this after
