@@ -3825,7 +3825,7 @@ where
             io,
             ids,
             meta,
-            &Response::problem(Code::PROXYING_NOT_SUPPORTED).title("Proxying Not Supported"),
+            &Response::titled_problem(Code::PROXYING_NOT_SUPPORTED, "Proxying Not Supported"),
             now_ms,
             oscore,
             dedup_closed,
@@ -3850,7 +3850,7 @@ where
             oscore: oscore_req,
             request: parsed.code(),
         };
-        let mut response = Response::problem(Code::BAD_OPTION).title("Bad Option");
+        let mut response = Response::titled_problem(Code::BAD_OPTION, "Bad Option");
         if let Some(number) = options.unknown_critical {
             // A single u16 option fits the fixed problem payload. Preserve a
             // valid 4.02 fallback if the compact encoder's limits ever change.
@@ -4053,11 +4053,14 @@ where
                 io,
                 ids,
                 meta,
-                &Response::problem(code).title(match code {
-                    Code::REQUEST_ENTITY_INCOMPLETE => "Request Entity Incomplete",
-                    Code::REQUEST_ENTITY_TOO_LARGE => "Request Entity Too Large",
-                    _ => "Block Transfer Rejected",
-                }),
+                &Response::titled_problem(
+                    code,
+                    match code {
+                        Code::REQUEST_ENTITY_INCOMPLETE => "Request Entity Incomplete",
+                        Code::REQUEST_ENTITY_TOO_LARGE => "Request Entity Too Large",
+                        _ => "Block Transfer Rejected",
+                    },
+                ),
                 now_ms,
                 oscore,
                 dedup_closed,
@@ -4500,9 +4503,9 @@ where
                 request::PathError::BadUtf8
                 | request::PathError::EmptySegment
                 | request::PathError::DotSegment,
-            ) => Response::problem(Code::BAD_REQUEST).title("Bad Request"),
+            ) => Response::titled_problem(Code::BAD_REQUEST, "Bad Request"),
             Err(request::PathError::TooLong) => {
-                Response::problem(Code::NOT_FOUND).title("Not Found")
+                Response::titled_problem(Code::NOT_FOUND, "Not Found")
             }
         }
     };
@@ -7659,7 +7662,7 @@ pub(crate) fn encode_options_full_500<S: Storage + DatagramSlots, E, const REQUE
     oscore_req: oscore::Request,
 ) -> Result<(), Error<E>> {
     let response: Response<'_, S::Token> =
-        Response::problem(Code::INTERNAL_SERVER_ERROR).title("Options full");
+        Response::titled_problem(Code::INTERNAL_SERVER_ERROR, "Options full");
     response.validate().map_err(Error::Response)?;
     let cf = response.format().map(crate::ContentFormat::encode);
     let mut opts = OptionsBuilder::<4>::new();
@@ -8118,9 +8121,7 @@ where
             // Unprotected OSCORE processing error: Max-Age 0 so a
             // cacheable 4.01 does not stick in intermediaries
             // (`knowledge/rfcs/rfc8613.txt` §8.2 / §4.1.3.1).
-            &Response::problem(Code::UNAUTHORIZED)
-                .title("Unauthorized")
-                .max_age(0),
+            &Response::titled_problem(Code::UNAUTHORIZED, "Unauthorized").max_age(0),
             now_ms,
             &mut oscore::empty_field::<4, S::Token>(),
             dedup_closed,
@@ -8134,9 +8135,7 @@ where
 }
 
 fn unauthorized_echo<K: OwnedToken>(decision: EchoDecision) -> Response<'static, K> {
-    let response = Response::problem(Code::UNAUTHORIZED)
-        .title("Unauthorized")
-        .max_age(0);
+    let response = Response::titled_problem(Code::UNAUTHORIZED, "Unauthorized").max_age(0);
     match decision {
         EchoDecision::Challenge(challenge) => response.echo(challenge),
         EchoDecision::Reject | EchoDecision::Accept => response,
