@@ -496,18 +496,20 @@ impl<'a, T: OwnedToken> Response<'a, T> {
 
     /// Set the RFC 9290 title (−1) and keep (or set) problem-details CBOR.
     #[must_use]
-    pub fn title(self, title: &str) -> Self {
-        let mut detail_buf = [0u8; INLINE_PAYLOAD];
-        let detail = copy_problem_field(self.problem_field(Field::Detail), &mut detail_buf);
-        self.with_problem(Some(title), detail)
+    pub fn title(mut self, title: &str) -> Self {
+        let detail = self.problem_field(Field::Detail);
+        let payload = encode_problem_payload(self.code, Some(title), detail);
+        self.set_problem_payload(payload);
+        self
     }
 
     /// Set the RFC 9290 detail (−2) and keep (or set) problem-details CBOR.
     #[must_use]
-    pub fn detail(self, detail: &str) -> Self {
-        let mut title_buf = [0u8; INLINE_PAYLOAD];
-        let title = copy_problem_field(self.problem_field(Field::Title), &mut title_buf);
-        self.with_problem(title, Some(detail))
+    pub fn detail(mut self, detail: &str) -> Self {
+        let title = self.problem_field(Field::Title);
+        let payload = encode_problem_payload(self.code, title, Some(detail));
+        self.set_problem_payload(payload);
+        self
     }
 
     /// Decode the payload as RFC 9290 problem details when the Content-Format
@@ -526,15 +528,21 @@ impl<'a, T: OwnedToken> Response<'a, T> {
             Field::Title => parsed.title_text(),
             Field::Detail => parsed.detail_text(),
         }
+        .filter(|text| text.len() <= INLINE_PAYLOAD)
     }
 
-    fn with_problem(mut self, title: Option<&str>, detail: Option<&str>) -> Self {
+    fn set_problem_payload(&mut self, payload: Payload<'static>) {
         self.content_format = Some(
             self.content_format
                 .unwrap_or(ContentFormat::PROBLEM_DETAILS),
         );
-        self.payload = encode_problem_payload(self.code, title, detail);
+        self.payload = payload;
         self.payload_src_len = src_len(payload_stored_len(&self.payload));
+    }
+
+    fn with_problem(mut self, title: Option<&str>, detail: Option<&str>) -> Self {
+        let payload = encode_problem_payload(self.code, title, detail);
+        self.set_problem_payload(payload);
         self
     }
 
@@ -1074,15 +1082,6 @@ fn payload_stored_len(payload: &Payload<'_>) -> usize {
         Payload::Static(bytes) | Payload::Borrowed(bytes) => bytes.len(),
         Payload::Inline { len, .. } => usize::from(len),
     }
-}
-
-fn copy_problem_field<'a>(src: Option<&str>, buf: &'a mut [u8]) -> Option<&'a str> {
-    let text = src?;
-    if text.len() > buf.len() {
-        return None;
-    }
-    buf[..text.len()].copy_from_slice(text.as_bytes());
-    core::str::from_utf8(&buf[..text.len()]).ok()
 }
 
 fn encode_problem_payload(
@@ -1665,5 +1664,111 @@ mod assembled_hold_tests {
         assert_eq!(handler.message_id(), None);
         assert_eq!(handler.peer(), None);
         assert!(handler.received_options().next().is_none());
+    }
+
+    #[test]
+    fn public_problem_setters_preserve_wire_fallback_and_zero_tail() {
+        use super::Payload;
+        use crate::message::{ContentFormat, ProblemDetails, Token};
+        let code = Code::BAD_OPTION;
+        let oversized = [b'x'; INLINE_PAYLOAD + 1];
+        let oversized = core::str::from_utf8(&oversized).unwrap();
+        let near_limit = [b'y'; INLINE_PAYLOAD - 8];
+        let near_limit = core::str::from_utf8(&near_limit).unwrap();
+        let mut first = [0; 2 * INLINE_PAYLOAD + 16];
+        let mut second = first;
+        let original = ProblemDetails::new(Code::BAD_REQUEST)
+            .title("kept")
+            .detail(oversized);
+        let len = original.encode(&mut first).unwrap();
+        let other_len = ProblemDetails::new(Code::BAD_REQUEST)
+            .title(oversized)
+            .detail("kept")
+            .encode(&mut second)
+            .unwrap();
+        let text = |payload| {
+            Response::<Token>::new(code)
+                .payload_borrowed(payload)
+                .content_format(ContentFormat::TEXT_PLAIN)
+                .etag(b"tag")
+                .max_age(3)
+        };
+        let source = text(&first[..len]);
+        let other = text(&second[..other_len]);
+        let invalid = Response::<Token>::new(code).payload_borrowed(&[0xa1, 0x20, 0x61, 0xff]);
+
+        for (response, title, detail, format) in [
+            (
+                source.title("new"),
+                Some("new"),
+                None,
+                ContentFormat::TEXT_PLAIN,
+            ),
+            (
+                source.detail("雪"),
+                Some("kept"),
+                Some("雪"),
+                ContentFormat::TEXT_PLAIN,
+            ),
+            (
+                source.title(oversized),
+                None,
+                None,
+                ContentFormat::TEXT_PLAIN,
+            ),
+            (
+                source.detail(oversized),
+                Some("kept"),
+                None,
+                ContentFormat::TEXT_PLAIN,
+            ),
+            (
+                source.detail(near_limit),
+                Some("kept"),
+                None,
+                ContentFormat::TEXT_PLAIN,
+            ),
+            (
+                other.detail("雪"),
+                None,
+                Some("雪"),
+                ContentFormat::TEXT_PLAIN,
+            ),
+            (
+                text(b"plain text").title("new"),
+                Some("new"),
+                None,
+                ContentFormat::TEXT_PLAIN,
+            ),
+            (
+                invalid.detail("雪"),
+                None,
+                Some("雪"),
+                ContentFormat::PROBLEM_DETAILS,
+            ),
+        ] {
+            assert_eq!(response.code(), code);
+            assert_eq!(response.format(), Some(format));
+            if format == ContentFormat::TEXT_PLAIN {
+                assert_eq!(response.etag_bytes(), Some(&b"tag"[..]));
+                assert_eq!(response.max_age_secs(), Some(3));
+            }
+            let mut expected = ProblemDetails::new(code);
+            if let Some(title) = title {
+                expected = expected.title(title);
+            }
+            if let Some(detail) = detail {
+                expected = expected.detail(detail);
+            }
+            let mut bytes = [0; INLINE_PAYLOAD];
+            let len = expected.encode(&mut bytes).unwrap();
+            assert_eq!(response.payload(), &bytes[..len]);
+            assert_eq!(response.payload_src_len(), len);
+            assert!(!response.payload_truncated());
+            let Payload::Inline { bytes: stored, .. } = response.payload else {
+                panic!("expected an inline problem");
+            };
+            assert_eq!(stored, bytes);
+        }
     }
 }
