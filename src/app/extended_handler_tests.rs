@@ -175,5 +175,6 @@ fn app_with_deferred_rows_is_send_for_a_non_sync_token() {
     fn assert_send<T: Send>() {}
 
     assert_send::<SendOnlyToken>();
+    assert_send::<Request<'_, SendOnlyToken>>();
     assert_send::<MovableApp>();
 }
