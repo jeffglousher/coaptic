@@ -1605,8 +1605,8 @@ impl<
         } else {
             observe.slot_count()
         };
-        // All interests on one physical peer share its congestion result for
-        // this read-only pass. Its earliest wake is already included in next.
+        // Consecutive eligible interests on one physical peer share its
+        // congestion result. The first one already contributed its wake time.
         let mut previous_peer = None;
         for index in 0..n {
             let endpoint = self
