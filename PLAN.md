@@ -11,9 +11,10 @@ With two independent clients on native Linux, Coaptic and stock libcoap each
 served about 38,000 verified unprotected 64-byte reads/s. With four clients,
 Coaptic refused the fourth request while three response CONs awaited ACKs.
 Libcoap completed all four. Both served all four original sockets after ACK
-release. A local regression varies only the TX pool from four to five slots.
-With five, all four responses can remain pending together and the control
-reserve stays available. [Peer counts, costs and recovery](architecture/requirements/MULTIPEER-READS-20261130.md)
+release. A local regression raises the TX capacity from four to five, which
+also adds one exchange row. With five slots, all four responses can remain
+pending together and the control reserve stays available. Duplicates replay
+the original ACK in both configurations. [Peer counts, costs and recovery](architecture/requirements/MULTIPEER-READS-20261130.md)
 
 Windows kernel CPU alone exceeded the entire 50% target budget in 15 of 16
 single-reader capacity pairs. At the current wire exchange, the target requires

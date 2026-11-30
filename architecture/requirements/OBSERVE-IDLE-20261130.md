@@ -190,7 +190,7 @@ At single-reader capacity the Windows kernel alone used more than half the origi
 | OSCORE | 64 | 14.00 | 7.49 | 19.53 | 5.21 | 4/4 |
 | OSCORE | 4096 | 62.29 | 43.29 | 76.01 | 13.20 | 3/4 |
 
-Each quantity is per verified read. The excess is computed within rounds. Separate medians of user and kernel time need not add to the displayed median total. The estimate belongs to this matched single-reader workload. [Original and integrated process counters](OBSERVE-IDLE-WINDOWS-20261130.json.gz)
+Each quantity is per verified read. The excess is computed within rounds. Separate medians of user and kernel time need not add to the displayed median total. In the one pair below budget, the protected 4 KiB server used 61.23 µs in kernel mode against 62.29 µs available. One Windows accounting tick contributes 2.11 µs/read at that window length. The estimate belongs to this matched single-reader workload. [Original and integrated process counters](OBSERVE-IDLE-WINDOWS-20261130.json.gz)
 
 Against the same-path immediate baseline, Windows paced throughput was stable
 and server cycles per read fell 0.38–2.51% across the four cells. The integrated executable missed 13 paced periods across its 16 paced

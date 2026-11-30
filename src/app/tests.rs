@@ -16805,8 +16805,8 @@ fn separate_con_peers_share_ordinary_tx_capacity_and_recover_after_ack() {
         for lane in 0..4u16 {
             let peer = Endpoint::v4([192, 0, 2, 1], 10000 + lane);
             let id = 100 + lane;
-            let (request, n) = encode_req_mid(Code::GET, &["bench"], &[], id);
-            app.transport_mut().inbox = Some((peer, request, n));
+            let (request, n_request) = encode_req_mid(Code::GET, &["bench"], &[], id);
+            app.transport_mut().inbox = Some((peer, request, n_request));
             app.transport_mut().sent_n = 0;
             app.poll(u64::from(lane)).unwrap();
 
@@ -16833,6 +16833,16 @@ fn separate_con_peers_share_ordinary_tx_capacity_and_recover_after_ack() {
                 assert_eq!(response.payload(), BODY);
                 assert_eq!(response.token().as_bytes(), &[0xA1]);
                 pending[usize::from(lane)] = Some((peer, response.message_id()));
+            }
+            if lane >= 2 {
+                // At the ordinary-slot limit a duplicate still replays just
+                // the original ACK, including the entire 5.03 refusal.
+                let original_ack = io.sent[0].unwrap();
+                app.transport_mut().inbox = Some((peer, request, n_request));
+                app.transport_mut().sent_n = 0;
+                app.poll(u64::from(lane)).unwrap();
+                assert_eq!(app.transport().sent_n, 1);
+                assert_eq!(app.transport().sent[0], Some(original_ack));
             }
         }
         assert_eq!(app.engine_mut().tx_occupied(), tx_slots - 1);
