@@ -226,20 +226,19 @@ pub(crate) fn continue_qblock1_ack_async<'a, Mem, T, const CALLS: usize, const R
     ids: &'a mut AppIds,
     oscore: &'a mut oscore::Field<REQUESTS, Mem::Token>,
     now_ms: u64,
-    mid: MessageId,
+    token: Mem::Token,
     peer: Endpoint,
 ) -> impl Future<Output = Result<(), Error<T::Error>>> + 'a
 where
     Mem: Storage + DatagramSlots + PendingCons + Exchanges + BodySlots + ObserveSlots,
     T: ProtocolIo,
 {
-    let call = exchange_for_mid(engine, mid, peer).map(|entry| Call::new(entry.token(), peer));
     let mut owner = Continuation {
         engine,
         inbox,
         lives,
         oscore,
-        call,
+        call: Some(Call::new(token, peer)),
         rx: None,
         cancel: true,
     };
@@ -252,7 +251,7 @@ where
             ids,
             owner.oscore,
             now_ms,
-            mid,
+            token,
             peer,
         )
         .await;
