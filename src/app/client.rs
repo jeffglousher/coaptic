@@ -1055,6 +1055,9 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
         now_ms: u64,
         protected: bool,
     ) -> Result<ResponseObservation, CallFailure> {
+        if options.unknown_critical {
+            return Ok(ResponseObservation::Ordinary);
+        }
         let Some(sequence) = options
             .observe
             .filter(|_| code.is_success() && !options.later_block2)
@@ -3019,6 +3022,8 @@ mod async_request_tests {
             app.engine.set_rx_endpoint(rx, PEER).unwrap();
             {
                 let mut acknowledged = false;
+                let target = response_target(&app.engine, &parsed, PEER)
+                    .map(|t| MatchedResponse::new(t, &parsed, &app.lives, PEER, 90, false));
                 let future = complete_client_async(
                     &mut app.engine,
                     &mut app.io,
@@ -3032,6 +3037,7 @@ mod async_request_tests {
                     90,
                     PEER,
                     &parsed,
+                    target,
                     None,
                     rx,
                     &mut acknowledged,
@@ -3118,6 +3124,166 @@ mod async_request_tests {
         }
     }
 
+    fn queue_response<S: Storage + DatagramSlots>(
+        engine: &mut Engine<S>,
+        response: &Message<'_, S::Token>,
+    ) {
+        let rx = engine.acquire_rx().unwrap();
+        engine.encode_rx(rx, response).unwrap();
+        engine.set_rx_endpoint(rx, PEER).unwrap();
+    }
+
+    #[test]
+    fn rejected_and_stale_responses_leave_the_call_available_after_control_send_failure() {
+        use crate::message::OptionNumber;
+
+        for stale in [false, true] {
+            for transport_error in [false, true] {
+                let state = State::default();
+                state.ready.set(true);
+                let mut app = App::with_resources(crate::resources::SmallDevice::new())
+                    .deterministic_for_tests()
+                    .allow_unprotected()
+                    .bind(AsyncOnly(&state))
+                    .unwrap();
+                let mut timer = NeverTimer;
+                let mut cx = Context::from_waker(Waker::noop());
+                let mut clock = || Ok::<_, ()>(90);
+                let request = app.get("sensor").to(PEER);
+                let request = if stale { request.observe() } else { request };
+                let call = {
+                    let mut send = pin!(request.send_async(90, &mut clock, &mut timer));
+                    let Poll::Ready(Ok(call)) = send.as_mut().poll(&mut cx) else {
+                        panic!("initial request");
+                    };
+                    call
+                };
+                let slot = app
+                    .engine
+                    .lookup_exchange(ExchangeKey::new(call.token(), PEER))
+                    .unwrap();
+                let mid = app.engine.exchange_entry(slot).unwrap().message_id();
+                if stale {
+                    let sequence = [Opt::new(OptionNumber::OBSERVE, &[2])];
+                    let response = Message::new(Type::Acknowledgement, Code::CONTENT, mid)
+                        .with_token(call.token())
+                        .with_options(&sequence)
+                        .with_payload(b"first");
+                    queue_response(&mut app.engine, &response);
+                    assert!(matches!(
+                        pin!(app.progress_async(90, &mut clock, &mut timer, 1000))
+                            .as_mut()
+                            .poll(&mut cx),
+                        Poll::Ready(Ok(()))
+                    ));
+                    assert_eq!(
+                        app.take_response(call).unwrap().unwrap().payload(),
+                        b"first"
+                    );
+                }
+
+                let options = [if stale {
+                    Opt::new(OptionNumber::OBSERVE, &[1])
+                } else {
+                    Opt::new(OptionNumber::new(65001), &[])
+                }];
+                let ignored = Message::new(Type::Confirmable, Code::CONTENT, MessageId::new(71))
+                    .with_token(call.token())
+                    .with_options(&options)
+                    .with_payload(b"ignored");
+                queue_response(&mut app.engine, &ignored);
+                {
+                    let mut pass = pin!(app.progress_async(90, &mut clock, &mut timer, 1000));
+                    assert!(pass.as_mut().poll(&mut cx).is_pending());
+                    assert_eq!(state.entered.get(), 2);
+                    if transport_error {
+                        state.fail_at.set(Some(1));
+                        state.ready.set(true);
+                        assert!(matches!(
+                            pass.as_mut().poll(&mut cx),
+                            Poll::Ready(Err(Error::Io(_)))
+                        ));
+                    }
+                }
+                assert_eq!(app.engine.rx_occupied(), 0);
+                assert!(app.take_response(call).is_none());
+                state.fail_at.set(None);
+                state.ready.set(true);
+                let next = [Opt::new(OptionNumber::OBSERVE, &[3])];
+                let response = Message::new(Type::Confirmable, Code::CONTENT, MessageId::new(72))
+                    .with_token(call.token())
+                    .with_options(if stale { &next } else { &[] })
+                    .with_payload(b"accepted");
+                queue_response(&mut app.engine, &response);
+                assert!(matches!(
+                    pin!(app.progress_async(90, &mut clock, &mut timer, 1000))
+                        .as_mut()
+                        .poll(&mut cx),
+                    Poll::Ready(Ok(()))
+                ));
+                assert_eq!(
+                    app.take_response(call).unwrap().unwrap().payload(),
+                    b"accepted"
+                );
+                assert_eq!(app.engine.tx_occupied(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn cancelling_an_unmatched_response_reset_preserves_the_unread_reply() {
+        let state = State::default();
+        state.ready.set(true);
+        let mut app = App::with_resources(crate::resources::SmallDevice::new())
+            .deterministic_for_tests()
+            .allow_unprotected()
+            .bind(AsyncOnly(&state))
+            .unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut timer = NeverTimer;
+        let call = {
+            let mut send = pin!(app.get("sensor").to(PEER).send_async(
+                90,
+                || Ok::<_, ()>(90),
+                &mut timer
+            ));
+            let Poll::Ready(Ok(call)) = send.as_mut().poll(&mut cx) else {
+                panic!("initial request must be accepted");
+            };
+            call
+        };
+        let key = ExchangeKey::new(call.token(), PEER);
+        let slot = app.engine.lookup_exchange(key).unwrap();
+        let mid = app.engine.exchange_entry(slot).unwrap().message_id();
+        let reply = Message::new(Type::Acknowledgement, Code::CONTENT, mid)
+            .with_token(call.token())
+            .with_payload(b"original");
+        queue_response(&mut app.engine, &reply);
+        let mut clock = || Ok::<_, ()>(90);
+        assert!(matches!(
+            pin!(app.progress_async(90, &mut clock, &mut timer, 1000))
+                .as_mut()
+                .poll(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(app.engine.lookup_exchange(key).is_none());
+
+        let late = Message::new(Type::Confirmable, Code::CONTENT, MessageId::new(71))
+            .with_token(call.token());
+        queue_response(&mut app.engine, &late);
+        {
+            let mut progress = pin!(app.progress_async(90, &mut clock, &mut timer, 1000));
+            assert!(progress.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(state.entered.get(), 2, "the reset is waiting for transport");
+        }
+        assert_eq!(
+            app.take_response(call).unwrap().unwrap().payload(),
+            b"original"
+        );
+        assert_eq!(app.engine.rx_occupied(), 0);
+        assert_eq!(app.engine.tx_occupied(), 0);
+    }
+
     #[test]
     fn native_async_response_continuation_acceptance_keeps_completion() {
         let mut timer = NeverTimer;
@@ -3150,6 +3316,8 @@ mod async_request_tests {
         app.engine.set_rx_endpoint(rx, PEER).unwrap();
         {
             let mut acknowledged = false;
+            let target = response_target(&app.engine, &parsed, PEER)
+                .map(|t| MatchedResponse::new(t, &parsed, &app.lives, PEER, 90, false));
             let future = complete_client_async(
                 &mut app.engine,
                 &mut app.io,
@@ -3163,6 +3331,7 @@ mod async_request_tests {
                 90,
                 PEER,
                 &parsed,
+                target,
                 None,
                 rx,
                 &mut acknowledged,
@@ -4246,6 +4415,43 @@ where
     }
 }
 
+// A response can match a token while being ineligible to advance its Call.
+pub(crate) struct MatchedResponse<'a> {
+    target: ResponseTarget,
+    options: ResponseOptions<'a>,
+    observation: Result<ResponseObservation, CallFailure>,
+}
+
+impl<'a> MatchedResponse<'a> {
+    pub(super) fn new<K: OwnedToken, const C: usize>(
+        target: ResponseTarget,
+        parsed: &ParsedMessage<'a, K>,
+        lives: &ClientLives<C, K>,
+        peer: Endpoint,
+        now_ms: u64,
+        protected: bool,
+    ) -> Self {
+        let options = ResponseOptions::read(parsed);
+        let observation = lives.classify_observation(
+            Call::new(parsed.token(), peer),
+            parsed.code(),
+            &options,
+            now_ms,
+            protected,
+        );
+        Self {
+            target,
+            options,
+            observation,
+        }
+    }
+
+    fn owns_continuation(&self) -> bool {
+        !self.options.unknown_critical
+            && !matches!(self.observation, Ok(ResponseObservation::Stale))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[coaptic_io::dual_io(complete_client_io_async, bound(crate::app::async_server::ProtocolIo), calls(send_block2_continue => send_block2_continue_async, send_q_block2_continue => send_q_block2_continue_async, reissue_qblock1_missing => reissue_qblock1_missing_async, continue_block1_tx => continue_block1_tx_async, super::send_empty_rst => super::send_empty_rst_async, super::send_empty_ack => super::send_empty_ack_async))]
 pub(crate) fn complete_client<Mem, T, const CALLS: usize, const REQUESTS: usize>(
@@ -4261,6 +4467,7 @@ pub(crate) fn complete_client<Mem, T, const CALLS: usize, const REQUESTS: usize>
     now_ms: u64,
     peer: Endpoint,
     parsed: &ParsedMessage<'_, Mem::Token>,
+    matched: Option<MatchedResponse<'_>>,
     plaintext: Option<(&[u8], usize)>,
     rx: SlotId,
     acknowledged: &mut bool,
@@ -4275,9 +4482,6 @@ where
         + crate::storage::DedupSlots,
     T: DatagramIo,
 {
-    let via_exchange = matching_exchange(engine, parsed, peer);
-    let matched = via_exchange.is_some() || matching_observe(engine, parsed, peer);
-    let options = matched.then(|| ResponseOptions::read(parsed));
     let overloaded = matches!(
         parsed.code(),
         Code::TOO_MANY_REQUESTS | Code::SERVICE_UNAVAILABLE
@@ -4286,13 +4490,19 @@ where
         // Block fragments are owned by the assembly. Overload replies carry
         // their complete ordinary payload even if the peer included Block2.
         let retain = full_responses
-            && options.as_ref().is_some_and(|facts| {
+            && matched.as_ref().is_some_and(|matched| {
+                let facts = &matched.options;
                 !facts.unknown_critical
                     && (overloaded || (facts.block2.is_none() && facts.q_block2.is_none()))
             });
         super::admit_plaintext_rx(engine, rx, wire, peer, received_len, retain)?;
     }
-    let Some(options) = options else {
+    let Some(MatchedResponse {
+        target,
+        options,
+        observation,
+    }) = matched
+    else {
         let outcome = if parsed.ty() == Type::Confirmable {
             super::send_empty_rst(engine, io, peer, parsed.message_id())
         } else {
@@ -4301,12 +4511,16 @@ where
         let _ = engine.release_rx(rx);
         return outcome;
     };
+    let exchange_mid = match target {
+        ResponseTarget::Exchange(mid) => Some(mid),
+        ResponseTarget::Observe => None,
+    };
     // RFC 7252 sections 5.4.1 and 4.2: reject the response, not an
     // otherwise matching ACK. No inbox/body/Observe state may accept it.
     if options.unknown_critical {
         if parsed.ty() == Type::Acknowledgement
-            && let Some(entry) = via_exchange
-            && let Some(tx) = engine.take_pending_con(entry.message_id(), peer)
+            && let Some(mid) = exchange_mid
+            && let Some(tx) = engine.take_pending_con(mid, peer)
         {
             let _ = engine.release_tx(tx);
         }
@@ -4319,13 +4533,7 @@ where
         return outcome;
     }
     let call = Call::new(parsed.token(), peer);
-    let observation = match lives.classify_observation(
-        call,
-        parsed.code(),
-        &options,
-        now_ms,
-        super::oscore::is_active(oscore),
-    ) {
+    let observation = match observation {
         Ok(observation) => observation,
         Err(failure) => {
             let outcome = if parsed.ty() == Type::Confirmable {
@@ -4353,8 +4561,8 @@ where
     // notification with the same token cannot acknowledge a refreshed exchange.
     let stale = matches!(observation, ResponseObservation::Stale);
     if (!stale || parsed.ty() == Type::Acknowledgement)
-        && let Some(entry) = via_exchange
-        && let Some(tx) = engine.take_pending_con(entry.message_id(), peer)
+        && let Some(mid) = exchange_mid
+        && let Some(tx) = engine.take_pending_con(mid, peer)
     {
         let _ = engine.release_tx(tx);
     }
@@ -4362,7 +4570,7 @@ where
         let _ = engine.release_rx(rx);
         return Ok(());
     }
-    if via_exchange.is_none_or(|entry| entry.message_id() != parsed.message_id())
+    if exchange_mid != Some(parsed.message_id())
         && let Some(tx) = engine.take_pending_con(parsed.message_id(), peer)
     {
         let _ = engine.release_tx(tx);
@@ -4767,13 +4975,22 @@ fn store_block_reply<Mem: Storage + BodySlots + DatagramSlots>(
     Some((observe_age, received_at_ms))
 }
 
-/// Check unencrypted routing fields before touching protected response state.
-pub(super) fn has_response_target<Mem: Storage + Exchanges + ObserveSlots + PendingCons>(
+/// Protocol owner matched by the wire routing fields before applying a response.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ResponseTarget {
+    Exchange(MessageId),
+    Observe,
+}
+
+pub(super) fn response_target<Mem: Storage + Exchanges + ObserveSlots + PendingCons>(
     engine: &Engine<Mem>,
     parsed: &ParsedMessage<'_, Mem::Token>,
     peer: Endpoint,
-) -> bool {
-    matching_exchange(engine, parsed, peer).is_some() || matching_observe(engine, parsed, peer)
+) -> Option<ResponseTarget> {
+    if let Some(exchange) = matching_exchange(engine, parsed, peer) {
+        return Some(ResponseTarget::Exchange(exchange.message_id()));
+    }
+    matching_observe(engine, parsed, peer).then_some(ResponseTarget::Observe)
 }
 
 fn matching_observe<Mem: Storage + ObserveSlots>(
@@ -6508,7 +6725,7 @@ mod reservation_tests {
             )
             .unwrap();
             let parsed = crate::message::decode(&wire[..len]).unwrap();
-            assert!(!has_response_target(&engine, &parsed, entry.endpoint()));
+            assert_eq!(response_target(&engine, &parsed, entry.endpoint()), None);
         }
         engine.commit_pending_con(reserved, 40, 0).unwrap();
         let len = crate::message::encode(
@@ -6517,7 +6734,10 @@ mod reservation_tests {
         )
         .unwrap();
         let parsed = crate::message::decode(&wire[..len]).unwrap();
-        assert!(has_response_target(&engine, &parsed, entry.endpoint()));
+        assert_eq!(
+            response_target(&engine, &parsed, entry.endpoint()),
+            Some(ResponseTarget::Exchange(entry.message_id()))
+        );
     }
 
     #[test]
