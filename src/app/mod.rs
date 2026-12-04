@@ -6977,11 +6977,7 @@ where
     if response.etag_bytes().is_none() {
         return Err(Error::Block(BlockTransferError::MissingIdentity));
     }
-    let existing = response_body_for(engine, key);
-    let body = if let Some(body) = existing {
-        let transfer = engine
-            .tx_body_transfer(body)
-            .ok_or(Error::Block(BlockTransferError::NoTransfer))?;
+    let body = if let Some((body, transfer)) = response_transfer_for(engine, key) {
         if transfer.role() != BlockRole::OutgoingQBlock2
             || transfer.identity().as_slice() != response.etag_bytes()
             || !retained_body_matches(engine, body, response.payload())
