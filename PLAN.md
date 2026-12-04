@@ -31,6 +31,9 @@ four capacity ratios are 91.7–97.1% of original against the 50% target.
 At 800 reads/s the longer 64 B windows measured 116.3% of original CPU
 unprotected and 89.5% with OSCORE. Each mode used about 4–5% fewer
 server cycles. The short 4 KiB paced readings remain sensitive to timer resolution.
+A single-peer fixed responder on the same Tokio adapter still charged 22.14
+and 88.68 µs/read at unprotected 64 B and 4 KiB capacity, above the respective
+13.8 and 54.9 µs target budgets.
 [Windows read capacity, server CPU and target budgets](architecture/requirements/WINDOWS-READ-TARGET-20261204.md)
 
 Refreshing upload deadlines only when an upload was due saved 171 ns per
@@ -44,6 +47,11 @@ An interrupted ACK or Reset for a discarded response now preserves a client's
 unread reply or live observation. Protected response processing reuses the
 exchange match made on the outer token, endpoint and Message ID. Linux
 regressions covered cancellation and transport failure during both control sends.
+Across 849,600 native Linux reads, client scheduled CPU stayed within
+identical-launch variation in all eight cells. Three fixed-profile progress
+futures grew by 136 bytes in a separate debug build. The App sizes were
+unchanged. [UDP comparison](architecture/requirements/NATIVE-LINUX-RESPONSE-OWNER-20261204.json.gz)
+and [integrated future sizes](architecture/requirements/NATIVE-LINUX-RESPONSE-OWNER-INTEGRATED-20261204.json.gz).
 
 Bulk initialization of allocated byte buffers reduced native Linux storage
 setup from 24.16 to 0.99 µs with 4 KiB body slots and from 466.95 to
