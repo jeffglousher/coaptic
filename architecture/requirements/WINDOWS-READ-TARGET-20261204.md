@@ -1,8 +1,21 @@
 # Windows read capacity and CPU target
 
-Coaptic completed more verified reads per second than stock libcoap in all four capacity workloads. For unprotected 4 KiB bodies, Coaptic completed 9,291 reads/s against C's 8,512 while using 8.7% more server CPU and 8.3% more server cycles per read. Both costs were higher in all four rounds. At capacity, Coaptic still uses 91.7–97.1% of the original server's CPU per read. The target is 50%. Longer windows at 800/s missed the target at both body sizes in both security modes.
+The static Block2 release completed more verified reads per second than stock libcoap in all four capacity workloads. For unprotected 4 KiB bodies, Coaptic completed 9,291 reads/s against C's 8,512 while using 8.7% more server CPU and 8.3% more server cycles per read. Both costs were higher in all four rounds. In those capacity windows the release used 91.7–97.1% of the original server's CPU per read. The target is 50%. Longer windows at 800/s missed the target at both body sizes in both security modes.
 
 The four arms were the static Block2 server released in #841, previous Coaptic at `23e5084`, original Coaptic at `b8f44fa`, and stock libcoap. Each used the same verifier, security mode and response exchange. The 128 profiler-off windows completed 1,158,400 verified reads, with 4,198,400 datagrams in each direction, 33 missed pacing periods and zero dropped starts. For a 64 B response, each peer sends two datagrams. For a 4 KiB response each sends eight. [Per-window server and client measurements, wire checks and binary identities](WINDOWS-READ-TARGET-20261204.json.gz)
+
+## Integrated App at capacity
+
+At `36e3b41` the Windows App used 89.2% to 97.7% of the historical original's charged server CPU per verified read. The 50% target was missed in all 16 pairs. Each workload had four balanced rounds with the current server, two launches of original `b8f44fa`, and stock libcoap. The client verified 1,004,800 reads and 3,430,400 datagrams in each direction. Before and after the run, separate wire checks verified the empty ACK, separate confirmable response and final ACK for each block on all three servers. The stock protected server's Echo exchange occurred during bootstrap, before timing.
+
+| Body and security | Server CPU µs/read, current / original | Paired current / original | Server CPU µs/read, libcoap | Client CPU µs/read, current / libcoap | Reads/s, current / libcoap |
+|---|---:|---:|---:|---:|---:|
+| 64 B unprotected | 23.76 / 25.39 | 92.40% | 23.11 | 23.76 / 29.30 | 42,084 / 34,342 |
+| 4 KiB unprotected | 96.07 / 107.69 | 89.22% | 92.91 | 96.07 / 114.02 | 10,482 / 8,709 |
+| 64 B OSCORE | 27.02 / 27.67 | 97.65% | 49.48 | 27.34 / 57.94 | 36,798 / 17,198 |
+| 4 KiB OSCORE | 119.30 / 122.47 | 96.69% | 226.98 | 119.30 / 249.16 | 8,374 / 4,010 |
+
+The protected App used less server CPU than libcoap in all eight pairs. The unprotected 4 KiB server difference was +2.11 µs/read in the median pair, with two rounds favoring each implementation. The frozen client used less CPU with Coaptic in every pair. Coaptic's server working set was higher in all 16 pairs. These are same-run comparisons at capacity. The longer paced studies below used the earlier static Block2 release. [Binary identities, wire checks and per-window CPU, throughput, latency and working set](WINDOWS-MAIN-CAPACITY-20261204.json.gz)
 
 ## Reading the comparison
 
