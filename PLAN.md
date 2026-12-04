@@ -38,6 +38,11 @@ combined server trailed both identical controls in five of six rounds.
 Keep the existing production timer order.
 [Isolated and combined deadline results](architecture/requirements/QBLOCK1-DUE-PROGRESS-20261204.md)
 
+An interrupted ACK or Reset for a discarded response now preserves a client's
+unread reply or live observation. Protected response processing reuses the
+exchange match made on the outer token, endpoint and Message ID. Linux
+regressions covered cancellation and transport failure during both control sends.
+
 Bulk initialization of allocated byte buffers reduced native Linux storage
 setup from 24.16 to 0.99 µs with 4 KiB body slots and from 466.95 to
 77.69 µs with 128 KiB slots. Both builds requested the same heap budget.
