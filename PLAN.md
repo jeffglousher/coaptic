@@ -737,8 +737,11 @@ for actual stop or transfer conditions.
 - [#650](https://github.com/jeffglousher/coaptic/issues/650) tracks the open CPU
   targets and the peer comparison. At unprotected 4 KiB capacity, C still uses
   less Windows server CPU per read. Coaptic recorded 4.23 additional
-  unsuccessful receives per read in the diagnostic run. Their share of the
-  CPU difference remains open. [Paired Windows measurements](architecture/requirements/WINDOWS-READ-TARGET-20261204.md)
+  unsuccessful receives per read in the diagnostic run. Eliminating them
+  with overlapped receives on a matched synchronous App reduced throughput
+  by 5.2–7.9% against two Mio launches. The four random jitter draws cost
+  about 0.094 µs/read. The original CPU gap remains open.
+  [Paired Windows measurements](architecture/requirements/WINDOWS-READ-TARGET-20261204.md)
 - [#647](https://github.com/jeffglousher/coaptic/issues/647): volatile plaintext and
   zeroization policy is future hardening research, not an established remote defect.
 - Runtime adapter development is complete for the preceding optimization batch.
