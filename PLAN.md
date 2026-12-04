@@ -48,6 +48,13 @@ Blocking Winsock lowered the same fixed responder's CPU to 16.28 and
 fell at both sizes.
 [Windows read capacity, server CPU and target budgets](architecture/requirements/WINDOWS-READ-TARGET-20261204.md)
 
+Building each outgoing block key from the response's full token and routed
+endpoint reduced the Windows x64 separate-response future by 88, 160 and
+704 bytes at token capacities 8, 32 and 300. The ordinary response future saved
+40, 80 and 352 bytes. App and public progress sizes remained the same in each
+build. The 32-byte token regression checks the retained ETag, second-window
+selection and body-slot release. [Release layouts](architecture/requirements/OUTGOING-BLOCK-KEY-LAYOUT-20261204.json)
+
 Refreshing upload deadlines only when an upload was due saved 171 ns per
 in-memory GET at 96 slots per table. On top of the released Block2 change
 it also cost 163 protected 4 KiB reads/s on Windows at capacity. The

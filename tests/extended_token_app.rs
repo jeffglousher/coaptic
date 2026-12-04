@@ -81,6 +81,54 @@ fn extended_app_routes_and_echoes_complete_token() {
 }
 
 #[test]
+fn q_block2_keeps_the_extended_token_and_etag_across_windows() {
+    use coaptic::message::BlockValue;
+    use coaptic::storage::{BlockKey, BodyTag};
+
+    static BODY: [u8; 174] = [0xb7; 174];
+    let mut app = App::profile::<Wide>()
+        .block_wise::<true>()
+        .deterministic_for_tests()
+        .allow_unprotected()
+        .route("value", get(|_| Response::content(&BODY).etag(b"v2")))
+        .bind(Io::default())
+        .unwrap();
+    let mut token = [0x35; 32];
+    token[31] = 0x91;
+    let key = BlockKey::new(LongToken::new(&token).unwrap(), PEER)
+        .with_identity(BodyTag::new(b"v2").unwrap());
+
+    for (requested, last_sent) in [(0, 9), (10, 10)] {
+        let block = BlockValue::from_size(requested, true, 16).unwrap().encode();
+        app.transport_mut().receive(extended::Message {
+            ty: Type::Confirmable,
+            code: Code::GET,
+            id: MessageId::new(30 + requested as u16),
+            token: &token,
+            options: &[Opt::uri_path("value"), Opt::q_block2(&block)],
+            payload: &[],
+        });
+        app.poll(u64::from(requested)).unwrap();
+        let io = app.transport();
+        let reply = decode_with_token::<LongToken>(&io.wire[..io.len]).unwrap();
+        assert_eq!(reply.token().as_bytes(), &token);
+        assert_eq!(reply.etag().next(), Some(b"v2".as_slice()));
+        let block = reply.q_block2().next().unwrap().unwrap();
+        assert_eq!(block.num(), last_sent);
+        assert_eq!(block.more(), requested == 0);
+        let offset = last_sent as usize * 16;
+        assert_eq!(
+            reply.payload(),
+            &BODY[offset..(offset + 16).min(BODY.len())]
+        );
+        assert_eq!(
+            app.engine_mut().lookup_tx_body(key).is_some(),
+            requested == 0
+        );
+    }
+}
+
+#[test]
 fn extended_client_matches_full_token_and_reclaims_cancelled_call() {
     let mut app = App::profile::<Wide>()
         .block_wise::<false>()

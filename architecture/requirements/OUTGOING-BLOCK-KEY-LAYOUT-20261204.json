@@ -1,0 +1,71 @@
+{
+  "compiler": "rustc 1.99.1 (58cf8f9c3 2026-10-13)\nbinary: rustc\ncommit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67\ncommit-date: 2026-10-13\nhost: x86_64-pc-windows-msvc\nrelease: 1.99.1\nLLVM version: 23.1.1\n",
+  "token_capacities": [
+    8,
+    32,
+    300
+  ],
+  "fields": [
+    "app",
+    "progress",
+    "send_separate",
+    "send_response"
+  ],
+  "fixture": "4 RX and 4 TX 1024-byte datagram slots, 1 RX and 2 TX 2048-byte body slots, 4 dedup entries, 2 observations, 4 Calls; Windows x64, release, std and OSCORE; in-memory transport that can suspend",
+  "probe": "pub fn qualification_response_sizes() -> [(usize, usize, usize, usize); 3] {\n    use crate::storage::{AsyncDatagramIo, DatagramTransport};\n    struct Io;\n    impl DatagramTransport for Io { type Error = (); }\n    impl AsyncDatagramIo for Io {\n        async fn recv(&mut self, _: &mut [u8]) -> Result<(usize, Endpoint), ()> { core::future::pending().await }\n        async fn send(&mut self, _: Endpoint, _: &[u8]) -> Result<usize, ()> { core::future::pending().await }\n    }\n    impl async_server::ProtocolIo for Io { fn completed_at(&self) -> u64 { 0 } }\n    struct Timer;\n    impl crate::platform::AsyncTimer for Timer {\n        async fn wait_until(&mut self, _: u64) { core::future::pending().await }\n    }\n    macro_rules! layout {\n        ($tok:ty) => {{\n            type Token = $tok;\n            crate::memory_profile! { Shape {\n                token: Token, rx_datagram: (4, 1024), tx_datagram: (4, 1024),\n                rx_body: (1, 2048), tx_body: (2, 2048), dedup: 4, observe: 2,\n            } }\n            let mut app = App::profile::<Shape>().block_wise::<true>().client_calls::<4>()\n                .deterministic_for_tests().allow_unprotected().bind(Io).unwrap();\n            let app_bytes = core::mem::size_of_val(&app);\n            let mut clock = || Ok::<_, ()>(1);\n            let mut timer = Timer;\n            let progress = core::mem::size_of_val(&app.progress_async(0, &mut clock, &mut timer, 10));\n            let peer = Endpoint::v4([127,0,0,1],5683);\n            let meta = SendResponse {\n                dest: peer, ty: Type::Confirmable, mid: MessageId::new(19),\n                token: Token::EMPTY, no_response: NoResponse::DEFAULT,\n                block2: Some(BlockValue::new(1, false, 6).unwrap()),\n                q_block2: None, q_request: None, block1: None, oscore: None,\n                request: Code::GET,\n            };\n            let response = Response::content(b\"measured layout\");\n            let separate = core::mem::size_of_val(&send_separate_async(\n                &mut app.engine, &mut app.io, &mut app.ids, 0, meta,\n                &response, &mut app.oscore, &mut app.dedup_closed, false));\n            let ordinary = core::mem::size_of_val(&send_response_async(\n                &mut app.engine, &mut app.io, &mut app.ids, meta,\n                &response, 0, &mut app.oscore, &mut app.dedup_closed));\n            (app_bytes, progress, separate, ordinary)\n        }};\n    }\n    [layout!(crate::message::Token),layout!(crate::message::extended::Token<32>),layout!(crate::message::extended::Token<300>)]\n}\n",
+  "arms": {
+    "base": {
+      "commit": "9032e30c049c1aeba68f5958dc3cfefcd257dcce",
+      "source_sha256": "6387b483d5cfa5bc229283634f71e8f8a86c61cf4c884fd7b569fe957f17d9bf",
+      "binary_sha256": "98a0637cc4619019792bea7d0f06a022d091ef976e0b01f7465513fa5dfe0f18",
+      "sizes": [
+        [
+          32368,
+          10880,
+          2432,
+          1856
+        ],
+        [
+          33128,
+          11800,
+          2736,
+          2056
+        ],
+        [
+          39656,
+          19688,
+          6000,
+          4232
+        ]
+      ],
+      "source_byte_format": "git archive working-tree line endings (CRLF) before adding the probe"
+    },
+    "candidate": {
+      "commit": "d562e5ef952cbba003f9f61e917a3f8be8d9424e",
+      "source_sha256": "f62a7135b4b4a0e10c736ec616bdd503d52204611361973beb47bc800934e67e",
+      "binary_sha256": "c7d1172a1519189da992f9412047845624342484748a6f273659e2f1212bd398",
+      "sizes": [
+        [
+          32368,
+          10880,
+          2344,
+          1816
+        ],
+        [
+          33128,
+          11800,
+          2576,
+          1976
+        ],
+        [
+          39656,
+          19688,
+          5296,
+          3880
+        ]
+      ],
+      "source_byte_format": "git archive working-tree line endings (CRLF) before adding the probe"
+    }
+  },
+  "verification": "The same public integration test exercises a 32-byte token across two Q-Block2 windows in full and minimal feature builds. Layout probes construct futures without polling. The private response futures are nested in the public progress future."
+}
