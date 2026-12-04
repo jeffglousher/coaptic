@@ -87,3 +87,45 @@ Sizing each remote-address descriptor to the documented `SOCKADDR_INET` requirem
 Across six orders, the packed executable and two launches of the preceding port executable completed 1,130,400 IPv4 reads and exchanged 3,859,200 datagrams each way. For 64 B and 4 KiB under both protection modes, the paired median changes in server CPU, server cycles, rate and p99 stayed within the corresponding identical-launch spread. At 4 KiB, client CPU fell by 2.64 µs/read unprotected and rose by 1.06 µs/read with OSCORE. The paired spreads for those two client measurements were 1.06 and 0.00 µs/read. This comparison establishes a 4 KiB reduction in registered memory. The original-server ratios above were measured with the preceding port executable.
 
 The packed executable completed 2,048 additional functional reads over IPv4 and IPv6. Each family passed empty, exact-size and oversized datagrams, slot reuse, teardown with pending receives, and the five burst widths through 16 peers. Unacknowledged responses retransmitted after 2.948 s on IPv4 and 2.864 s on IPv6. Their ACKs retired both retransmissions. [Functional results and raw window hashes](WINDOWS-RIO-PACKED-ADDRESS-20261204.json.gz)
+
+## Receiving several completions in one call
+
+A trial let the Windows receive queue return up to four completion records per call. The App still consumed datagrams in posted-slot order with the same 16 registered receives and 28 KiB of registered memory. In a separate socket probe, each family received 32 bursts of 16 numbered packets. The one-record implementation collected its 512 packets one at a time. The trial collected four on 128 calls and served the other 384 reads from completions it already held. Every payload, source endpoint and position matched on IPv4 and IPv6. The send queue still collected one completion at a time. [Source change, burst probe and functional checks](WINDOWS-RIO-RECEIVE-BURSTS-20261204.json.gz)
+
+The App trial completed 1,130,400 single-peer reads across six orders of the two binaries and an identical control. For unprotected 64 B, server CPU increased by 1.95 µs/read against a 1.63 µs identical-launch spread. In five of six orders it exceeded both controls. At unprotected 4 KiB the paired throughput fell by 77 reads/s against a 64 reads/s spread. With three independent client sockets, both security modes reached three simultaneous Calls and completed another 648,000 reads at capacity. The unprotected and established OSCORE paired server CPU changes were 0.00 and +0.65 µs/read against spreads of 0.87 and 1.30 µs/read. Grouping the three starts at 800 aggregate reads/s added 86,400 verified reads, nine missed pacing periods and zero dropped starts. Server CPU and cycles in both grouped workloads stayed within their identical-launch spreads. The one-record implementation remains the reference. [Per-client completion counts and paired CPU, cycles, latency and throughput](WINDOWS-RIO-RECEIVE-BURSTS-20261204.json.gz)
+
+## Three simultaneous clients on the packed prototype
+
+Three independent UDP sockets issued 64-byte reads to the same server. Every window reached three outstanding Calls and every client completed reads. The original Tokio executable ran twice and the 28 KiB completion-port prototype once in each of six orders. At capacity the verifier completed 648,000 reads. At 800 aggregate reads/s it started each group of three together. The longer paced cohort completed 864,000 reads across 36 windows, with 65 missed pacing periods and zero dropped starts. Every verified read exchanged two datagrams in each direction. The CPU ratio is the median of the six within-order ratios against the named original launch. CPU and latency columns show the separate endpoint medians. [Binary identities, wire gates, CPU splits and per-client counts](WINDOWS-RIO-THREE-PEERS-20261204.json.gz)
+
+| 64 B workload | Original / prototype server CPU (µs/read) | Prototype / original | Rounds at or below 50% | Original / prototype client CPU (µs/read) | Original / prototype p99 (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Unprotected, capacity | 17.36 / 12.59 | 76.1% | 0/6 | 17.36 / 13.89 | 61.65 / 48.25 |
+| Established OSCORE, capacity | 18.23 / 13.45 | 73.8% | 0/6 | 18.23 / 14.76 | 66.45 / 52.00 |
+| Unprotected, 800/s | 42.97 / 27.99 | 60.2% | 2/6 | 46.88 / 37.11 | 163.10 / 90.90 |
+| Established OSCORE, 800/s | 52.73 / 28.97 | 54.7% | 1/6 | 57.62 / 43.95 | 186.95 / 99.25 |
+
+At capacity, throughput rose from 57,767 to 73,248 reads/s unprotected and from 53,716 to 67,521 with OSCORE. Both capacity workloads still needed a further 4.34 µs/read at the paired median to reach half the corresponding original server CPU. Kernel time alone fell at or below that budget in 11 of 12 pairs.
+
+The first paced comparison used 2,400 reads per window. One original launch in each security mode recorded zero charged server CPU, leaving five defined ratios. Increasing the window to 24,000 reads reduced the cost of one accounting tick from 6.51 to 0.65 µs/read and yielded six defined ratios in both modes. Against the mean of the two originals, long-window CPU ratios were 67.2% unprotected and 53.8% with OSCORE. The unprotected paired saving of 16.28 µs/read was within the 22.14 µs/read spread between identical original launches. Under OSCORE the saving was 25.72 µs/read against a spread of 5.86 µs/read. Server cycles were 60.5% and 60.9% of original at the two paced medians. [Short and long windows and both denominator choices](WINDOWS-RIO-THREE-PEERS-20261204.json.gz)
+
+An independent socket test also tried ordinary Winsock `sendto` after creating the registered request queue on that socket. The installed provider returned error 10038 at 0, 64 and 1,472 bytes on both IPv4 and IPv6. The `RIOSendEx` control delivered the expected payload from the bound port in both families. [Probe source and results](WINDOWS-RIO-THREE-PEERS-20261204.json.gz)
+
+Counting completions inside a separate build of the full App distinguished the send and receive costs. In eight fresh processes, all 32,768 sampled sends completed on the first dequeue. At one peer, just 7–22 of the first 4,096 receives per workload were already ready. At three peers and 64 B, 3,098 were ready immediately unprotected and 3,172 with OSCORE. At two peers and 4 KiB the counts were 2,991 and 3,290. The sample includes startup and warmup. Each run completed 2,400 measured reads. These counts identify which queues waited. They provide no duration for the waits or the protocol work. [Counter patch, checks and per-process counts](WINDOWS-RIO-THREE-PEERS-20261204.json.gz)
+
+## Rebuilding the 28 KiB prototype
+
+The source bundle gives both starting revisions and the unified patch for the native validation fixture. On Windows, check out validation at `572a43f`, then check out Coaptic at `36e3b41` under its `coaptic/` directory. Use LF checkouts for applying the patch. From the validation root, extract the patch and build the native server as follows. [Validation source](https://github.com/jeffglousher/coaptic-validation/tree/572a43fbc740eeda560393802af9643bdb6c219d) · [Core source](https://github.com/jeffglousher/coaptic/tree/36e3b41890534937e63198c6370339506299a9fe) · [Patch and input hashes](WINDOWS-RIO-PACKED-SOURCE-20261204.json.gz)
+
+```powershell
+# $bundle is the path to WINDOWS-RIO-PACKED-SOURCE-20261204.json.gz
+python -c "import gzip,json,pathlib,sys; pathlib.Path('packed.patch').write_bytes(json.load(gzip.open(sys.argv[1]))['source_patch'].encode())" $bundle
+git -c core.autocrlf=false apply --whitespace=nowarn packed.patch
+$env:CARGO_PROFILE_RELEASE_DEBUG = '1'
+$env:CARGO_INCREMENTAL = '0'
+cargo build --locked --release --manifest-path tools/benchmark/native/Cargo.toml --bin bench-rust-server
+```
+
+Run the built executable with `--rio-loopback-check` once with `COAPTIC_RIO_IOCP` unset and once with it set to `1` to check both event and completion-port notifications. For byte-for-byte source verification, each manifest entry identifies the base Git blob when present, the measured SHA-256 and the line endings after applying the patch. For mixed files, `crlf_lines` numbers lines from zero.
+
+A fresh reconstruction from the two Git trees matched all 509 inputs (9,462,067 source bytes). Rust 1.99.1 rebuilt the library and the server. Both notification modes passed IPv4 and IPv6 loopback checks for timeout, a queued burst, zero-length and maximum-size datagrams, oversize recovery and closing with outstanding receives. The rebuilt executable starts with SHA-256 `3e3e1d2a`. The timed three-client executable starts with `1e17c400`. [Build identities and both check outputs](WINDOWS-RIO-PACKED-SOURCE-20261204.json.gz)
