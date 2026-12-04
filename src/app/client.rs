@@ -5557,7 +5557,8 @@ where
 {
     // Called only after a matching pending CON was taken. Duplicate/wrong
     // endpoint/MID ACKs cannot drive the next payload.
-    let peer = call.peer();
+    // The continuation needs the association that owned the acknowledged exchange.
+    let peer = call.peer;
     let Some(live) = lives.get(*call) else {
         return Ok(());
     };
@@ -5565,7 +5566,7 @@ where
         return Ok(());
     }
     let Some((body, transfer)) = upload_body(engine, || {
-        BlockKey::new(call.token, call.peer).with_identity(live.request_tag)
+        BlockKey::new(call.token, peer).with_identity(live.request_tag)
     }) else {
         return Ok(());
     };

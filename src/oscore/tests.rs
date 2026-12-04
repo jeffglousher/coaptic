@@ -4551,6 +4551,62 @@ fn app_oscore_confirmable_qupload_recovers_lost_ack_and_completes_repeatedly() {
 }
 
 #[test]
+fn associated_confirmable_qupload_keeps_its_route_after_an_empty_ack() {
+    use crate::{App, profiles, storage::BodyTag};
+    let peer = Endpoint::v4([192, 0, 2, 2], 5683);
+    let mut client = App::profile::<profiles::Default>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .require_associations()
+        .bind(QWire::default())
+        .unwrap();
+    let association = client
+        .install_association(peer, [1; 32], 1, &mut Some(client_c1()))
+        .unwrap();
+    let call = client
+        .post("upload")
+        .q_block1()
+        .request_tag(BodyTag::new(b"tag").unwrap())
+        .payload(&LARGE)
+        .to_association(association)
+        .send(0)
+        .unwrap();
+    let mut server = server_c1();
+    let mut plain = [0; WIRE];
+    let mut reply = [0; WIRE];
+    for (num, expected) in LARGE.chunks(1024).enumerate() {
+        assert_eq!(client.transport().sent.len(), 1);
+        let wire = client.transport_mut().sent.remove(0);
+        let outer = decode(&wire).unwrap();
+        assert_eq!(outer.ty(), Type::Confirmable);
+        assert_eq!(outer.token(), call.token());
+        let (inner, binding) = server.unprotect_request(&outer, &mut plain).unwrap();
+        assert_eq!(inner.code(), Code::POST);
+        assert_eq!(inner.uri_path().next(), Some(Ok("upload")));
+        assert_eq!(inner.q_block1().unwrap().unwrap().num() as usize, num);
+        assert_eq!(inner.request_tag().next(), Some(b"tag".as_slice()));
+        assert_eq!(inner.payload(), expected);
+        let mid = outer.message_id();
+        let n = if num == 0 {
+            encode(&Message::empty_ack(mid), &mut reply).unwrap()
+        } else {
+            let response =
+                Message::new(Type::Acknowledgement, Code::CHANGED, mid).with_token(call.token());
+            server
+                .protect_response(&response, binding, &mut reply)
+                .unwrap()
+        };
+        client.transport_mut().inbox = Some((peer, reply[..n].to_vec()));
+        client.poll(num as u64 + 1).unwrap();
+    }
+    assert_eq!(
+        client.take_response(call).unwrap().unwrap().code(),
+        Code::CHANGED
+    );
+    assert_eq!(client.engine_mut().tx_occupied(), 0);
+}
+
+#[test]
 fn app_oscore_confirmable_qupload_failed_continuation_retires_binding() {
     use crate::{App, profiles};
     let peer = Endpoint::v4([192, 0, 2, 2], 5683);
