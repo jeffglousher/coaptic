@@ -13,7 +13,10 @@ The packed Windows registered-I/O prototype served three simultaneous clients at
 50% target. With 24,000 reads per paced window at 800/s the ratios were 60.2%
 and 54.7%. Collecting four receive completions at once raised single-peer
 unprotected CPU and gave no three-peer CPU improvement beyond repeat variation.
-[Three-client comparison and reproducible fixture](architecture/requirements/WINDOWS-RIO-APP-20261204.md#three-simultaneous-clients-on-the-packed-prototype)
+Arming the next receive notification before dispatch then raised server cycles
+in every three-client order under both security modes. The prototype retains
+notification on an empty queue.
+[Early notification trial](architecture/requirements/WINDOWS-RIO-APP-20261204.md#arming-the-receive-notification-before-dispatch) · [Three-client comparison and reproducible fixture](architecture/requirements/WINDOWS-RIO-APP-20261204.md#three-simultaneous-clients-on-the-packed-prototype)
 
 The Windows registered-I/O completion-port prototype used 51.3–60.0% of
 original server CPU at capacity and 53.0–65.4% at 800 reads/s. Packing the
