@@ -7,6 +7,14 @@ This is the current status and work order. Detailed results live in linked
 
 ## Current position
 
+The packed Windows registered-I/O prototype served three simultaneous clients at
+76.1% of original server CPU unprotected and 73.8% with established OSCORE at
+64 B capacity. Both need another 4.34 µs/read at the paired median to meet the
+50% target. With 24,000 reads per paced window at 800/s the ratios were 60.2%
+and 54.7%. Collecting four receive completions at once raised single-peer
+unprotected CPU and gave no three-peer CPU improvement beyond repeat variation.
+[Three-client comparison and reproducible fixture](architecture/requirements/WINDOWS-RIO-APP-20261204.md#three-simultaneous-clients-on-the-packed-prototype)
+
 The Windows registered-I/O completion-port prototype used 51.3–60.0% of
 original server CPU at capacity and 53.0–65.4% at 800 reads/s. Packing the
 receive addresses then reduced registered memory from 32 to 28 KiB with all
