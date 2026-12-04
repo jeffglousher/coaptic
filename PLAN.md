@@ -1,6 +1,8 @@
 # Project plan
 
-Updated 2026-12-04 UTC during static Block2 and deadline qualification.
+Updated 2026-12-04 UTC after the three-client Windows read comparison.
+Track the remaining CPU reduction in [#650](https://github.com/jeffglousher/coaptic/issues/650)
+and outstanding device qualification in [#130](https://github.com/jeffglousher/coaptic/issues/130).
 Current effort: **performance**, with reliability as an acceptance condition.
 This is the current status and work order. Detailed results live in linked
 [evidence and history](architecture/requirements/PROJECT-HISTORY-20261117.md).
