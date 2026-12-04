@@ -79,7 +79,9 @@ impl<'a, S: Storage + DatagramSlots + PendingCons> SendOwner<'a, S> {
             reserved: expected,
             release: true,
         };
-        owner.engine.set_tx_endpoint(tx, dest)?;
+        // The owner above either validated this exact reservation and destination
+        // or established that the slot has no pending CON.
+        owner.engine.storage_mut().set_tx_endpoint(tx, dest)?;
         if let Some(mid) = mid
             && expected.is_none()
         {
