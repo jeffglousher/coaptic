@@ -992,6 +992,12 @@ fn separate_classic_block_refuses_a_full_body_pool_then_retries_held_wire_bytes(
     app.transport_mut().inbox = Some((peer, ack, n));
     app.poll(3501).unwrap();
     assert_eq!(app.engine_mut().tx_occupied(), 0);
+    #[cfg(feature = "diagnostics")]
+    {
+        let work = app.engine().work_metrics();
+        assert_eq!(work.body_snapshot_bytes, 0);
+        assert_eq!(work.block_tx_staged_bytes, (LARGE.len() - 1024) as u64);
+    }
 }
 
 #[test]
