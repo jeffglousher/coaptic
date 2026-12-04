@@ -182,24 +182,18 @@ pub(crate) fn pace_qblock1_async<'a, Mem, T, const CALLS: usize, const REQUESTS:
     ids: &'a mut AppIds,
     oscore: &'a mut oscore::Field<REQUESTS, Mem::Token>,
     now_ms: u64,
+    key: BlockKey<Mem::Token>,
 ) -> impl Future<Output = Result<(), Error<T::Error>>> + 'a
 where
     Mem: Storage + DatagramSlots + PendingCons + Exchanges + BodySlots + ObserveSlots,
     T: ProtocolIo,
 {
-    let call = lives
-        .rows
-        .iter()
-        .flatten()
-        .filter(|live| live.q_pace_ms != 0 && live.q_pace_ms <= now_ms)
-        .min_by_key(|live| live.q_pace_ms)
-        .map(|live| live.call);
     let mut owner = Continuation {
         engine,
         inbox,
         lives,
         oscore,
-        call,
+        call: Some(Call::new(key.token(), key.endpoint())),
         rx: None,
         cancel: true,
     };
@@ -212,6 +206,7 @@ where
             ids,
             owner.oscore,
             now_ms,
+            key,
         )
         .await;
         owner.finish::<T>(&result);

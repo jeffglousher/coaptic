@@ -38,6 +38,9 @@ four capacity ratios are 91.7–97.1% of original against the 50% target.
 At 800 reads/s the longer 64 B windows measured 116.3% of original CPU
 unprotected and 89.5% with OSCORE. Each mode used about 4–5% fewer
 server cycles. The short 4 KiB paced readings remain sensitive to timer resolution.
+A single-peer fixed responder on the same Tokio adapter still charged 22.14
+and 88.68 µs/read at unprotected 64 B and 4 KiB capacity, above the respective
+13.8 and 54.9 µs target budgets.
 [Windows read capacity, server CPU and target budgets](architecture/requirements/WINDOWS-READ-TARGET-20261204.md)
 
 Refreshing upload deadlines only when an upload was due saved 171 ns per
@@ -47,16 +50,34 @@ combined server trailed both identical controls in five of six rounds.
 Keep the existing production timer order.
 [Isolated and combined deadline results](architecture/requirements/QBLOCK1-DUE-PROGRESS-20261204.md)
 
-On native Linux, borrowing decoded response options through client completion
-reduced the public progress future by 304 bytes in both debug and release.
-SmallDevice with 4 or 32 Calls used 11,920 bytes for the future. Default with
-blockwise transfers and 4 Calls used 10,888 bytes. The matched builds used
-`91c21bb` as their base. [Layout probes and functional checks](architecture/requirements/NATIVE-LINUX-RESPONSE-METADATA-BORROW-20261204.json.gz)
+Keeping the deadline refresh in place and selecting the paced Q-Block1 Call
+once saved 6–31 ns per idle native Linux async progress pass across 0–96
+configured Calls. All 146,880 active uploads preserved the expected wire
+output and equal-deadline ordering. At 32 Calls the paired whole-process CPU
+cost, including setup and validation, rose by 309 ns against 177 ns of
+identical-launch variation. Isolated active progress times lay within
+variation at that width. [Active uploads, idle passes and layouts](architecture/requirements/NATIVE-LINUX-QBLOCK1-SELECT-ONCE-20261204.json.gz)
+
+A longer repeat used the same two executables for 442,368 verified uploads.
+At 32 Calls, whole-process CPU was 50 ns lower per upload against 152 ns of
+identical-launch variation. At four Calls it was 181 ns lower against 113 ns
+of variation. [Balanced active-upload repeat](architecture/requirements/NATIVE-LINUX-QBLOCK1-SELECT-ONCE-ACTIVE-REPEAT-20261204.json.gz)
 
 An interrupted ACK or Reset for a discarded response now preserves a client's
 unread reply or live observation. Protected response processing reuses the
 exchange match made on the outer token, endpoint and Message ID. Linux
 regressions covered cancellation and transport failure during both control sends.
+Across 849,600 native Linux reads, client scheduled CPU stayed within
+identical-launch variation in all eight cells. Three fixed-profile progress
+futures grew by 136 bytes in a separate debug build. The App sizes were
+unchanged. [UDP comparison](architecture/requirements/NATIVE-LINUX-RESPONSE-OWNER-20261204.json.gz)
+and [integrated future sizes](architecture/requirements/NATIVE-LINUX-RESPONSE-OWNER-INTEGRATED-20261204.json.gz).
+
+On native Linux, borrowing decoded response options through client completion
+reduced the public progress future by 304 bytes in both debug and release.
+SmallDevice with 4 or 32 Calls used 11,920 bytes for the future. Default with
+blockwise transfers and 4 Calls used 10,888 bytes. The matched builds used
+`91c21bb` as their base. [Layout probes and functional checks](architecture/requirements/NATIVE-LINUX-RESPONSE-METADATA-BORROW-20261204.json.gz)
 
 Bulk initialization of allocated byte buffers reduced native Linux storage
 setup from 24.16 to 0.99 µs with 4 KiB body slots and from 466.95 to
