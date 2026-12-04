@@ -207,7 +207,7 @@ use crate::storage::{
     BlockKey, BlockRole, BodySlots, DatagramIo, DatagramIoError, DatagramSlots, DedupEntry,
     DedupKey, DedupSlots, Endpoint, Engine, EngineBuilder, Exchanges, MemoryLayout, MemoryProfile,
     Metrics, Missing, ObserveInterest, ObserveKey, ObserveResource, ObserveSlots, OutgoingBlock,
-    PendingCons, Present, QBlockRecover, Retransmit, SlotError, SlotId, Storage,
+    PendingCon, PendingCons, Present, QBlockRecover, Retransmit, SlotError, SlotId, Storage,
 };
 
 /// RFC 7252 default Max-Age when a registration or notify omits it.
@@ -2158,8 +2158,9 @@ where
     /// using the request Message ID. Empty RST matching a client outstanding
     /// request forgets the exchange. Empty ACK then silence, and lost NON,
     /// expire after RFC 7252 §4.8.2 `EXCHANGE_LIFETIME` / `NON_LIFETIME`.
-    /// `now_ms` is the caller monotonic clock. Production CON jitter comes
-    /// from the configured [`RandomSource`]; retransmits retain that schedule.
+    /// `now_ms` is the caller's monotonic clock sample. This synchronous pass
+    /// uses that sample to check the transmit span before scheduling a retry.
+    /// Production CON jitter comes from the configured [`RandomSource`].
     /// Receive errors, including refusal of oversized datagrams, still allow
     /// this bounded progress pass. If later dispatch or progress fails, that
     /// error takes precedence; otherwise the receive error is returned. An
@@ -2775,21 +2776,7 @@ where
                 replacement_error = replacement.err();
             }
             Retransmit::GiveUp(pending) => {
-                client::fail_pending_client(
-                    engine,
-                    inbox,
-                    lives,
-                    oscore,
-                    pending,
-                    CallFailure::TimedOut,
-                );
-                if let Some(interest) =
-                    engine.reject_observe_notify(pending.message_id(), pending.endpoint())
-                {
-                    release_observe_response_body(engine, interest);
-                }
-                control_q_observe(engine, pending.endpoint(), pending.message_id(), false)?;
-                engine.release_tx(pending.tx_slot())?;
+                finish_retransmit(engine, inbox, lives, oscore, pending, CallFailure::TimedOut)?;
             }
         }
     }
@@ -2908,6 +2895,23 @@ where
         return Err(error);
     }
     Ok(())
+}
+
+fn finish_retransmit<S: AppStorage, const C: usize, const R: usize>(
+    engine: &mut Engine<S>,
+    inbox: &mut client::ClientInbox<C, S::Token>,
+    lives: &mut client::ClientLives<C, S::Token>,
+    oscore: &mut oscore::Field<R, S::Token>,
+    pending: PendingCon,
+    failure: CallFailure,
+) -> Result<(), SlotError> {
+    client::fail_pending_client(engine, inbox, lives, oscore, pending, failure);
+    if let Some(interest) = engine.reject_observe_notify(pending.message_id(), pending.endpoint()) {
+        release_observe_response_body(engine, interest);
+    }
+    let observe = control_q_observe(engine, pending.endpoint(), pending.message_id(), false);
+    let released = engine.release_tx(pending.tx_slot());
+    observe.and(released)
 }
 
 // Only an exact retained CON packet can advance a Q Observe representation.

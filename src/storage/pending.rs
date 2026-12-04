@@ -95,23 +95,34 @@ impl PendingCon {
 /// §4.2.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct PendingRto {
+    accepted_ms: u64,
+    next_offset_ms: u32,
+    timeout_ms: u16,
     attempts: u8,
     started: bool,
-    next_timeout_ms: u64,
-    timeout_ms: u32,
 }
 
+const _: () = assert!(core::mem::size_of::<PendingRto>() == 16);
+const _: () = assert!(
+    (Transmission::initial_timeout_ms(u32::MAX) as u64) << Transmission::MAX_RETRANSMIT
+        <= u16::MAX as u64
+);
+const _: () = assert!(Transmission::MAX_TRANSMIT_SPAN_MS <= u32::MAX - u16::MAX as u32);
+
 impl PendingRto {
+    const RETRY_CUTOFF_MS: u32 = Transmission::MAX_TRANSMIT_SPAN_MS + 1;
+
     /// Initial RTO: retransmission counter 0, timeout from
     /// [`Transmission::initial_timeout_ms`], due at `now_ms + timeout`.
     #[must_use]
     pub const fn new(now_ms: u64, jitter_ms: u32) -> Self {
         let timeout_ms = Transmission::initial_timeout_ms(jitter_ms);
         Self {
+            accepted_ms: now_ms,
+            next_offset_ms: timeout_ms,
+            timeout_ms: timeout_ms as u16,
             attempts: 0,
             started: true,
-            timeout_ms,
-            next_timeout_ms: now_ms.saturating_add(timeout_ms as u64),
         }
     }
 
@@ -119,7 +130,8 @@ impl PendingRto {
         Self {
             attempts: 0,
             started: false,
-            next_timeout_ms: 0,
+            accepted_ms: 0,
+            next_offset_ms: 0,
             timeout_ms: 0,
         }
     }
@@ -141,7 +153,7 @@ impl PendingRto {
     #[must_use]
     pub const fn next_timeout_ms(self) -> Option<u64> {
         if self.started {
-            Some(self.next_timeout_ms)
+            Some(self.accepted_ms.saturating_add(self.next_offset_ms as u64))
         } else {
             None
         }
@@ -150,36 +162,65 @@ impl PendingRto {
     /// Current timeout duration in milliseconds.
     #[must_use]
     pub const fn timeout_ms(self) -> u32 {
-        self.timeout_ms
+        self.timeout_ms as u32
     }
 
     /// Whether `now_ms` is at or past [`Self::next_timeout_ms`].
     #[must_use]
     pub const fn is_due(self, now_ms: u64) -> bool {
-        self.started && now_ms >= self.next_timeout_ms
+        self.started && now_ms >= self.accepted_ms.saturating_add(self.next_offset_ms as u64)
+    }
+
+    /// Exclusive retry deadline in the caller's clock domain.
+    ///
+    /// Returns `None` before acceptance or when the cutoff exceeds `u64::MAX`.
+    /// The final ACK wait may extend past this deadline.
+    #[must_use]
+    pub const fn retry_cutoff_ms(self) -> Option<u64> {
+        if self.started {
+            self.accepted_ms.checked_add(Self::RETRY_CUTOFF_MS as u64)
+        } else {
+            None
+        }
     }
 
     /// After a due timeout: doubled timeout and incremented counter, or
-    /// `None` when [`Transmission::MAX_RETRANSMIT`] is already reached.
+    /// `None` when the retry count or transmit span is exhausted.
     ///
     /// Next due is `now_ms` plus the doubled timeout (late polls shift the
-    /// schedule; the core does not burst catch-up).
+    /// schedule without catch-up bursts). A next retry beyond the transmit span
+    /// wakes at the exclusive cutoff to give up. The final ACK wait is unchanged.
+    /// At the end of the clock range, give up because no ACK wait can be armed.
     #[must_use]
     pub const fn next_attempt(self, now_ms: u64) -> Option<Self> {
-        if !self.started || self.attempts >= Transmission::MAX_RETRANSMIT {
+        if !self.started || self.attempts >= Transmission::MAX_RETRANSMIT || now_ms == u64::MAX {
             return None;
         }
-        let timeout_ms = self.timeout_ms.saturating_mul(2);
+        let Some(elapsed_ms) = now_ms.checked_sub(self.accepted_ms) else {
+            return None;
+        };
+        if elapsed_ms < self.next_offset_ms as u64 || elapsed_ms >= Self::RETRY_CUTOFF_MS as u64 {
+            return None;
+        }
+        let timeout_ms = self.timeout_ms * 2;
+        let attempts = self.attempts + 1;
+        let next_offset_ms = elapsed_ms as u32 + timeout_ms as u32;
+        let next_offset_ms =
+            if attempts < Transmission::MAX_RETRANSMIT && next_offset_ms > Self::RETRY_CUTOFF_MS {
+                Self::RETRY_CUTOFF_MS
+            } else {
+                next_offset_ms
+            };
         Some(Self {
-            attempts: self.attempts.saturating_add(1),
-            started: true,
+            attempts,
             timeout_ms,
-            next_timeout_ms: now_ms.saturating_add(timeout_ms as u64),
+            next_offset_ms,
+            ..self
         })
     }
 }
 
-/// One due retransmit or a give-up after [`Transmission::MAX_RETRANSMIT`].
+/// One due retransmit or a give-up when the retry count or span is exhausted.
 ///
 /// [`Self::Due`] keeps the TX slot pending (caller resends the bytes already
 /// in the slot). [`Self::GiveUp`] clears pending and RTO; the slot stays
@@ -189,7 +230,7 @@ impl PendingRto {
 pub enum Retransmit {
     /// Timeout expired and attempts remain.
     Due(PendingCon),
-    /// Retransmission counter reached `MAX_RETRANSMIT` on this timeout.
+    /// Retransmission stopped on this timeout.
     GiveUp(PendingCon),
 }
 
@@ -297,9 +338,10 @@ pub trait PendingCons {
     /// an identical slot/MID/RTO snapshot while a selection remains outstanding.
     ///
     /// On `Due`, counts one retransmit and schedules backoff from `now_ms`;
-    /// on `GiveUp`, clears pending but leaves TX bytes occupied. Neither sends
-    /// nor releases bytes. Commit only after successful resend (or after the
-    /// caller accepts give-up). The returned `Due` contains the updated RTO.
+    /// on `GiveUp(expected)`, clears pending but leaves TX bytes occupied.
+    /// Neither sends nor releases bytes. Commit after transport accepts the resend or when
+    /// the caller accepts give-up. Acceptance sampled past the retry cutoff
+    /// produces `GiveUp`. The returned `Due` contains the updated RTO.
     fn commit_retransmit(&mut self, expected: PendingCon, now_ms: u64) -> Option<Retransmit>;
 
     /// Next pending CON whose timeout is due at `now_ms`, if any.

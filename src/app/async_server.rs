@@ -16,14 +16,14 @@ pub enum AsyncIoError<E, C> {
     Deadline,
     /// Native transport failure; transmission may be ambiguous.
     Transport(E),
-    /// No transport call was made because the clock failed.
+    /// The clock failed before a transport poll could accept the packet.
     ClockBeforeSend(C),
     /// Complete transport acceptance occurred, then the clock failed.
     /// Do not regenerate keys or repeat application effects on this outcome.
     ClockAfterSend(C),
-    /// The clock regressed before a transport call.
+    /// The clock regressed before a transport poll could accept the packet.
     ClockRegressedBeforeSend {
-        /// Last accepted timestamp.
+        /// Last valid timestamp.
         previous_ms: u64,
         /// Regressing sample.
         observed_ms: u64,
@@ -85,6 +85,14 @@ pub(crate) trait ProtocolIo: AsyncDatagramIo {
         false
     }
     fn limit_deadline(&mut self, _due_ms: u64) {}
+    async fn send_retry(
+        &mut self,
+        dest: Endpoint,
+        bytes: &[u8],
+        _cutoff: u64,
+    ) -> Result<usize, Self::Error> {
+        self.send(dest, bytes).await
+    }
 }
 
 pub(crate) struct ProtocolTransport<'a, T, Clock, Timer> {
@@ -111,23 +119,53 @@ impl<T: AsyncDatagramIo, Clock: FnMut() -> Result<u64, C>, Timer: AsyncTimer, C>
         self.io.recv(bytes).await.map_err(AsyncIoError::Transport)
     }
 
-    async fn send(&mut self, dest: Endpoint, bytes: &[u8]) -> Result<usize, Self::Error> {
-        let now = (self.clock)().map_err(AsyncIoError::ClockBeforeSend)?;
-        if now < self.completed {
-            return Err(AsyncIoError::ClockRegressedBeforeSend {
-                previous_ms: self.completed,
-                observed_ms: now,
-            });
-        }
-        if now >= self.deadline {
-            return Err(AsyncIoError::Deadline);
-        }
+    fn send(
+        &mut self,
+        dest: Endpoint,
+        bytes: &[u8],
+    ) -> impl Future<Output = Result<usize, Self::Error>> {
+        self.send_before::<false>(dest, bytes, self.deadline)
+    }
+}
+
+impl<T: AsyncDatagramIo, Clock: FnMut() -> Result<u64, C>, Timer: AsyncTimer, C>
+    ProtocolTransport<'_, T, Clock, Timer>
+{
+    async fn send_before<const RETRY: bool>(
+        &mut self,
+        dest: Endpoint,
+        bytes: &[u8],
+        deadline: u64,
+    ) -> Result<usize, AsyncIoError<T::Error, C>> {
+        let sample_before = |clock: &mut Clock, previous_ms| {
+            let observed_ms = clock().map_err(AsyncIoError::ClockBeforeSend)?;
+            if observed_ms < previous_ms {
+                return Err(AsyncIoError::ClockRegressedBeforeSend {
+                    previous_ms,
+                    observed_ms,
+                });
+            }
+            if observed_ms >= deadline {
+                return Err(AsyncIoError::Deadline);
+            }
+            Ok(observed_ms)
+        };
+        let mut now = if RETRY {
+            self.completed
+        } else {
+            sample_before(self.clock, self.completed)?
+        };
         let accepted = {
-            let mut timeout = pin!(self.timer.wait_until(self.deadline));
+            let mut timeout = pin!(self.timer.wait_until(deadline));
             let mut send = pin!(self.io.send(dest, bytes));
             core::future::poll_fn(|cx| {
                 if timeout.as_mut().poll(cx).is_ready() {
                     return Poll::Ready(Err(AsyncIoError::Deadline));
+                }
+                if RETRY {
+                    // A timer wake or readiness report can lag the clock.
+                    // Pending transport polls have accepted no datagram.
+                    now = sample_before(self.clock, now)?;
                 }
                 send.as_mut()
                     .poll(cx)
@@ -169,6 +207,37 @@ impl<T: AsyncDatagramIo, Clock: FnMut() -> Result<u64, C>, Timer: AsyncTimer, C>
     }
     fn limit_deadline(&mut self, due_ms: u64) {
         self.deadline = self.deadline.min(due_ms);
+    }
+    fn send_retry(
+        &mut self,
+        dest: Endpoint,
+        bytes: &[u8],
+        cutoff: u64,
+    ) -> impl Future<Output = Result<usize, Self::Error>> {
+        self.send_before::<true>(dest, bytes, cutoff.min(self.deadline))
+    }
+}
+
+struct RetryTransport<'a, T> {
+    io: &'a mut T,
+    cutoff: u64,
+}
+
+impl<T: ProtocolIo> DatagramTransport for RetryTransport<'_, T> {
+    type Error = T::Error;
+}
+
+impl<T: ProtocolIo> AsyncDatagramIo for RetryTransport<'_, T> {
+    async fn recv(&mut self, bytes: &mut [u8]) -> Result<(usize, Endpoint), Self::Error> {
+        self.io.recv(bytes).await
+    }
+
+    fn send(
+        &mut self,
+        dest: Endpoint,
+        bytes: &[u8],
+    ) -> impl Future<Output = Result<usize, Self::Error>> {
+        self.io.send_retry(dest, bytes, self.cutoff)
     }
 }
 
@@ -361,23 +430,31 @@ pub(super) async fn send_retransmit_packet_async<
     tx: SlotId,
 ) -> Result<(), Error<T::Error>> {
     let expected = engine.pending_con(tx).ok_or(Error::Saturated)?;
-    let result = engine.send_tx_async(io, tx).await;
+    let mut retry = RetryTransport {
+        io: &mut *io,
+        cutoff: expected.rto().retry_cutoff_ms().unwrap_or(u64::MAX),
+    };
+    let result = engine.send_tx_async(&mut retry, tx).await;
     let failed = match result {
-        Ok(_) => {
-            if engine
-                .commit_retransmit(expected, io.completed_at())
-                .is_some()
-            {
-                if let Some(due) = engine
-                    .pending_con(tx)
-                    .and_then(|pending| pending.rto().next_timeout_ms())
-                {
+        Ok(_) => match engine.commit_retransmit(expected, io.completed_at()) {
+            Some(Retransmit::Due(pending)) => {
+                if let Some(due) = pending.rto().next_timeout_ms() {
                     io.limit_deadline(due);
                 }
                 return Ok(());
             }
-            Error::CommitAfterSend
-        }
+            Some(Retransmit::GiveUp(pending))
+                if pending == expected && engine.pending_con(tx).is_none() =>
+            {
+                // A transport poll can finish acceptance across the cutoff.
+                // Do not arm another retry or leave the accepted CON's owners held.
+                let _ =
+                    finish_retransmit(engine, inbox, lives, oscore, pending, CallFailure::TimedOut);
+                return Err(Error::CommitAfterSend);
+            }
+            Some(Retransmit::GiveUp(_)) => return Err(Error::CommitAfterSend),
+            None => Error::CommitAfterSend,
+        },
         Err(DatagramIoError::Io(error)) if T::refused_before_send(&error) => {
             return Err(Error::Io(DatagramIoError::Io(error)));
         }
@@ -385,19 +462,19 @@ pub(super) async fn send_retransmit_packet_async<
     };
     // Ambiguous transport acceptance must not silently repeat the same attempt
     // on the next pass or leave its Call/Observe owner waiting without a timer.
-    client::fail_pending_client(
-        engine,
-        inbox,
-        lives,
-        oscore,
-        expected,
-        CallFailure::ContinuationFailed,
-    );
-    if let Some(interest) = engine.reject_observe_notify(expected.message_id(), expected.endpoint())
+    if engine
+        .pending_con(tx)
+        .is_none_or(|pending| pending == expected)
     {
-        release_observe_response_body(engine, interest);
+        let _ = finish_retransmit(
+            engine,
+            inbox,
+            lives,
+            oscore,
+            expected,
+            CallFailure::ContinuationFailed,
+        );
     }
-    let _ = engine.release_tx(tx);
     Err(failed)
 }
 
@@ -421,9 +498,13 @@ where
     }
     /// Dispatch retained ingress and advance one bounded native async protocol pass.
     ///
-    /// Use [`Self::wait_async`] for ingress/readiness. The absolute deadline bounds
-    /// every send; expiry cancels an unaccepted transport operation and returns
-    /// ownership through the protocol error path. Clock samples must use the same
+    /// Use [`Self::wait_async`] for ingress/readiness. The deadline timer races
+    /// each send. A ready timer cancels the unaccepted transport operation and
+    /// returns ownership through the protocol error path. Before polling the transport
+    /// for a CON retry, sample the clock and refuse when the transmit span has
+    /// elapsed. An opaque transport poll can complete across that boundary.
+    /// A late completion sample ends the retry sequence and returns
+    /// [`Error::CommitAfterSend`]. Clock samples must use the same
     /// monotonic domain as `now_ms`, `deadline_ms`, and the timer.
     pub async fn progress_async<C>(
         &mut self,
