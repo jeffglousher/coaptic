@@ -246,6 +246,7 @@ where
         cancel: true,
     };
     async move {
+        let call = owner.call.expect("matched ACK has a Call identity");
         let result = continue_qblock1_ack_io_async(
             owner.engine,
             io,
@@ -254,8 +255,8 @@ where
             ids,
             owner.oscore,
             now_ms,
-            token,
-            peer,
+            call.token(),
+            call.peer(),
         )
         .await;
         owner.finish::<T>(&result);
