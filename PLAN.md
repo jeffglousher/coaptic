@@ -60,7 +60,12 @@ Blocking Winsock lowered the same fixed responder's CPU to 16.28 and
 fell at both sizes.
 In a fixed unprotected responder, Registered I/O lowered capacity server CPU to
 11.39 and 49.62 µs/read. Combined CPU also fell, while throughput fell and p99
-rose. Full-App and concurrent-peer comparisons are required to judge the adapter.
+rose. A dedicated-thread prototype subsequently ran the complete App with 32 KiB
+of registered socket buffers. Its four capacity medians used 55.8–62.4% of
+original server CPU. At 800 reads/s the 64 B and 4 KiB medians were 62.0% and
+52.3% unprotected, and 31.0% and 49.3% under established OSCORE. With sixteen peers it admitted three first requests and returned
+thirteen explicit capacity refusals. The public async adapter and physical-device targets remain open.
+[Full-App Windows RIO comparison](architecture/requirements/WINDOWS-RIO-APP-20261204.md)
 [Windows read capacity, server CPU and target budgets](architecture/requirements/WINDOWS-READ-TARGET-20261204.md)
 
 Building each outgoing block key from the response's full token and routed
