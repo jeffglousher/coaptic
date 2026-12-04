@@ -3779,6 +3779,16 @@ where
         // Opening a response preserves its type, MID and token. Dispatch still
         // holds the engine and has not changed its exchange or Observe rows.
         let target = outer_target.or_else(|| client::response_target(engine, &parsed, peer));
+        let matched = target.map(|target| {
+            client::MatchedResponse::new(
+                target,
+                &parsed,
+                lives,
+                peer,
+                now_ms,
+                oscore::is_active(oscore),
+            )
+        });
         let mut cache_ack = false;
         let outcome = client::complete_client(
             engine,
@@ -3793,7 +3803,7 @@ where
             now_ms,
             peer,
             &parsed,
-            target,
+            matched,
             plaintext,
             rx,
             &mut cache_ack,
