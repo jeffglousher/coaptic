@@ -23,6 +23,11 @@ uses 8.7% more CPU per unprotected 4 KiB read than C at capacity. All
 eight paired CPU ratios remain above half the original server's cost.
 [Windows read capacity, server CPU and target budgets](architecture/requirements/WINDOWS-READ-TARGET-20261204.md)
 
+Bulk initialization of allocated byte buffers reduced native Linux storage
+setup from 24.16 to 0.99 µs with 4 KiB body slots and from 466.95 to
+77.69 µs with 128 KiB slots. Both builds requested the same heap budget.
+[Construction, teardown and allocation evidence](architecture/requirements/ALLOCATED-POOL-SETUP-20261204.md)
+
 Reusing option metadata during OSCORE encoding saved 19–30 ns per protection
 call in an isolated native Linux trial. On Windows, small unprotected p50
 increased in two six-order capacity cohorts. The experiment stays out of the

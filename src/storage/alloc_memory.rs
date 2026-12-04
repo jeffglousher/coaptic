@@ -192,6 +192,15 @@ pub(super) fn try_array<T>(
     Ok(values)
 }
 
+fn zeroed_bytes(count: usize) -> Result<Vec<u8>, BuildError> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(count)
+        .map_err(|_| BuildError::AllocationFailed)?;
+    bytes.resize(count, 0);
+    Ok(bytes)
+}
+
 impl<T: OwnedToken> core::fmt::Debug for AllocMemory<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("AllocMemory<T>")
@@ -248,7 +257,7 @@ impl AllocDatagramPool {
     fn new(slots: usize, bytes: usize) -> Result<Self, BuildError> {
         let slots_storage = try_array(slots, || {
             Ok(AllocSlot {
-                buf: try_array(bytes, || Ok(0))?,
+                buf: zeroed_bytes(bytes)?,
                 len: 0,
                 endpoint: None,
                 pending: None,
@@ -1327,7 +1336,7 @@ impl<T: OwnedToken> AllocBodyPool<T> {
     fn new(slots: usize, bytes: usize) -> Result<Self, BuildError> {
         let slots_storage = try_array(slots, || {
             Ok(AllocBodySlot {
-                buf: try_array(bytes, || Ok(0))?,
+                buf: zeroed_bytes(bytes)?,
                 len: 0,
                 transfer: None,
             })
