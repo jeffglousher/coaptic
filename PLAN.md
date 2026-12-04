@@ -7,6 +7,14 @@ This is the current status and work order. Detailed results live in linked
 
 ## Current position
 
+Observe deregistration now has a wire test for two 32-byte tokens that differ
+only in their final byte. After deregistration, only the second token receives
+the next notification. On Windows, two trials reduced the public progress
+future by up to 336 bytes. With the smaller of the two futures, all six
+protected 64-byte capacity rounds used more server cycles and completed fewer
+reads per second than both controls. Production keeps the existing Observe
+plan. [Read costs and compiled sizes](architecture/requirements/OBSERVE-PLAN-COST-20261204.md)
+
 The fixed Linux SmallDevice server at `1eb2095` used 91.3% of original
 CPU unprotected and 88.3% under OSCORE across 480,000 verified reads.
 Both security modes passed the paired and pooled latency limits.
