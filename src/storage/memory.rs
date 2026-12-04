@@ -24,7 +24,7 @@ use super::Storage;
 use super::block::{BlockKey, BlockProgress, BlockRole, BlockTransfer, BodyOps, OutgoingBlock};
 use super::capacities::{Capacities, bytes_ok};
 use super::exchange::ExchangeStore;
-use super::pending::{PendingRto, next_due_slot, outstanding_pending, record_admission};
+use super::pending::{PendingRto, next_due_slot, peer_at_nstart, record_admission};
 use super::pool::DatagramBytes;
 use super::table::{DedupStore, ObserveStore};
 use crate::error::BlockTransferError;
@@ -423,6 +423,10 @@ where
         DatagramBytes::pending_mid(&self.tx, id)
     }
 
+    fn tx_con_started(&self, id: SlotId) -> Option<bool> {
+        self.tx.pending_rto(id).map(PendingRto::is_started)
+    }
+
     fn set_tx_pending(&mut self, id: SlotId, message_id: MessageId) -> Result<(), SlotError> {
         DatagramBytes::set_pending_mid(&mut self.tx, id, message_id)
     }
@@ -481,9 +485,11 @@ where
                 && current.endpoint() == endpoint)
                 .then_some(current);
         }
-        let outstanding =
-            outstanding_pending(self.tx.slot_count(), endpoint, |sid| self.pending_con(sid));
-        record_admission(None, message_id, endpoint, outstanding)?;
+        if peer_at_nstart(self.tx.slot_count(), endpoint, |sid| {
+            self.pending_con(sid).map(PendingCon::endpoint)
+        }) {
+            return None;
+        }
         DatagramBytes::set_endpoint(&mut self.tx, id, endpoint).ok()?;
         DatagramBytes::set_pending(&mut self.tx, id, message_id, PendingRto::reserved()).ok()?;
         self.pending_con(id)
@@ -530,9 +536,11 @@ where
         if existing.is_some_and(|pending| !pending.rto().is_started()) {
             return None;
         }
-        let outstanding =
-            outstanding_pending(self.tx.slot_count(), endpoint, |sid| self.pending_con(sid));
-        if !record_admission(existing, message_id, endpoint, outstanding)? {
+        if !record_admission(existing, message_id, endpoint, || {
+            peer_at_nstart(self.tx.slot_count(), endpoint, |sid| {
+                self.pending_con(sid).map(PendingCon::endpoint)
+            })
+        })? {
             return Some(id);
         }
         DatagramBytes::set_endpoint(&mut self.tx, id, endpoint).ok()?;

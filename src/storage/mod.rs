@@ -223,8 +223,18 @@ pub trait DatagramSlots {
     /// Set TX sidecar [`Endpoint`]. Not written into the byte buffer.
     fn set_tx_endpoint(&mut self, id: SlotId, endpoint: Endpoint) -> Result<(), SlotError>;
 
-    /// Pending CON Message ID on an occupied TX slot, if marked.
+    /// Message ID of a reserved or transmitted CON on an occupied TX slot.
     fn tx_pending_mid(&self, id: SlotId) -> Option<crate::message::MessageId>;
+
+    /// Whether this slot's own CON has been transmitted. An unsent reservation
+    /// returns `Some(false)`; a slot without a pending mark returns `None`.
+    fn tx_con_started(&self, id: SlotId) -> Option<bool> {
+        let mid = self.tx_pending_mid(id)?;
+        Some(
+            self.tx_endpoint(id)
+                .is_some_and(|peer| self.lookup_tx_pending(mid, peer) == Some(id)),
+        )
+    }
 
     /// Mark occupied TX `id` as pending CON with `message_id`.
     fn set_tx_pending(
@@ -236,7 +246,8 @@ pub trait DatagramSlots {
     /// Clear the pending-CON mark on TX `id`. The slot stays occupied.
     fn clear_tx_pending(&mut self, id: SlotId) -> Result<(), SlotError>;
 
-    /// Occupied TX slot pending for `message_id` and `endpoint`, if any.
+    /// Transmitted CON matching `message_id` and `endpoint` for ACK/RST.
+    /// A reservation whose retransmission timer has not started cannot match.
     fn lookup_tx_pending(
         &self,
         message_id: crate::message::MessageId,

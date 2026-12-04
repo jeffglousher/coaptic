@@ -261,7 +261,7 @@ pub trait PendingCons {
     /// is free or out of range, or when outstanding pending CONs to
     /// `endpoint` already equal [`Transmission::NSTART`]. Idempotent when
     /// the same MID and endpoint are already recorded on `id` (RTO is not
-    /// reset).
+    /// reset). An already transmitted owner cannot be moved to another endpoint.
     fn record_pending_con(
         &mut self,
         id: SlotId,
@@ -410,17 +410,20 @@ pub(crate) fn due_snapshot(pending: PendingCon, now_ms: u64) -> Option<DueSlot> 
     })
 }
 
-pub(crate) fn outstanding_pending(
+/// Both a reservation and a transmitted CON consume a physical peer's credit.
+pub(crate) fn peer_at_nstart(
     slot_count: usize,
     endpoint: Endpoint,
-    mut pending_at: impl FnMut(SlotId) -> Option<PendingCon>,
-) -> usize {
+    mut peer_at: impl FnMut(SlotId) -> Option<Endpoint>,
+) -> bool {
+    let peer = endpoint.physical();
+    let limit = usize::from(Transmission::NSTART);
     (0..slot_count)
-        .filter(|&i| {
-            pending_at(SlotId::from_index(i))
-                .is_some_and(|p| p.endpoint().physical() == endpoint.physical())
-        })
+        .filter_map(|i| peer_at(SlotId::from_index(i)))
+        .filter(|ep| ep.physical() == peer)
+        .take(limit)
         .count()
+        == limit
 }
 
 /// Whether a new pending CON may be recorded on `id`.
@@ -431,20 +434,12 @@ pub(crate) fn record_admission(
     existing: Option<PendingCon>,
     message_id: MessageId,
     endpoint: Endpoint,
-    outstanding: usize,
+    at_limit: impl FnOnce() -> bool,
 ) -> Option<bool> {
     if let Some(pending) = existing {
-        if pending.message_id() == message_id && pending.endpoint() == endpoint {
-            return Some(false);
-        }
-        if pending.endpoint().physical() == endpoint.physical() {
-            return Some(true);
-        }
+        return (pending.endpoint() == endpoint).then_some(pending.message_id() != message_id);
     }
-    if outstanding >= usize::from(Transmission::NSTART) {
-        return None;
-    }
-    Some(true)
+    (!at_limit()).then_some(true)
 }
 
 #[cfg(test)]

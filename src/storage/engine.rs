@@ -29,7 +29,7 @@ use super::block::{
     BlockKey, BlockProgress, BlockRole, BlockTransfer, BodyTag, OutgoingBlock, QBlockRecover,
     RequestBinding, same_body_identity,
 };
-use super::pending::outstanding_pending;
+use super::pending::peer_at_nstart;
 use crate::error::{BlockTransferError, SlotMessageError, ValueError};
 use crate::message::{
     BlockValue, Code, Echo, EchoFreshness, EncodedUint, Message, MessageId, Opt, OptionsBuilder,
@@ -396,6 +396,7 @@ impl<S: Storage + DatagramSlots> Engine<S> {
         bytes: &[u8],
         endpoint: Endpoint,
     ) -> Result<usize, SlotError> {
+        self.check_tx_destination(id, endpoint, |mid| matches_reserved_con(bytes, mid))?;
         copy_into_slot(self.storage.tx_payload_mut(id), bytes)?;
         self.storage.set_tx_len(id, bytes.len())?;
         self.storage.set_tx_endpoint(id, endpoint)?;
@@ -421,9 +422,50 @@ impl<S: Storage + DatagramSlots> Engine<S> {
         self.storage.set_rx_endpoint(id, endpoint)
     }
 
-    /// Set TX sidecar [`Endpoint`]. Not written into the byte buffer.
+    /// Set the destination of an occupied TX slot without changing its bytes.
+    ///
+    /// An unsent CON reservation may move if the new physical peer has NSTART
+    /// credit. After moving it, use the updated [`PendingCon`] snapshot to
+    /// commit or cancel. The caller supplies bytes and a Message ID appropriate
+    /// for the new peer (RFC 7252 §4.4). An empty slot can be filled after
+    /// the move. An encoded CON must match the reservation's MID. Call,
+    /// security and exchange state are caller-owned.
+    /// A transmitted CON keeps its destination for ACK/RST and retries. A
+    /// refused move returns [`SlotError::PendingDestination`] before mutation.
     pub fn set_tx_endpoint(&mut self, id: SlotId, endpoint: Endpoint) -> Result<(), SlotError> {
+        self.check_tx_destination(id, endpoint, |mid| {
+            self.storage
+                .tx_payload(id)
+                .is_some_and(|bytes| bytes.is_empty() || matches_reserved_con(bytes, mid))
+        })?;
         self.storage.set_tx_endpoint(id, endpoint)
+    }
+
+    fn check_tx_destination(
+        &self,
+        id: SlotId,
+        dest: Endpoint,
+        matches_wire: impl FnOnce(MessageId) -> bool,
+    ) -> Result<(), SlotError> {
+        let Some(started) = self.storage.tx_con_started(id) else {
+            return Ok(());
+        };
+        let original = self.storage.tx_endpoint(id);
+        if original == Some(dest) {
+            return Ok(());
+        }
+        if started || !self.storage.tx_pending_mid(id).is_some_and(matches_wire) {
+            return Err(SlotError::PendingDestination);
+        }
+        if original.map(Endpoint::physical) != Some(dest.physical())
+            && peer_at_nstart(self.capacities().tx_datagram_slots, dest, |slot| {
+                self.storage.tx_pending_mid(slot)?;
+                self.storage.tx_endpoint(slot)
+            })
+        {
+            return Err(SlotError::PendingDestination);
+        }
+        Ok(())
     }
 
     /// Read access to an occupied RX datagram. Pins `id` until dropped.
@@ -498,9 +540,9 @@ impl<S: Storage + PendingCons> Engine<S> {
         let reserved = self.storage.reserve_pending_con(id, endpoint, message_id);
         if reserved.is_none() {
             let n = self.storage.capacities().tx_datagram_slots;
-            if outstanding_pending(n, endpoint, |sid| self.storage.pending_con(sid))
-                >= usize::from(crate::message::Transmission::NSTART)
-            {
+            if peer_at_nstart(n, endpoint, |sid| {
+                self.storage.pending_con(sid).map(PendingCon::endpoint)
+            }) {
                 Metrics::inc(&mut self.metrics.nstart_reject);
             }
         }
@@ -550,7 +592,7 @@ impl<S: Storage + PendingCons> Engine<S> {
     /// Sets the TX sidecar endpoint. `None` when the slot is free or out of
     /// range, or when outstanding pending CONs to `endpoint` already equal
     /// [`crate::message::Transmission::NSTART`]. Idempotent for the same MID and
-    /// endpoint on `id` (RTO is not reset). Does not use the Dedup Table.
+    /// endpoint on `id` (RTO is not reset). A recorded owner keeps its destination.
     pub fn record_pending_con(
         &mut self,
         id: SlotId,
@@ -564,8 +606,9 @@ impl<S: Storage + PendingCons> Engine<S> {
             .record_pending_con(id, endpoint, message_id, now_ms, jitter_ms);
         if recorded.is_none() {
             let n = self.storage.capacities().tx_datagram_slots;
-            let outstanding = outstanding_pending(n, endpoint, |sid| self.storage.pending_con(sid));
-            if outstanding >= usize::from(crate::message::Transmission::NSTART) {
+            if peer_at_nstart(n, endpoint, |sid| {
+                self.storage.pending_con(sid).map(PendingCon::endpoint)
+            }) {
                 Metrics::inc(&mut self.metrics.nstart_reject);
             }
         }
@@ -754,18 +797,22 @@ impl<S: Storage + Exchanges> Engine<S> {
     where
         S: DatagramSlots,
     {
-        let (token, message_id, is_request, echo) = {
+        let (token, message_id, is_request, ty, echo) = {
             let parsed = decode_occupied::<S::Token>(self.storage.tx_payload(id))?;
             (
                 parsed.token(),
                 parsed.message_id(),
                 super::exchange::is_con_or_non_request(&parsed),
+                parsed.ty(),
                 Echo::from_option(parsed.echo()),
             )
         };
         if !is_request {
             return Ok(None);
         }
+        self.check_tx_destination(id, endpoint, |mid| {
+            ty == Type::Confirmable && mid == message_id
+        })?;
         self.storage.set_tx_endpoint(id, endpoint)?;
         let mut entry = ExchangeEntry::new(token, endpoint, message_id, id);
         if let Some(echo) = echo {
@@ -2376,6 +2423,9 @@ impl<S: Storage + BodySlots> Engine<S> {
         let msg = Message::new(ty, code, message_id)
             .with_token(transfer.token())
             .with_options(opts.as_slice());
+        self.check_tx_destination(tx_id, transfer.endpoint(), |mid| {
+            ty == Type::Confirmable && mid == message_id
+        })?;
         let n = encode_occupied(self.storage.tx_payload_mut(tx_id), &msg).map_err(|e| match e {
             SlotMessageError::Slot(s) => BlockTransferError::Slot(s),
             SlotMessageError::Parse(p) => BlockTransferError::Parse(p),
@@ -2786,6 +2836,9 @@ impl<S: Storage + BodySlots> Engine<S> {
             .with_token(transfer.token())
             .with_options(opts.as_slice())
             .with_payload(&tmp.as_ref()[..issued.len()]);
+        self.check_tx_destination(tx_id, transfer.endpoint(), |mid| {
+            ty == Type::Confirmable && mid == message_id
+        })?;
         let n = encode_occupied(self.storage.tx_payload_mut(tx_id), &msg).map_err(|e| match e {
             SlotMessageError::Slot(s) => BlockTransferError::Slot(s),
             SlotMessageError::Parse(p) => BlockTransferError::Parse(p),
@@ -3017,6 +3070,11 @@ fn encode_occupied(
 ) -> Result<usize, SlotMessageError> {
     crate::message::encode(msg, buf.ok_or(SlotError::NotOccupied)?)
         .map_err(SlotMessageError::Encode)
+}
+
+fn matches_reserved_con(bytes: &[u8], mid: MessageId) -> bool {
+    crate::message::extended::decode(bytes)
+        .is_ok_and(|msg| msg.ty() == Type::Confirmable && msg.message_id() == mid)
 }
 
 fn copy_into_slot(buf: Option<&mut [u8]>, bytes: &[u8]) -> Result<(), SlotError> {

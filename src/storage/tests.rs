@@ -1297,6 +1297,140 @@ fn engine_set_tx_endpoint() {
     assert_eq!(engine.set_rx_endpoint(id, ep), Err(SlotError::NotOccupied));
 }
 
+fn reserved_con_retarget_contract<S>(mut engine: Engine<S>)
+where
+    S: Storage<Token = Token> + DatagramSlots + super::PendingCons + super::Exchanges + BodySlots,
+{
+    let source = Endpoint::v4([192, 0, 2, 1], 5683);
+    let dest = Endpoint::v4([192, 0, 2, 2], 5683);
+    let other_port = Endpoint::v4([192, 0, 2, 2], 5684);
+    let mid = MessageId::new(77);
+    let packet = [0x40, 1, 0, 77];
+    let moving = engine.acquire_tx().unwrap();
+    let held = engine.acquire_tx().unwrap();
+    let rx = engine.acquire_rx().unwrap();
+    for (slot, peer) in [(moving, source), (held, dest)] {
+        engine.write_tx(slot, &packet, peer).unwrap();
+    }
+    let reservation = engine.reserve_pending_con(moving, source, mid).unwrap();
+    let dest_reservation = engine.reserve_pending_con(held, dest, mid).unwrap();
+    let conflict = SlotError::PendingDestination;
+    // A reservation already consumes the destination's admission credit.
+    assert_eq!(engine.set_tx_endpoint(moving, dest), Err(conflict));
+    let live = engine.commit_pending_con(dest_reservation, 100, 7).unwrap();
+    let mut assert_refused = |peer| {
+        assert_eq!(engine.set_tx_endpoint(moving, peer), Err(conflict));
+        assert_eq!(
+            engine.write_tx(moving, b"\x40\x01\x00\x4d\xffdata", peer),
+            Err(conflict)
+        );
+        assert_eq!(engine.record_request(moving, peer), Err(conflict.into()));
+        assert!(
+            engine
+                .lookup_exchange(ExchangeKey::new(Token::EMPTY, peer))
+                .is_none()
+        );
+    };
+    assert_refused(dest);
+    #[cfg(feature = "oscore")]
+    assert_refused(dest.with_association(1));
+    let body = engine
+        .start_block2(BlockKey::new(Token::EMPTY, dest), &[1; 32], 0)
+        .unwrap();
+    let before = engine.tx_body_transfer(body).unwrap();
+    assert_eq!(
+        engine.encode_block2_tx(body, moving, Type::Confirmable, Code::CONTENT, mid),
+        Err(BlockTransferError::Slot(conflict))
+    );
+    assert_eq!(engine.tx_body_transfer(body), Some(before));
+    assert_eq!(
+        engine.storage_mut().tx_payload(moving),
+        Some(packet.as_slice())
+    );
+    assert_eq!(engine.pending_con(moving), Some(reservation));
+    assert_eq!(engine.pending_con(held), Some(live));
+    assert_eq!(engine.set_tx_endpoint(held, other_port), Err(conflict));
+    for invalid in [[0x40, 1, 0, 78], [0x50, 1, 0, 77]] {
+        assert_eq!(engine.write_tx(moving, &invalid, other_port), Err(conflict));
+        assert_eq!(engine.storage().tx_payload(moving), Some(packet.as_slice()));
+        assert_eq!(engine.pending_con(moving), Some(reservation));
+    }
+    assert_eq!(
+        engine.record_pending_con(held, other_port, mid, 200, 0),
+        None
+    );
+    assert_eq!(engine.pending_con(held), Some(live));
+    assert_eq!(engine.set_tx_endpoint(held, dest), Ok(()));
+    engine.write_rx(rx, &[0x60, 0, 0, 77], source).unwrap();
+    assert_eq!(engine.match_empty_ack_rst_rx(rx).unwrap(), None);
+    engine.write_rx(rx, &[0x60, 0, 0, 77], dest).unwrap();
+    assert_eq!(engine.match_empty_ack_rst_rx(rx).unwrap(), Some(held));
+    assert_eq!(engine.pending_con(moving), Some(reservation));
+    engine.release_tx(held).unwrap();
+
+    // Move and send to a peer that has never seen this MID.
+    engine.set_tx_endpoint(moving, other_port).unwrap();
+    assert!(engine.commit_pending_con(reservation, 200, 0).is_none());
+    assert!(!engine.cancel_pending_con(reservation));
+    let moved = engine.pending_con(moving).unwrap();
+    assert_eq!(moved.endpoint(), other_port);
+    let sent = engine.commit_pending_con(moved, 200, 0).unwrap();
+    assert_eq!(
+        engine
+            .storage_mut()
+            .peek_retransmit(200 + u64::from(Transmission::ACK_TIMEOUT_MS)),
+        Some(sent)
+    );
+    engine.write_rx(rx, &[0x70, 0, 0, 77], other_port).unwrap();
+    assert_eq!(engine.match_empty_ack_rst_rx(rx).unwrap(), Some(moving));
+
+    let next_mid = MessageId::new(78);
+    engine.write_tx(moving, &[0x40, 1, 0, 78], source).unwrap();
+    engine
+        .reserve_pending_con(moving, source, next_mid)
+        .unwrap();
+    // NSTART is a limit per peer, even when the two message IDs differ.
+    let occupied = engine.acquire_tx().unwrap();
+    let other_mid = MessageId::new(79);
+    engine.write_tx(occupied, &[0x40, 1, 0, 79], dest).unwrap();
+    engine
+        .record_pending_con(occupied, dest, other_mid, 300, 0)
+        .unwrap();
+    assert_eq!(engine.set_tx_endpoint(moving, dest), Err(conflict));
+    engine.write_rx(rx, &[0x60, 0, 0, 79], dest).unwrap();
+    assert_eq!(engine.match_empty_ack_rst_rx(rx).unwrap(), Some(occupied));
+    engine.release_tx(occupied).unwrap();
+    engine.set_tx_endpoint(moving, dest).unwrap();
+    assert!(engine.cancel_pending_con(engine.pending_con(moving).unwrap()));
+    assert_eq!(engine.pending_con(moving), None);
+    engine.release_tx(moving).unwrap();
+
+    let empty = engine.acquire_tx().unwrap();
+    engine.reserve_pending_con(empty, source, mid).unwrap();
+    engine.set_tx_endpoint(empty, dest).unwrap();
+    assert_eq!(engine.storage().tx_payload(empty), Some([].as_slice()));
+    assert!(engine.cancel_pending_con(engine.pending_con(empty).unwrap()));
+    engine.release_tx(empty).unwrap();
+}
+
+#[test]
+fn fixed_reserved_con_retarget_preserves_ack_and_admission() {
+    reserved_con_retarget_contract(build_default_bodies());
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn allocated_reserved_con_retarget_preserves_ack_and_admission() {
+    let capacities =
+        Capacities::from_profile::<profiles::Default>().with_block_wise::<profiles::Default>();
+    let engine = EngineBuilder::new()
+        .profile::<profiles::Default>()
+        .block_wise(true)
+        .build_alloc(capacities)
+        .unwrap();
+    reserved_con_retarget_contract(engine);
+}
+
 #[test]
 fn dedup_hit_miss_and_capacity() {
     let mut table = DedupTable::<2>::new();
