@@ -4,6 +4,8 @@ The static Block2 release completed more verified reads per second than stock li
 
 The four arms were the static Block2 server released in #841, previous Coaptic at `23e5084`, original Coaptic at `b8f44fa`, and stock libcoap. Each used the same verifier, security mode and response exchange. The 128 profiler-off windows completed 1,158,400 verified reads, with 4,198,400 datagrams in each direction, 33 missed pacing periods and zero dropped starts. For a 64 B response, each peer sends two datagrams. For a 4 KiB response each sends eight. [Per-window server and client measurements, wire checks and binary identities](WINDOWS-READ-TARGET-20261204.json.gz)
 
+The full-App Registered I/O prototype was separately compared with the same original at capacity and 800 reads/s. Both OSCORE paced medians reached 50% or less. All four capacity medians remained above the target. [Dedicated-thread transport and matched results](WINDOWS-RIO-APP-20261204.md)
+
 ## Integrated App at capacity
 
 At `36e3b41` the Windows App used 89.2% to 97.7% of the historical original's charged server CPU per verified read. The 50% target was missed in all 16 pairs. Each workload had four balanced rounds with the current server, two launches of original `b8f44fa`, and stock libcoap. The client verified 1,004,800 reads and 3,430,400 datagrams in each direction. Before and after the run, separate wire checks verified the empty ACK, separate confirmable response and final ACK for each block on all three servers. The stock protected server's Echo exchange occurred during bootstrap, before timing.
