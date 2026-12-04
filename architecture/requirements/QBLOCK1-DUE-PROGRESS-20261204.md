@@ -10,7 +10,7 @@ The short three-order comparison found 267 fewer protected 4 KiB reads/s for the
 
 The production async progress pass visits every configured Observe, incoming-body and outgoing-body slot just before checking for a paced Q-Block1 upload. A server with no upload due discards the result at the end of that pass. In the trial, the refresh runs when the existing Call search finds a due upload, immediately before its pace state is cleared and its send begins. It uses the same completion clock, deadline floors and table contents. The next receive wait still evaluates its own absolute deadlines.
 
-The test drives the async progress path with a paced upload and an earlier Observe deadline. It verifies no tail refresh or send before the due time, then checks the effective deadline at send entry. The original source executes the refresh before the upload send too. A synchronous transport's refresh is a no-op. [Regression and pacing code](../../src/app/client.rs)
+The test drives the async progress path with a paced upload and an earlier Observe deadline. It verifies no tail refresh or send before the due time, then checks the effective deadline at send entry. The original source executes the refresh before the upload send too. A synchronous transport's refresh is a no-op. [Pacing code and regression in the measured trial](https://github.com/jeffglousher/coaptic/tree/ed4f20dd99f23934739c777099431b3ca6fb8fac/src/app)
 
 ## Cost per async progress pass
 

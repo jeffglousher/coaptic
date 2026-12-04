@@ -6,6 +6,13 @@ successfully verified complete operation by at least 50%. An eligible host
 control, a core probe or one favorable payload cannot complete the representative
 target. EDHOC establishment is a separate workload.
 
+The [December 4 Windows comparison](WINDOWS-READ-TARGET-20261204.md)
+reports eight ordinary-read cells using the original Coaptic server,
+the released static Block2 server and stock libcoap. Coaptic led C in
+all four capacity throughput cells. Its paired charged server CPU
+remained above half the original in all eight. These Windows rows
+are a host screen within the broader acceptance effort below.
+
 The separate same-core ordinary-Mio/level-readiness experiment in run
 `40130199038` fails OSCORE repeat 2's +2 us median guard (27.431 to 29.823 us).
 All 480,000 operations plus 320 warmups verify, but full-cohort CPU comparisons

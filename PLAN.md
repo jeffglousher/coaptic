@@ -734,8 +734,9 @@ for actual stop or transfer conditions.
 - [#341](https://github.com/jeffglousher/coaptic/issues/341): reverse MCU-to-host LAN
   cells require scoped inbound UDP access. Host-to-MCU proof does not complete them.
 - [#650](https://github.com/jeffglousher/coaptic/issues/650) tracks the open CPU
-  targets and the peer comparison. The latest Call storage change reduces memory
-  on both ABIs. The small unprotected Windows read still costs less server CPU in C.
+  targets and the peer comparison. At unprotected 4 KiB capacity, C still uses
+  less Windows server CPU per read. The dedicated comparison locates the excess
+  in kernel CPU and records both roles. [Paired Windows measurements](architecture/requirements/WINDOWS-READ-TARGET-20261204.md)
 - [#647](https://github.com/jeffglousher/coaptic/issues/647): volatile plaintext and
   zeroization policy is future hardening research, not an established remote defect.
 - Runtime adapter development is complete for the preceding optimization batch.
