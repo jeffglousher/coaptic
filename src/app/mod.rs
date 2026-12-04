@@ -3802,7 +3802,7 @@ where
             now_ms,
             peer,
             &parsed,
-            matched,
+            matched.as_ref(),
             plaintext,
             rx,
             &mut cache_ack,

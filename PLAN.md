@@ -76,6 +76,13 @@ futures grew by 136 bytes in a separate debug build. The App sizes were
 unchanged. [UDP comparison](architecture/requirements/NATIVE-LINUX-RESPONSE-OWNER-20261204.json.gz)
 and [integrated future sizes](architecture/requirements/NATIVE-LINUX-RESPONSE-OWNER-INTEGRATED-20261204.json.gz).
 
+Borrowing decoded response options through client completion saved 304 bytes
+in the native Linux public progress future. On the integrated source, SmallDevice
+with 4 or 32 Calls went from 12,272 to 11,968 bytes. Default with blockwise
+transfers and 4 Calls went from 11,240 to 10,936. The inner continuation went
+from 4,928 to 4,504 bytes. Debug and release agreed in all three profiles.
+[Integrated layouts](architecture/requirements/NATIVE-LINUX-RESPONSE-METADATA-INTEGRATED-20261204.json.gz) · [Earlier matched run](architecture/requirements/NATIVE-LINUX-RESPONSE-METADATA-BORROW-20261204.json.gz)
+
 Bulk initialization of allocated byte buffers reduced native Linux storage
 setup from 24.16 to 0.99 µs with 4 KiB body slots and from 466.95 to
 77.69 µs with 128 KiB slots. Both builds requested the same heap budget.
