@@ -17,6 +17,12 @@ at 128 KiB in the same modes. Ordinary Windows capacity CPU changes stayed withi
 identical-run variation. Physical device timing and the original Windows CPU goals remain open.
 [Workloads, copy counts and both roles' costs](architecture/requirements/STATIC-SEPARATE-BLOCK2-20261204.md)
 
+The matched Windows comparison with the original server and stock libcoap
+puts Coaptic ahead of C in all four capacity throughput cells. It still
+uses 8.7% more CPU per unprotected 4 KiB read than C at capacity. All
+eight paired CPU ratios remain above half the original server's cost.
+[Windows read capacity, server CPU and target budgets](architecture/requirements/WINDOWS-READ-TARGET-20261204.md)
+
 Reusing option metadata during OSCORE encoding saved 19–30 ns per protection
 call in an isolated native Linux trial. On Windows, small unprotected p50
 increased in two six-order capacity cohorts. The experiment stays out of the
