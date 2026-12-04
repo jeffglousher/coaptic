@@ -233,15 +233,9 @@ impl<const R: usize, const A: usize, K: OwnedToken> ContextStorage<R, K> for Sto
         parsed: &crate::message::ParsedMessage<'_, K>,
     ) -> Result<Endpoint, crate::oscore::Error> {
         use crate::oscore::{Error, OscoreHeader};
-        if !self.is_some() && self.generation == 0 {
-            return Ok(peer.physical());
-        }
-        if self
-            .lookup_rows()
-            .iter()
-            .flatten()
-            .any(|row| !row.revoked && row.association.is_none())
-        {
+        // Without managed policy the peer is physical. A primary context can
+        // only occupy slot zero, including when both builder policies were set.
+        if self.generation == 0 || self.as_ref().is_some() {
             return Ok(peer.physical());
         }
         let mut options = parsed.get_options(crate::message::OptionNumber::OSCORE);
@@ -294,6 +288,10 @@ impl<const R: usize, const A: usize, K: OwnedToken> ContextStorage<R, K> for Sto
     fn association(&self, peer: Endpoint) -> Option<&Association> {
         #[cfg(feature = "oscore")]
         {
+            // Managed routes have a nonzero, non-reusable generation.
+            if peer.association() == 0 {
+                return None;
+            }
             self.lookup_rows()
                 .iter()
                 .flatten()

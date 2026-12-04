@@ -1,11 +1,19 @@
 # Project plan
 
-Updated 2026-11-30 UTC during qualification of Observe wake scheduling.
+Updated 2026-12-04 UTC during qualification of managed OSCORE routing.
 Current effort: **performance**, with reliability as an acceptance condition.
 This is the current status and work order. Detailed results live in linked
 [evidence and history](architecture/requirements/PROJECT-HISTORY-20261117.md).
 
 ## Current position
+
+At `f4dc8f9`, managed OSCORE ingress avoids a preliminary association-table
+walk. Native Linux server ingress took 114 ns less for a single matching
+recipient and 64 ns less for the last of 32. Most complete exchanges stayed
+within identical-run variation. All four ordinary Linux capacity throughput
+changes were within that variation. A 538,200-read Windows repeat put the
+small protected p99 change within identical-run variation. Both historical
+server CPU targets remain open. [Managed routing and ordinary reads](architecture/requirements/MANAGED-ROUTING-20261130.md) · [Windows measurements](architecture/requirements/MANAGED-ROUTING-WINDOWS-20261130.md)
 
 The advanced Engine checks the destination's NSTART credit when moving an
 unsent CON reservation. A busy peer refuses the move locally, preserving the

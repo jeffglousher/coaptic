@@ -16091,6 +16091,125 @@ fn overload_oscore_requires_authenticated_response_and_resets_with_context() {
 
 #[cfg(feature = "oscore")]
 #[test]
+fn association_builder_order_and_empty_managed_ingress() {
+    use super::OscoreInstallError;
+    use crate::oscore::{DeriveParams, SecurityContext};
+
+    let peer = Endpoint::v4([192, 0, 2, 1], 5683);
+    let context = |kid, client| {
+        let kid = [kid];
+        let server = [0];
+        let (sender_id, recipient_id) = if client {
+            (&kid, &server)
+        } else {
+            (&server, &kid)
+        };
+        SecurityContext::derive(DeriveParams {
+            master_secret: &[kid[0]; 16],
+            master_salt: &[],
+            sender_id,
+            recipient_id,
+            id_context: &[],
+        })
+        .unwrap()
+    };
+    let protected_requests = |kid| {
+        let mut client = App::profile::<profiles::Default>()
+            .deterministic_for_tests()
+            .block_wise::<false>()
+            .oscore(context(kid, true))
+            .bind(WideLoopback::default())
+            .unwrap();
+        core::array::from_fn::<_, 3, _>(|index| {
+            let call = client.get("bench").to(peer).send(index as u64).unwrap();
+            let io = client.transport_mut();
+            let packet = (peer, io.sends[0], io.send_lens[0]);
+            io.send_n = 0;
+            assert!(client.cancel(call));
+            let _ = client.take_response(call).unwrap().unwrap_err();
+            packet
+        })
+    };
+    let [first, live, fresh] = protected_requests(1);
+    let [wrong, ..] = protected_requests(2);
+    let (plain, plain_len) = encode_nstart_wire(Code::GET, &["bench"], &[], 999, 9);
+    let plain = (peer, plain, plain_len);
+
+    for primary_first in [true, false] {
+        let seed = App::with_resources(super::resources::SmallDevice::new().associations::<2>())
+            .deterministic_for_tests();
+        let mut server = if primary_first {
+            seed.oscore(context(1, false)).require_associations()
+        } else {
+            seed.require_associations().oscore(context(1, false))
+        }
+        .bind(WideLoopback::default())
+        .unwrap();
+        let mut managed = Some(context(2, false));
+        assert_eq!(
+            server.install_association(peer, [2; 32], 1, &mut managed),
+            Err(OscoreInstallError::Busy)
+        );
+        assert!(managed.is_some());
+        for (i, (packet, expected)) in [(wrong, None), (first, Some(None))].into_iter().enumerate()
+        {
+            server.transport_mut().inbox = Some(packet);
+            server.transport_mut().send_n = 0;
+            let mut dispatched = None;
+            server
+                .poll_with(i as u64, |request, _| {
+                    assert_eq!(request.peer(), peer);
+                    assert!(dispatched.replace(request.association()).is_none());
+                    Response::content(b"ok")
+                })
+                .unwrap();
+            assert_eq!(dispatched, expected);
+        }
+    }
+
+    let mut server = App::with_resources(super::resources::SmallDevice::new().associations::<2>())
+        .deterministic_for_tests()
+        .require_associations()
+        .bind(WideLoopback::default())
+        .unwrap();
+    let mut primary = Some(context(1, false));
+    assert!(matches!(
+        server.set_oscore(&mut primary),
+        Err(OscoreInstallError::Busy)
+    ));
+    assert!(primary.is_some());
+    let mut owner = None;
+    for (i, packet) in [first, plain, live, fresh, plain].into_iter().enumerate() {
+        if i == 2 {
+            owner = Some(
+                server
+                    .install_association(peer, [1; 32], 1, &mut primary)
+                    .unwrap(),
+            );
+            assert!(primary.is_none());
+        }
+        if i == 3 {
+            server.remove_association(owner.take().unwrap()).unwrap();
+        }
+        server.transport_mut().inbox = Some(packet);
+        server.transport_mut().send_n = 0;
+        let mut dispatched = None;
+        server
+            .poll_with(i as u64, |request, _| {
+                assert_eq!(request.peer(), peer);
+                assert!(dispatched.replace(request.association()).is_none());
+                Response::content(b"ok")
+            })
+            .unwrap();
+        assert_eq!(dispatched, owner.map(Some));
+        if owner.is_none() {
+            assert_eq!(server.transport().send_n, 0);
+        }
+    }
+}
+
+#[cfg(feature = "oscore")]
+#[test]
 fn associations_isolate_same_endpoint_token_mid_and_deferred_replies() {
     use crate::oscore::{DeriveParams, SecurityContext};
     let peer = Endpoint::v4([192, 0, 2, 1], 5683);
