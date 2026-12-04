@@ -96,6 +96,10 @@ when they are required. Record unsupported combinations instead of substituting
 different semantics. Include actual sync and async modes with named executors and
 wait policies; busy spin is a separate CPU/latency tradeoff.
 
+For process-scoped stack samples, sum the weights of all rows that resolve to
+the same stack. Check that the folded total equals the raw observation count
+before calculating frame shares. Report scheduler waits and charged CPU separately.
+
 Fixed pool capacities do not bound compiler-generated temporaries, async frames
 or the complete call stack. Count nested owners once. Task stack reservations may
 already be included in heap totals. A complete static bound can justify a stack
