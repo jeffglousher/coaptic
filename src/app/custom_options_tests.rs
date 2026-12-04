@@ -11,6 +11,7 @@ use std::{collections::VecDeque, vec::Vec};
 
 const PEER: Endpoint = Endpoint::v4([192, 0, 2, 1], 5683);
 const BODY: [u8; 2000] = [0x5a; 2000];
+const BLOCK_ECHO: [u8; 40] = [0xff; 40];
 const UPLOAD_QUERY: &[u8] = &[b'q'; 96];
 const A: OptionNumber = OptionNumber::new(65000);
 const B: OptionNumber = OptionNumber::new(65002);
@@ -113,6 +114,15 @@ fn progress(app: &mut TestApp, asynchronous: bool, now: u64) {
     }
 }
 fn assert_custom(message: &ParsedMessage<'_>) {
+    if matches!(message.code(), Code::FETCH | Code::POST) {
+        assert!(
+            message
+                .get_options(OptionNumber::ECHO)
+                .map(|option| option.value())
+                .eq([BLOCK_ECHO.as_slice()]),
+            "each fragment and follow-up keeps exactly one complete Echo"
+        );
+    }
     if message.code() == Code::FETCH {
         assert_eq!(
             message.payload(),
@@ -376,6 +386,7 @@ fn custom_options_sync_async_wire_retry_and_fragment_continuations() {
                 let (mut client, mut server) = pair(protected);
                 let mut request = client
                     .post("echo")
+                    .echo(crate::message::Echo::new(&BLOCK_ECHO).unwrap())
                     .payload(&BODY)
                     .query("part=all")
                     .query("")
@@ -418,6 +429,7 @@ fn custom_fetch_small_selection_survives_block2_followups() {
                 let (mut client, mut server) = pair(protected);
                 let mut request = client
                     .fetch("selected")
+                    .echo(crate::message::Echo::new(&BLOCK_ECHO).unwrap())
                     .payload(b"selection")
                     .query("x=1")
                     .query("")
@@ -494,6 +506,7 @@ fn custom_option_refusals_precede_io_and_leave_call_capacity_reusable() {
         for number in [
             OptionNumber::new(0),
             OptionNumber::CONTENT_FORMAT,
+            OptionNumber::ECHO,
             OptionNumber::new(65001),
         ] {
             let options = [Opt::new(number, b"invalid")];
