@@ -26,6 +26,13 @@ unsent CON reservation. A busy peer refuses the move locally, preserving the
 original packet and retry owner. A transmitted CON keeps its destination for
 ACK/RST matching. The fixed and allocated backends share the admission rule.
 
+An async progress pass skips the final Observe/body deadline walk until a
+paced Q-Block1 upload is due. At 96 slots in each of the three tables this
+removed 288 visits and saved 129 ns per idle pass and 171 ns per in-memory
+verified GET on native Linux. Windows capacity CPU stayed within the repeat
+spread at both ordinary body sizes in both security modes.
+[Deadline ordering and measured costs](architecture/requirements/QBLOCK1-DUE-PROGRESS-20261204.md)
+
 The exact four-byte ACK shortcut saved 7–34 ns per matched in-memory ACK
 but produced mixed endpoint costs across 2,219,120 Windows and 550,400 Linux
 reads. Small paced OSCORE used more server time on both hosts. We withheld

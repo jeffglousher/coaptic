@@ -2533,6 +2533,7 @@ mod async_request_tests {
     }
 
     use super::*;
+    use crate::message::NoResponse;
     use core::{
         cell::Cell,
         future::Future,
@@ -2549,6 +2550,9 @@ mod async_request_tests {
         entered: Cell<usize>,
         fail_at: Cell<Option<usize>>,
         blocks: Cell<u64>,
+        completion_queries: Cell<usize>,
+        deadline_limit: Cell<Option<u64>>,
+        send_deadline_limit: Cell<Option<u64>>,
     }
 
     struct AsyncOnly<'a>(&'a State);
@@ -2557,7 +2561,19 @@ mod async_request_tests {
     }
     impl crate::app::async_server::ProtocolIo for AsyncOnly<'_> {
         fn completed_at(&self) -> u64 {
+            self.0
+                .completion_queries
+                .set(self.0.completion_queries.get() + 1);
             90
+        }
+
+        fn limit_deadline(&mut self, due_ms: u64) {
+            let next = self
+                .0
+                .deadline_limit
+                .get()
+                .map_or(due_ms, |old| old.min(due_ms));
+            self.0.deadline_limit.set(Some(next));
         }
     }
     impl crate::storage::AsyncDatagramIo for AsyncOnly<'_> {
@@ -2566,6 +2582,7 @@ mod async_request_tests {
         }
         async fn send(&mut self, peer: Endpoint, wire: &[u8]) -> Result<usize, ()> {
             assert_eq!(peer, PEER);
+            self.0.send_deadline_limit.set(self.0.deadline_limit.get());
             self.0.entered.set(self.0.entered.get() + 1);
             core::future::poll_fn(|cx| {
                 if !self.0.ready.get() {
@@ -2585,6 +2602,99 @@ mod async_request_tests {
             })
             .await
         }
+    }
+
+    #[test]
+    fn native_async_tail_deadline_scan_requires_due_qblock1_pacing() {
+        crate::memory_profile! {
+            PacedUpload {
+                rx_datagram: (2, 1280), tx_datagram: (2, 1280),
+                rx_body: (1, 1024), tx_body: (1, 12288),
+                dedup: 4, observe: 2,
+            }
+        }
+        let state = State::default();
+        let mut timer = NeverTimer;
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut app = App::profile::<PacedUpload>()
+            .deterministic_for_tests()
+            .block_wise::<true>()
+            .allow_unprotected()
+            .bind(AsyncOnly(&state))
+            .unwrap();
+        let call = {
+            let payload = [7; 11000];
+            let mut send = pin!(
+                app.put("upload")
+                    .to(PEER)
+                    .payload(&payload)
+                    .non()
+                    .q_block1()
+                    .request_tag(BodyTag::new(b"paced").unwrap())
+                    .no_response(NoResponse::new(NoResponse::SUPPRESS_2))
+                    .send_async(0, || Ok::<_, ()>(90), &mut timer)
+            );
+            let mut call = None;
+            for _ in 0..32 {
+                state.ready.set(true);
+                if let Poll::Ready(result) = send.as_mut().poll(&mut cx) {
+                    call = Some(result.unwrap());
+                    break;
+                }
+            }
+            call.expect("first payload set")
+        };
+        assert_eq!(state.sent.get(), 10);
+        let due = app.lives.get(call).unwrap().q_pace_ms;
+        assert!(due > 90);
+        let observe_due = due + 10;
+        assert!(
+            app.engine
+                .storage_mut()
+                .insert_observe(
+                    ObserveInterest::new(crate::message::Token::new(b"other").unwrap(), PEER)
+                        .with_lifetime(Some(crate::storage::ObserveLifetime::MaxAge {
+                            due_ms: observe_due
+                        }))
+                )
+                .is_some()
+        );
+
+        for now in [due - 1, due] {
+            state.completion_queries.set(0);
+            state.ready.set(true);
+            let mut progress = pin!(super::super::poll_engine_async(
+                &mut app.engine,
+                &mut app.assembled,
+                &mut app.io,
+                &app.site,
+                &mut app.ids,
+                &mut app.inbox,
+                &mut app.lives,
+                &mut app.oscore,
+                &mut app.oscore_checkpoint,
+                None,
+                app.echo_policy,
+                &mut app.dedup_closed,
+                app.full_responses,
+                &mut app.deferred,
+                app.deferred_lifetime_ms,
+                None,
+                now,
+                None,
+            ));
+            assert!(matches!(
+                progress.as_mut().poll(&mut cx),
+                Poll::Ready(Ok(()))
+            ));
+            if now < due {
+                assert_eq!(state.completion_queries.get(), 0);
+                assert_eq!(state.deadline_limit.get(), None);
+                assert_eq!(state.sent.get(), 10);
+            }
+        }
+        assert_eq!(state.send_deadline_limit.get(), Some(observe_due));
+        assert_eq!(state.sent.get(), 11);
     }
 
     #[test]
@@ -5229,7 +5339,7 @@ fn arm_q_pacing<Mem: Storage + BodySlots>(
 /// not accumulate send credit. Ingress runs first so valid Continue/recovery can
 /// disarm or rearm this opportunity before selection.
 #[allow(clippy::too_many_arguments)]
-#[coaptic_io::dual_io(pace_qblock1_io_async, bound(crate::app::async_server::ProtocolIo), calls(continue_block1_tx => continue_block1_tx_async))]
+#[coaptic_io::dual_io(pace_qblock1_io_async, bound(crate::app::async_server::ProtocolIo), calls(super::refresh_progress_deadlines => super::async_server::refresh_progress_deadlines_async, continue_block1_tx => continue_block1_tx_async))]
 pub(crate) fn pace_qblock1<Mem, T, const CALLS: usize, const REQUESTS: usize>(
     engine: &mut Engine<Mem>,
     io: &mut T,
@@ -5252,6 +5362,9 @@ where
     else {
         return Ok(());
     };
+    // This is the final send opportunity in the pass. Refresh the deadline
+    // only when an upload is due and before changing any transfer state.
+    super::refresh_progress_deadlines(engine, io);
     // Clear before attempting: every success rearms from now, every failure
     // retires the Call without changing the uncertainty of remote effects.
     live.q_pace_ms = 0;

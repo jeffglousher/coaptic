@@ -2697,7 +2697,7 @@ fn complete_engine<S: AppStorage, T: DatagramIo, const DEFERRED: usize, const RE
 }
 
 #[allow(clippy::too_many_arguments)]
-#[coaptic_io::dual_io(poll_engine_async, bound(crate::app::async_server::ProtocolIo), calls(progress_q_observe => progress_q_observe_async, refresh_progress_deadlines => async_server::refresh_progress_deadlines_async, send_retransmit_packet => async_server::send_retransmit_packet_async, send_qblock_recover => async_server::send_qblock_recover_async, dispatch_rx => dispatch_rx_async, send_notification => send_notification_async, client::pace_qblock1 => client::pace_qblock1_async), methods(recv_from => receive_retained_async), renames(progress_before_dispatch => progress_before_dispatch_async, next_qblock_recovery => next_qblock_recovery_async))]
+#[coaptic_io::dual_io(poll_engine_async, bound(crate::app::async_server::ProtocolIo), calls(progress_q_observe => progress_q_observe_async, send_retransmit_packet => async_server::send_retransmit_packet_async, send_qblock_recover => async_server::send_qblock_recover_async, dispatch_rx => dispatch_rx_async, send_notification => send_notification_async, client::pace_qblock1 => client::pace_qblock1_async), methods(recv_from => receive_retained_async), renames(progress_before_dispatch => progress_before_dispatch_async, next_qblock_recovery => next_qblock_recovery_async))]
 fn poll_engine<
     Mem,
     T,
@@ -2899,7 +2899,6 @@ where
             dedup_closed,
         )?;
     }
-    refresh_progress_deadlines(engine, io);
     client::pace_qblock1(engine, io, inbox, lives, ids, oscore, now_ms)?;
     if let Some(error) = recv_error {
         return Err(error.into());
