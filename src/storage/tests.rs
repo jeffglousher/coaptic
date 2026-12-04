@@ -5932,22 +5932,27 @@ where
         engine.storage_mut().peek_retransmit(u64::MAX),
         Some(committed)
     );
+    let mut due = committed.rto().next_timeout_ms().unwrap();
     for _ in 1..Transmission::MAX_RETRANSMIT {
-        let expected = engine.storage_mut().peek_retransmit(u64::MAX).unwrap();
+        let expected = engine.storage_mut().peek_retransmit(due).unwrap();
         assert!(matches!(
-            engine.storage_mut().commit_retransmit(expected, u64::MAX),
+            engine.storage_mut().commit_retransmit(expected, due),
             Some(Retransmit::Due(_))
         ));
-        assert_eq!(
-            engine.storage_mut().commit_retransmit(expected, u64::MAX),
-            None
-        );
+        assert_eq!(engine.storage_mut().commit_retransmit(expected, due), None);
+        due = engine
+            .pending_con(first)
+            .unwrap()
+            .rto()
+            .next_timeout_ms()
+            .unwrap();
     }
-    let last = engine.storage_mut().peek_retransmit(u64::MAX).unwrap();
+    assert_eq!(engine.storage_mut().peek_retransmit(due - 1), None);
+    let last = engine.storage_mut().peek_retransmit(due).unwrap();
     assert_eq!(last.rto().attempts(), Transmission::MAX_RETRANSMIT);
     assert_eq!(engine.pending_con(first), Some(last));
     assert_eq!(
-        engine.storage_mut().commit_retransmit(last, u64::MAX),
+        engine.storage_mut().commit_retransmit(last, due),
         Some(Retransmit::GiveUp(last))
     );
     assert_eq!(engine.storage_mut().commit_retransmit(last, u64::MAX), None);

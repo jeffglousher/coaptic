@@ -704,6 +704,8 @@ impl<S: Storage + PendingCons> Engine<S> {
     ///
     /// Use this before an awaitable send, then [`Self::commit_retransmit`] after
     /// transport acceptance. Dropping a pending send leaves this view unchanged.
+    /// Check [`super::PendingRto::next_attempt`] at the current time before sending,
+    /// and cap a pending send at [`super::PendingRto::retry_cutoff_ms`].
     /// The returned snapshot follows [`PendingCons::peek_retransmit`].
     pub fn peek_retransmit(&self, now_ms: u64) -> Option<PendingCon> {
         self.storage.peek_retransmit(now_ms)
@@ -714,8 +716,9 @@ impl<S: Storage + PendingCons> Engine<S> {
     /// An ACK, cancellation or other state change makes the snapshot stale and
     /// returns `None` without changing counters or timers. A successful Due
     /// commit starts the next RTO here, not at the start of an asynchronous wait.
-    /// Inspect the selected RTO before sending: an exhausted retry is a GiveUp
-    /// and must be committed without transmitting another packet.
+    /// Commit a GiveUp without sending when the RTO has already exhausted its
+    /// count or transmit span. Acceptance sampled past the cutoff also yields
+    /// GiveUp, so finish the owner without scheduling another retry.
     pub fn commit_retransmit(&mut self, expected: PendingCon, now_ms: u64) -> Option<Retransmit> {
         let event = self.storage.commit_retransmit(expected, now_ms);
         match event {

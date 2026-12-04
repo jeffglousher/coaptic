@@ -7,6 +7,13 @@ This is the current status and work order. Detailed results live in linked
 
 ## Current position
 
+Fixed and allocated Apps now track elapsed time from the first accepted CON.
+A late progress pass stops retrying after 45 seconds. The maximum-jitter
+schedule still sends its fourth retry at 45 seconds and waits until 93 seconds
+for its ACK. Both storage backends passed the delayed-clock regressions.
+The Windows fixed test App kept its size and its async progress future grew
+by 48 bytes. [Public retry and ownership checks](tests/retransmit_span.rs)
+
 Retaining Echo once saves 40 bytes per configured Call on native Linux and
 ESP32-S3, or 1,280 bytes at 32 Calls. In the final native Linux comparison
 the paced protected 4 KiB client used 1.90 µs more scheduled CPU per read

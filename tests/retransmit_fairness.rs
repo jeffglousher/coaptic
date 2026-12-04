@@ -142,9 +142,9 @@ fn cycle<S: Storage + DatagramSlots + PendingCons>(mut engine: Engine<S>, pin_fi
         }
         assert!(engine.poll_retransmit(1_999).is_none());
         let mut now = 2_000;
-        // Every owner is due at every call, including the previously serviced
-        // one: advancing by a minute exposes starvation from index-zero scans.
         for attempt in 1..=4 {
+            // On the first round, each earlier slot is due again when the
+            // next one is selected. This fits all four rounds inside the span.
             for slot in slots.iter().take(count) {
                 let id = slot.unwrap();
                 let before = engine.pending_con(id).unwrap();
@@ -172,7 +172,12 @@ fn cycle<S: Storage + DatagramSlots + PendingCons>(mut engine: Engine<S>, pin_fi
                         Some(coaptic::storage::SlotError::Pinned)
                     );
                 }
-                now += 60_000;
+                if attempt == 1 {
+                    now += 4_000;
+                }
+            }
+            if attempt > 1 {
+                now += 2_000 << attempt;
             }
         }
         for slot in slots.iter().take(count) {
@@ -183,7 +188,6 @@ fn cycle<S: Storage + DatagramSlots + PendingCons>(mut engine: Engine<S>, pin_fi
                 Some(Retransmit::GiveUp(before))
             );
             assert!(engine.pending_con(id).is_none());
-            now += 60_000;
         }
         assert!(engine.poll_retransmit(now).is_none());
         assert_eq!(engine.tx_occupied(), count);
@@ -218,7 +222,7 @@ fn churn<S: Storage + DatagramSlots + PendingCons>(mut engine: Engine<S>) {
         engine
             .record_pending_con(a, owner_a, MessageId::new(3), 2_000, 0)
             .unwrap();
-        let Some(Retransmit::Due(next)) = engine.poll_retransmit(60_000) else {
+        let Some(Retransmit::Due(next)) = engine.poll_retransmit(8_000) else {
             panic!("B")
         };
         assert_eq!(
@@ -227,7 +231,7 @@ fn churn<S: Storage + DatagramSlots + PendingCons>(mut engine: Engine<S>) {
             "slot zero refill cannot overtake waiting owner"
         );
         assert_eq!(next.rto().attempts(), 1);
-        let Some(Retransmit::Due(next)) = engine.poll_retransmit(60_000) else {
+        let Some(Retransmit::Due(next)) = engine.poll_retransmit(8_000) else {
             panic!("fresh A")
         };
         assert_eq!(next.tx_slot(), a);
@@ -392,7 +396,7 @@ fn quiet_scan<S: Storage + DatagramSlots + PendingCons>(mut engine: Engine<S>) {
         // or the already-advanced exact retry snapshot.
         assert!(engine.replace_pending_con(first, b"bad").is_err());
         assert_eq!(engine.pending_con(a), Some(first));
-        let Some(Retransmit::Due(next)) = engine.poll_retransmit(60_000) else {
+        let Some(Retransmit::Due(next)) = engine.poll_retransmit(12_000) else {
             panic!("waiting")
         };
         assert_eq!(next.tx_slot(), b);
