@@ -79,15 +79,21 @@ setup from 24.16 to 0.99 µs with 4 KiB body slots and from 466.95 to
 [Construction, teardown and allocation evidence](architecture/requirements/ALLOCATED-POOL-SETUP-20261204.md)
 
 Empty ACK handling reuses the exchange slot found during routing. Across
-1,179,648 synchronous in-memory Windows polls on the final source, elapsed
+1,179,648 synchronous in-memory Windows polls comparing `90e3868` to `91c21bb`, elapsed
 time fell by 4.43 ns with four TX slots and 113.07 ns with 128 sparsely
 occupied slots. Identical-launch spreads were 1.33 and 5.98 ns. At 32
 densely occupied slots the 4.36 ns increase was within the 30.98 ns spread.
 The release probe lost 160 bytes of code. These timings cover a server ACK
-with no client exchange. Borrowing the guarded Call reduced the separate
-Q-Block1 ACK future by 80, 112 and 384 bytes at token capacities of 8,
-32 and 300. The three public progress futures kept their sizes.
+with no client exchange.
 [Measured revisions, fixture, layouts and timing windows](architecture/requirements/ACK-EXCHANGE-LOOKUP-20261204.json.gz)
+
+For a managed OSCORE upload, the ACK continuation carries the original
+association, method, path, token and request tag into the next payload.
+The protected regression completed both blocks and received the final
+authenticated reply. Comparing `9f9101f` with `feefeca`, the Q-Block1 ACK
+future was 80, 112 and 384 bytes smaller at token capacities of 8, 32 and 300.
+The public progress futures and App sizes were identical in each pair.
+[Protected upload regression and release layouts](architecture/requirements/ACK-ASSOCIATION-LAYOUT-20261204.json)
 
 Reusing option metadata during OSCORE encoding saved 19–30 ns per protection
 call in an isolated native Linux trial. On Windows, small unprotected p50
