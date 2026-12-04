@@ -61,6 +61,14 @@ The original Windows halving target uses `b8f44fa`, the specified 64 B and 4 KiB
 
 On Windows, the same 128 KiB change saved 671 microseconds of charged server CPU per unprotected read and 397 microseconds per protected read. Identical-run spreads were 122 and 183 microseconds. At 64 B and 4 KiB the four capacity CPU changes stayed within control variation. A longer 4 KiB paced OSCORE repeat cleared the initial CPU regression signal. [Windows endpoint and repeat results](STATIC-SEPARATE-WINDOWS-20261204.md)
 
+The earlier 64 B OSCORE capacity cell favored C in three of four rounds. A further six balanced orders compared the same C and static Coaptic binaries with a second launch of the identical Coaptic executable. Over 450,000 verified reads, Coaptic's median was 55,212 reads/s and C's was 50,021. The paired gain was 3,959 reads/s against a 1,420 reads/s identical-launch spread. C trailed both Coaptic launches in five of six orders. Coaptic used 1.45 µs less scheduled server CPU and 1.42 µs less scheduled client CPU in paired comparisons. C used 0.537 MiB less server RSS. [Small protected capacity repeat](NATIVE-LINUX-64B-OSCORE-CAPACITY-20261204.json.gz)
+
+## Further qualified experiments
+
+An additional trial passed a matching static slice directly to the encoder and removed the selected block's staging copy. A release App suite passed 339 tests, including slot identity and range bounds. At 4 KiB and 32 KiB, the isolated savings were 0.95 and 4.03 µs/read, against 0.59 and 0.81 µs of identical-run variation. At 128 KiB and 512 KiB the timing changes stayed within variation. The trial remains outside production. [Direct-range proof and isolated costs](NATIVE-LINUX-STATIC-DIRECT-RANGE-20261204.json.gz)
+
+Outlining Observe supersession cut the native Linux poll function from 50,673 to 44,411 bytes. Whole-executable text fell by only 528 bytes, and the two local frame reservations on the due-Observe path increased by 4,616 bytes in total. The release keeps the existing layout. These are compiled sizes. [Matched ELF and frame evidence](NATIVE-LINUX-COLD-OUTLINE-20261204.json.gz)
+
 ## ESP32-S3 compiled footprint
 
 On the source-matched ESP32-S3 archives, the complete Constrained App stays at 28,752 bytes. The unprotected and protected progress futures stay at 8,648 and 8,672 bytes. The static change adds 100 bytes of archive text and 128 bytes of literals. Its `start_outgoing` frames grow by 16 bytes to 1,760 and 1,728 bytes in the two measured instantiations. The surrounding dispatch and progress frames keep their sizes. Archive sections and individual frame reservations do not measure final flash or task stack high-water use. CoAP, OTA and hostname checks were unsuccessful and Windows reported zero serial ports in both presence checks. [Target, symbols, sections, layouts and presence](ESP32S3-TAIL-STATIC-20261204.json.gz)

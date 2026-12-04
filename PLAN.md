@@ -23,6 +23,13 @@ uses 8.7% more CPU per unprotected 4 KiB read than C at capacity. All
 eight paired CPU ratios remain above half the original server's cost.
 [Windows read capacity, server CPU and target budgets](architecture/requirements/WINDOWS-READ-TARGET-20261204.md)
 
+Refreshing upload deadlines only when an upload was due saved 171 ns per
+in-memory GET at 96 slots per table. On top of the released Block2 change
+it also cost 163 protected 4 KiB reads/s on Windows at capacity. The
+combined server trailed both identical controls in five of six rounds.
+Keep the existing production timer order.
+[Isolated and combined deadline results](architecture/requirements/QBLOCK1-DUE-PROGRESS-20261204.md)
+
 Bulk initialization of allocated byte buffers reduced native Linux storage
 setup from 24.16 to 0.99 µs with 4 KiB body slots and from 466.95 to
 77.69 µs with 128 KiB slots. Both builds requested the same heap budget.
