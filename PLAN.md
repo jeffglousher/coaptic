@@ -7,6 +7,12 @@ This is the current status and work order. Detailed results live in linked
 
 ## Current position
 
+Deferred Q-Block2 completion now reuses the outgoing body record found by the
+selection scan. The fixed-storage partial-send recovery test read 44 transfer
+records across its unprotected and OSCORE cases, down from 46. The Windows
+completion future kept its size with 8-, 32- and 300-byte token capacities.
+[Deferred completion and recovery tests](tests/deferred_qblock2.rs)
+
 Fixed and allocated Apps now track elapsed time from the first accepted CON.
 A late progress pass stops retrying after 45 seconds. The maximum-jitter
 schedule still sends its fourth retry at 45 seconds and waits until 93 seconds
