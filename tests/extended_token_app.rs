@@ -81,6 +81,54 @@ fn extended_app_routes_and_echoes_complete_token() {
 }
 
 #[test]
+fn observe_deregistration_matches_the_entire_extended_token() {
+    let mut app = App::profile::<Wide>()
+        .block_wise::<false>()
+        .deterministic_for_tests()
+        .allow_unprotected()
+        .route("value", get(|_| Response::content(b"value").observe(0)))
+        .bind(Io::default())
+        .unwrap();
+
+    let first = [0x31; 32];
+    let mut second = first;
+    second[31] = 0x32;
+    for (mid, token, observe) in [
+        (1, &first, Opt::observe_register()),
+        (2, &second, Opt::observe_register()),
+        (3, &first, Opt::observe_deregister()),
+    ] {
+        app.transport_mut().receive(extended::Message {
+            ty: Type::Confirmable,
+            code: Code::GET,
+            id: MessageId::new(mid),
+            token,
+            options: &[observe, Opt::uri_path("value")],
+            payload: &[],
+        });
+        app.poll(u64::from(mid)).unwrap();
+        let reply =
+            decode_with_token::<LongToken>(&app.transport().wire[..app.transport().len]).unwrap();
+        assert_eq!(reply.code(), Code::CONTENT);
+        assert_eq!(reply.token().as_bytes(), token);
+        assert_eq!(
+            reply.observe().and_then(Result::ok),
+            (mid != 3).then_some(0)
+        );
+    }
+    assert_eq!(
+        app.notify(4, &["value"], Response::content(b"changed"))
+            .unwrap(),
+        1
+    );
+    let notification =
+        decode_with_token::<LongToken>(&app.transport().wire[..app.transport().len]).unwrap();
+    assert_eq!(notification.token().as_bytes(), &second);
+    assert_eq!(notification.payload(), b"changed");
+    assert_eq!(notification.observe().and_then(Result::ok), Some(1));
+}
+
+#[test]
 fn q_block2_keeps_the_extended_token_and_etag_across_windows() {
     use coaptic::message::BlockValue;
     use coaptic::storage::{BlockKey, BodyTag};
