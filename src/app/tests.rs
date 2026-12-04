@@ -933,17 +933,33 @@ fn separate_classic_block_refuses_a_full_body_pool_then_retries_held_wire_bytes(
     fn handler(_: Request<'_>) -> Response<'static> {
         Response::content(&LARGE).etag(b"body").separate()
     }
+    fn oversized(_: Request<'_>) -> Response<'static> {
+        static BODY: [u8; profiles::Default::TX_BODY_BYTES + 1] =
+            [0; profiles::Default::TX_BODY_BYTES + 1];
+        Response::content(&BODY).etag(b"big").separate()
+    }
     let peer = Endpoint::v4([192, 0, 2, 1], 5683);
     let mut app = App::profile::<profiles::Default>()
         .deterministic_for_tests()
         .block_wise::<true>()
         .route("large", get(handler))
+        .route("oversized", get(oversized))
         .allow_unprotected()
         .bind(WideLoopback::default())
         .unwrap();
+    let block = BlockValue::from_size(1, false, 1024).unwrap().encode();
+    let (wire, n) = encode_wide(Code::GET, &["oversized"], &[Opt::block2(&block)], 9);
+    app.transport_mut().inbox = Some((peer, wire, n));
+    assert_eq!(
+        app.poll(0),
+        Err(Error::Block(crate::error::BlockTransferError::Overflow))
+    );
+    assert_eq!(app.transport().send_n, 1);
+    assert_eq!(&app.transport().sends[0][..4], &[0x60, 0, 0, 9]);
+    assert_eq!(app.engine_mut().tx_occupied(), 0);
+    app.transport_mut().send_n = 0;
     let held = [(); profiles::Default::TX_BODY_SLOTS]
         .map(|()| app.engine_mut().acquire_tx_body().unwrap());
-    let block = BlockValue::from_size(1, false, 1024).unwrap().encode();
     let (wire, n) = encode_wide(Code::GET, &["large"], &[Opt::block2(&block)], 10);
     app.transport_mut().inbox = Some((peer, wire, n));
     assert_eq!(
