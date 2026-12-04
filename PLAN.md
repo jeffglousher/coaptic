@@ -20,7 +20,8 @@ identical-run variation. Physical device timing and the original Windows CPU goa
 The matched Windows comparison with the original server and stock libcoap
 puts Coaptic ahead of C in all four capacity throughput cells. It still
 uses 8.7% more CPU per unprotected 4 KiB read than C at capacity. All
-eight paired CPU ratios remain above half the original server's cost.
+four capacity ratios are 91.7–97.1% of original against the 50% target.
+The four paced CPU ratios are sensitive to timer resolution.
 [Windows read capacity, server CPU and target budgets](architecture/requirements/WINDOWS-READ-TARGET-20261204.md)
 
 Refreshing upload deadlines only when an upload was due saved 171 ns per
@@ -735,8 +736,9 @@ for actual stop or transfer conditions.
   cells require scoped inbound UDP access. Host-to-MCU proof does not complete them.
 - [#650](https://github.com/jeffglousher/coaptic/issues/650) tracks the open CPU
   targets and the peer comparison. At unprotected 4 KiB capacity, C still uses
-  less Windows server CPU per read. The dedicated comparison locates the excess
-  in kernel CPU and records both roles. [Paired Windows measurements](architecture/requirements/WINDOWS-READ-TARGET-20261204.md)
+  less Windows server CPU per read. Coaptic recorded 4.23 additional
+  unsuccessful receives per read in the diagnostic run. Their share of the
+  CPU difference remains open. [Paired Windows measurements](architecture/requirements/WINDOWS-READ-TARGET-20261204.md)
 - [#647](https://github.com/jeffglousher/coaptic/issues/647): volatile plaintext and
   zeroization policy is future hardening research, not an established remote defect.
 - Runtime adapter development is complete for the preceding optimization batch.
