@@ -36,11 +36,12 @@ read in an isolated Linux test. Across 1,130,400 complete Windows reads, both
 4 KiB server CPU changes stayed within identical-launch variation. The release
 keeps its staged encoder. [Whole-read Windows comparison](architecture/requirements/WINDOWS-DIRECT-RANGE-APP-20261204.json.gz)
 
-The matched Windows comparison with the original server and stock libcoap
-puts Coaptic ahead of C in all four capacity throughput cells. It still
-uses 8.7% more CPU per unprotected 4 KiB read than C at capacity. All
-four capacity ratios are 91.7–97.1% of original against the 50% target.
-At 800 reads/s the longer 64 B windows measured 116.3% of original CPU
+The integrated App at `36e3b41` completed 1,004,800 verified Windows capacity
+reads. Its server CPU was 89.2–97.7% of the original, above the 50% target in
+all 16 pairs. Median throughput exceeded stock libcoap in each workload.
+Unprotected 4 KiB server CPU differed by +2.11 µs/read against libcoap, with
+two rounds favoring each. [Integrated capacity comparison](architecture/requirements/WINDOWS-MAIN-CAPACITY-20261204.json.gz)
+At 800 reads/s the earlier static Block2 release’s longer 64 B windows measured 116.3% of original CPU
 unprotected and 89.5% with OSCORE. Each mode used about 4–5% fewer
 server cycles. The longer 4 KiB paced runs measured 82.6% unprotected
 and 81.3% with OSCORE against the mean of the two original launches.
