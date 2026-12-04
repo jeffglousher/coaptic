@@ -5453,7 +5453,6 @@ where
             meta,
             &notify,
             ty,
-            key,
             oscore,
             &mut None,
             false,
@@ -5735,7 +5734,6 @@ where
             meta,
             response,
             ty,
-            key,
             oscore_ctx,
             dedup_closed,
             false,
@@ -5774,7 +5772,6 @@ where
                 meta,
                 response,
                 ty,
-                key,
                 oscore_ctx,
                 dedup_closed,
                 false,
@@ -5877,7 +5874,6 @@ where
             meta,
             response,
             ty,
-            key,
             oscore_ctx,
             dedup_closed,
             true,
@@ -5928,7 +5924,6 @@ where
                 meta,
                 response,
                 ty,
-                key,
                 oscore_ctx,
                 dedup_closed,
                 true,
@@ -6279,7 +6274,6 @@ fn start_outgoing<S, T, const REQUESTS: usize>(
     meta: SendResponse<'_, S::Token>,
     response: &Response<'_, S::Token>,
     ty: Type,
-    key: BlockKey<S::Token>,
     oscore_ctx: &mut oscore::Field<REQUESTS, S::Token>,
     dedup_closed: &mut Option<DedupClosed>,
     allow_borrowed: bool,
@@ -6300,7 +6294,6 @@ where
             meta,
             response,
             ty,
-            key,
             now_ms,
             oscore_ctx,
             dedup_closed,
@@ -6321,7 +6314,7 @@ where
         let etag = response
             .etag_bytes()
             .ok_or(Error::Block(BlockTransferError::MissingIdentity))?;
-        let key = key.with_identity(
+        let key = BlockKey::new(meta.token, meta.dest).with_identity(
             crate::storage::BodyTag::new(etag)
                 .map_err(BlockTransferError::from)
                 .map_err(Error::Block)?,
@@ -6331,7 +6324,7 @@ where
             None => engine.start_q_block2(key, response.payload(), szx),
         }
     } else {
-        let key = response_block_key(key.token(), key.endpoint(), response)?;
+        let key = response_block_key(meta.token, meta.dest, response)?;
         match static_body {
             Some(body) => engine.start_static_block2(key, body, szx),
             None => engine.start_block2(key, response.payload(), szx),
@@ -6464,7 +6457,6 @@ fn issue_borrowed_classic<S, T, const REQUESTS: usize>(
     meta: SendResponse<'_, S::Token>,
     response: &Response<'_, S::Token>,
     ty: Type,
-    key: BlockKey<S::Token>,
     now_ms: u64,
     oscore_ctx: &mut oscore::Field<REQUESTS, S::Token>,
     dedup_closed: &mut Option<DedupClosed>,
@@ -6474,7 +6466,7 @@ where
     T: DatagramIo,
 {
     let (tx, selected_block) =
-        encode_borrowed_classic::<S, T, REQUESTS>(engine, &meta, response, ty, key, oscore_ctx)?;
+        encode_borrowed_classic::<S, T, REQUESTS>(engine, &meta, response, ty, oscore_ctx)?;
     let keep = if selected_block && ty == Type::Acknowledgement {
         remember_tx_reply(
             engine,
@@ -6503,14 +6495,13 @@ fn encode_borrowed_classic<S, T, const REQUESTS: usize>(
     meta: &SendResponse<'_, S::Token>,
     response: &Response<'_, S::Token>,
     ty: Type,
-    key: BlockKey<S::Token>,
     oscore_ctx: &mut oscore::Field<REQUESTS, S::Token>,
 ) -> Result<(SlotId, bool), Error<T::Error>>
 where
     S: Storage + DatagramSlots + PendingCons + BodySlots + DedupSlots,
     T: crate::storage::DatagramTransport,
 {
-    let key = response_block_key(key.token(), key.endpoint(), response)?;
+    let key = response_block_key(meta.token, meta.dest, response)?;
     let capacity =
         engine
             .capacities()
