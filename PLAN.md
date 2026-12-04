@@ -41,6 +41,9 @@ server cycles. The short 4 KiB paced readings remain sensitive to timer resoluti
 A single-peer fixed responder on the same Tokio adapter still charged 22.14
 and 88.68 µs/read at unprotected 64 B and 4 KiB capacity, above the respective
 13.8 and 54.9 µs target budgets.
+Blocking Winsock lowered the same fixed responder's CPU to 16.28 and
+65.46 µs/read. Client CPU rose in every capacity round and throughput
+fell at both sizes.
 [Windows read capacity, server CPU and target budgets](architecture/requirements/WINDOWS-READ-TARGET-20261204.md)
 
 Refreshing upload deadlines only when an upload was due saved 171 ns per
