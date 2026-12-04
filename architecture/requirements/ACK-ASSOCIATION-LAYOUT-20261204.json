@@ -1,0 +1,79 @@
+{
+  "scope": "Windows x64 release size_of_val. The cfg(test) peer fixture separately executes a public managed OSCORE POST, two Q-Block1 payloads, empty ACK and final protected ACK. No timing in this comparison.",
+  "token_capacities": [
+    8,
+    32,
+    300
+  ],
+  "columns": [
+    "app_bytes",
+    "progress_async_future_bytes",
+    "q_block1_ack_future_bytes"
+  ],
+  "layouts": {
+    "base": {
+      "revision": "feefeca98f90beaed762803cc00e110f0d701c62",
+      "sizes": [
+        [
+          32368,
+          11184,
+          2448
+        ],
+        [
+          33128,
+          12104,
+          2808
+        ],
+        [
+          39656,
+          19992,
+          5800
+        ]
+      ],
+      "core_source_sha256": "2dedab4ac56d4c61f7b9a0cfac7398a5e3914cd4251ad7aebc3e073e11034e52",
+      "probe_sha256": "1466c588521194b98769e2b19c0f5dbad44259e10ee5fba65c093eeab4bb742b",
+      "exe_sha256": "ccb681a14c52a2cc4c2277eb9b0dc54e476144da61a3b8b063cc0093f0e8099c",
+      "client_rs_sha256": "ed27f3e83b7ba596dea8c75754f571866b20bb9de12fef7c57ef8b46c9ca4ed8"
+    },
+    "fixed": {
+      "revision": "9f9101fa100ab63fdc2c0677136b24d3cad54c90",
+      "sizes": [
+        [
+          32368,
+          11184,
+          2368
+        ],
+        [
+          33128,
+          12104,
+          2696
+        ],
+        [
+          39656,
+          19992,
+          5416
+        ]
+      ],
+      "core_source_sha256": "083c432a522ba8f29d6dc881e7b3446bc313364f8f37eae6403e3fe705ce75aa",
+      "probe_sha256": "fe82e98fa7250bc38bfbafcd2e4dda6218bfd3874a53b91cabb10af2ca718242",
+      "exe_sha256": "900fe2580cb49fdc3fb186c1c6b3f919b8c59f8ba35fad5a752833d623e3e43e",
+      "client_rs_sha256": "48a57298277ccb2c76e4afab1c724524357161dfd2ffde223c064a74a1bc226f"
+    }
+  },
+  "checks": {
+    "all_features": {
+      "passed": 1764,
+      "ignored": 1
+    },
+    "no_default_features": {
+      "passed": 1088,
+      "ignored": 1
+    }
+  },
+  "route_regression": {
+    "test": "associated_confirmable_qupload_keeps_its_route_after_an_empty_ack",
+    "previous_head": "fe0d92d45197cdb17701ac2331a7b05e631bbcec",
+    "prior_outcome": "poll returned Oscore(Context) after the first empty ACK",
+    "corrected_outcome": "protected continuation and authenticated final response verified"
+  }
+}

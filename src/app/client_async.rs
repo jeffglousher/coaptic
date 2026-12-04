@@ -224,24 +224,26 @@ pub(crate) fn continue_qblock1_ack_async<'a, Mem, T, const CALLS: usize, const R
     ids: &'a mut AppIds,
     oscore: &'a mut oscore::Field<REQUESTS, Mem::Token>,
     now_ms: u64,
-    mid: MessageId,
-    peer: Endpoint,
-) -> impl Future<Output = Result<(), Error<T::Error>>> + 'a
+    call: &Call<Mem::Token>,
+) -> impl Future<Output = Result<(), Error<T::Error>>> + 'a + use<'a, Mem, T, CALLS, REQUESTS>
 where
     Mem: Storage + DatagramSlots + PendingCons + Exchanges + BodySlots + ObserveSlots,
     T: ProtocolIo,
 {
-    let call = exchange_for_mid(engine, mid, peer).map(|entry| Call::new(entry.token(), peer));
     let mut owner = Continuation {
         engine,
         inbox,
         lives,
         oscore,
-        call,
+        call: Some(*call),
         rx: None,
         cancel: true,
     };
     async move {
+        let call = owner
+            .call
+            .as_ref()
+            .expect("matched ACK has a Call identity");
         let result = continue_qblock1_ack_io_async(
             owner.engine,
             io,
@@ -250,8 +252,7 @@ where
             ids,
             owner.oscore,
             now_ms,
-            mid,
-            peer,
+            call,
         )
         .await;
         owner.finish::<T>(&result);

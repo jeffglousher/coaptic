@@ -3415,8 +3415,7 @@ mod async_request_tests {
                     &mut app.ids,
                     &mut app.oscore,
                     90,
-                    entry.message_id(),
-                    PEER,
+                    &Call::new(entry.token(), PEER),
                 ));
                 if poll_before_drop {
                     assert!(
@@ -5548,8 +5547,7 @@ pub(crate) fn continue_qblock1_ack<Mem, T, const CALLS: usize, const REQUESTS: u
     ids: &mut AppIds,
     oscore: &mut super::oscore::Field<REQUESTS, Mem::Token>,
     now_ms: u64,
-    mid: MessageId,
-    peer: Endpoint,
+    call: &Call<Mem::Token>,
 ) -> Result<(), Error<T::Error>>
 where
     Mem: Storage + DatagramSlots + PendingCons + Exchanges + BodySlots + ObserveSlots,
@@ -5557,18 +5555,16 @@ where
 {
     // Called only after a matching pending CON was taken. Duplicate/wrong
     // endpoint/MID ACKs cannot drive the next payload.
-    let Some(entry) = exchange_for_mid(engine, mid, peer) else {
-        return Ok(());
-    };
-    let call = Call::new(entry.token(), peer);
-    let Some(live) = lives.get(call) else {
+    // The continuation needs the association that owned the acknowledged exchange.
+    let peer = call.peer;
+    let Some(live) = lives.get(*call) else {
         return Ok(());
     };
     if live.ty != Type::Confirmable {
         return Ok(());
     }
     let Some((body, transfer)) = upload_body(engine, || {
-        BlockKey::new(call.token, call.peer).with_identity(live.request_tag)
+        BlockKey::new(call.token, peer).with_identity(live.request_tag)
     }) else {
         return Ok(());
     };
@@ -5608,7 +5604,7 @@ where
             inbox,
             lives,
             oscore,
-            call,
+            *call,
             CallFailure::ContinuationFailed,
             true,
         );

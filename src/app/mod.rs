@@ -3535,35 +3535,14 @@ where
         }
     };
 
-    let peer = if parsed.is_empty_ack_or_rst() {
-        match control_route(engine, deferred, peer, parsed.message_id(), now_ms) {
-            Some(route) => route,
-            None => {
-                let _ = engine.release_rx(rx);
-                return Ok(());
-            }
-        }
-    } else if !parsed.is_empty() {
-        #[cfg(feature = "oscore")]
-        {
-            match oscore.inbound_route(peer, &parsed) {
-                Ok(route) => route,
-                Err(_) => {
-                    let _ = engine.release_rx(rx);
-                    return Ok(());
-                }
-            }
-        }
-        #[cfg(not(feature = "oscore"))]
-        {
-            peer
-        }
-    } else {
-        peer
-    };
-    engine.set_rx_endpoint(rx, peer)?;
-
     if parsed.is_empty_ack_or_rst() {
+        let Some((peer, exchange)) =
+            control_route(engine, deferred, peer, parsed.message_id(), now_ms)
+        else {
+            let _ = engine.release_rx(rx);
+            return Ok(());
+        };
+        engine.set_rx_endpoint(rx, peer)?;
         if parsed.is_empty_rst() {
             if let Err(error) =
                 deferred.reject_observe_attempt(engine, parsed.message_id(), peer, now_ms)
@@ -3582,6 +3561,7 @@ where
                 return Err(error.into());
             }
             if parsed.is_empty_ack()
+                && let Some(entry) = exchange.and_then(|slot| engine.exchange_entry(slot))
                 && let Err(error) = client::continue_qblock1_ack(
                     engine,
                     io,
@@ -3590,8 +3570,7 @@ where
                     ids,
                     oscore,
                     now_ms,
-                    parsed.message_id(),
-                    peer,
+                    &Call::new(entry.token(), peer),
                 )
             {
                 let _ = engine.release_rx(rx);
@@ -3621,6 +3600,20 @@ where
         let _ = engine.release_rx(rx);
         return Ok(());
     }
+
+    #[cfg(feature = "oscore")]
+    let peer = if parsed.is_empty() {
+        peer
+    } else {
+        match oscore.inbound_route(peer, &parsed) {
+            Ok(route) => route,
+            Err(_) => {
+                let _ = engine.release_rx(rx);
+                return Ok(());
+            }
+        }
+    };
+    engine.set_rx_endpoint(rx, peer)?;
 
     if parsed.is_empty() {
         let outcome = if parsed.ty() == Type::Confirmable {
@@ -5301,9 +5294,10 @@ fn control_route<S: Storage + PendingCons + ObserveSlots + Exchanges, const D: u
     peer: Endpoint,
     mid: MessageId,
     now_ms: u64,
-) -> Option<Endpoint> {
+) -> Option<(Endpoint, Option<SlotId>)> {
     let mut found = None;
     let mut ambiguous = false;
+    let mut exchange = None;
     let mut accept = |route: Endpoint| {
         // Observe and Exchange ownership can be prepared before transport
         // acceptance. Neither may turn an unsent reservation into wire authority.
@@ -5312,14 +5306,16 @@ fn control_route<S: Storage + PendingCons + ObserveSlots + Exchanges, const D: u
             .and_then(|id| engine.pending_con(id))
             .is_some_and(|pending| !pending.rto().is_started())
         {
-            return;
+            return false;
         }
         if route.physical() == peer.physical() {
             if found.is_some_and(|previous| previous != route) {
                 ambiguous = true;
             }
             found = Some(route);
+            return true;
         }
+        false
     };
     for i in 0..engine.capacities().tx_datagram_slots {
         if let Some(row) = engine.pending_con(SlotId::from_index(i))
@@ -5329,10 +5325,13 @@ fn control_route<S: Storage + PendingCons + ObserveSlots + Exchanges, const D: u
         }
     }
     for i in 0..engine.capacities().tx_datagram_slots {
-        if let Some(row) = engine.exchange_entry(SlotId::from_index(i))
+        let slot = SlotId::from_index(i);
+        if let Some(row) = engine.exchange_entry(slot)
             && row.message_id() == mid
+            && accept(row.endpoint())
         {
-            accept(row.endpoint());
+            // Preserve the first exact match. Later rows can still make the route ambiguous.
+            exchange.get_or_insert(slot);
         }
     }
     for i in 0..engine.capacities().observe_entries {
@@ -5356,7 +5355,11 @@ fn control_route<S: Storage + PendingCons + ObserveSlots + Exchanges, const D: u
             accept(row.meta.dest);
         }
     }
-    if ambiguous { None } else { found }
+    if ambiguous {
+        None
+    } else {
+        found.map(|peer| (peer, exchange))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
