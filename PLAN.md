@@ -47,6 +47,12 @@ combined server trailed both identical controls in five of six rounds.
 Keep the existing production timer order.
 [Isolated and combined deadline results](architecture/requirements/QBLOCK1-DUE-PROGRESS-20261204.md)
 
+On native Linux, borrowing decoded response options through client completion
+reduced the public progress future by 304 bytes in both debug and release.
+SmallDevice with 4 or 32 Calls used 11,920 bytes for the future. Default with
+blockwise transfers and 4 Calls used 10,888 bytes. The matched builds used
+`91c21bb` as their base. [Layout probes and functional checks](architecture/requirements/NATIVE-LINUX-RESPONSE-METADATA-BORROW-20261204.json.gz)
+
 An interrupted ACK or Reset for a discarded response now preserves a client's
 unread reply or live observation. Protected response processing reuses the
 exchange match made on the outer token, endpoint and Message ID. Linux

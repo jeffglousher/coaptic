@@ -3037,7 +3037,7 @@ mod async_request_tests {
                     90,
                     PEER,
                     &parsed,
-                    target,
+                    target.as_ref(),
                     None,
                     rx,
                     &mut acknowledged,
@@ -3331,7 +3331,7 @@ mod async_request_tests {
                 90,
                 PEER,
                 &parsed,
-                target,
+                target.as_ref(),
                 None,
                 rx,
                 &mut acknowledged,
@@ -4467,7 +4467,7 @@ pub(crate) fn complete_client<Mem, T, const CALLS: usize, const REQUESTS: usize>
     now_ms: u64,
     peer: Endpoint,
     parsed: &ParsedMessage<'_, Mem::Token>,
-    matched: Option<MatchedResponse<'_>>,
+    matched: Option<&MatchedResponse<'_>>,
     plaintext: Option<(&[u8], usize)>,
     rx: SlotId,
     acknowledged: &mut bool,
@@ -4490,7 +4490,7 @@ where
         // Block fragments are owned by the assembly. Overload replies carry
         // their complete ordinary payload even if the peer included Block2.
         let retain = full_responses
-            && matched.as_ref().is_some_and(|matched| {
+            && matched.is_some_and(|matched| {
                 let facts = &matched.options;
                 !facts.unknown_critical
                     && (overloaded || (facts.block2.is_none() && facts.q_block2.is_none()))
@@ -4511,7 +4511,7 @@ where
         let _ = engine.release_rx(rx);
         return outcome;
     };
-    let exchange_mid = match target {
+    let exchange_mid = match *target {
         ResponseTarget::Exchange(mid) => Some(mid),
         ResponseTarget::Observe => None,
     };
@@ -4533,7 +4533,7 @@ where
         return outcome;
     }
     let call = Call::new(parsed.token(), peer);
-    let observation = match observation {
+    let observation = match *observation {
         Ok(observation) => observation,
         Err(failure) => {
             let outcome = if parsed.ty() == Type::Confirmable {
@@ -4576,7 +4576,7 @@ where
         let _ = engine.release_tx(tx);
     }
 
-    if let Some(body) = retain_upload_for_continuation(engine, lives, call, parsed.code(), &options)
+    if let Some(body) = retain_upload_for_continuation(engine, lives, call, parsed.code(), options)
     {
         let outcome = if parsed.code() != Code::CONTINUE {
             reissue_qblock1_missing(engine, io, lives, ids, oscore, now_ms, parsed, peer, body)
@@ -4611,7 +4611,7 @@ where
         return outcome;
     }
 
-    let metadata = match ReplyCapture::checked(parsed, peer, now_ms, &options) {
+    let metadata = match ReplyCapture::checked(parsed, peer, now_ms, options) {
         Ok(metadata) => metadata,
         Err(error) => {
             fail_call(
@@ -4629,7 +4629,7 @@ where
     };
 
     if overloaded {
-        lives.record_backoff(call, &options, now_ms);
+        lives.record_backoff(call, options, now_ms);
     }
 
     // Classify from the already-decoded response. A plain 2.05 must not
