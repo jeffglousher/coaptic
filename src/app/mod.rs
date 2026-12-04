@@ -6285,11 +6285,9 @@ where
         );
     }
     let szx = szx_for(meta.block2, meta.q_block2);
-    // Ordinary responses can retain immutable application bytes in the same
-    // bounded body slot. Observe and deferred completion keep their existing
-    // snapshot/timer ownership; their callers disable `allow_borrowed`.
-    let static_body = if allow_borrowed
-        && response.code().is_success()
+    // A separate CON still owns a body slot while it is issued. That slot
+    // can reference an immutable representation just like an ordinary Q body.
+    let static_body = if response.code().is_success()
         && response.observe_seq().is_none()
         && !response.fresh_piv()
     {
