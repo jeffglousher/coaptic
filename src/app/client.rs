@@ -5015,6 +5015,7 @@ where
     };
     let filled = (|| -> Result<(), EncodeError> {
         use crate::message::OptionNumber as N;
+        let mut plain_echo = None;
         if let Some(request) = retained_request {
             // Append stable options in packet order. Only the new selectors
             // and any ETag need insertion into that order.
@@ -5036,7 +5037,13 @@ where
             if row.if_none_match {
                 push_opt(&mut opts, Opt::if_none_match())?;
             }
-            if let RetainedRequest::Plain { path, queries, .. } = &row.request {
+            if let RetainedRequest::Plain {
+                path,
+                queries,
+                echo,
+            } = &row.request
+            {
+                plain_echo = echo.as_ref();
                 for segment in path.segments() {
                     push_opt(&mut opts, Opt::uri_path(segment))?;
                 }
@@ -5058,8 +5065,8 @@ where
             push_opt(&mut opts, Opt::q_block2(encoded))?;
         }
         if let Some(row) = plain {
-            if let Some(echo) = row.request.echo() {
-                push_opt(&mut opts, Opt::echo(echo))?;
+            if let Some(echo) = plain_echo {
+                push_opt(&mut opts, Opt::echo(echo.as_slice()))?;
             }
             if let Some(ref value) = no_response {
                 push_opt(&mut opts, Opt::no_response(value))?;
