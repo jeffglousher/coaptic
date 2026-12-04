@@ -16,3 +16,11 @@ Each row shows the median elapsed time for one complete construction and teardow
 | Datagram pools and 128 KiB body slots | 413,590 | 466.95 µs | 77.69 µs |
 
 For every nonempty shape, the changed executable used less elapsed time than both controls in all six rounds. Process CPU confirmed the reduction. The empty configuration moved 1.36 ns in the paired estimate, within the 5.66 ns identical-run spread. The measured source was `23e5084` with only the payload-initialization change. [Native executables, disassembly excerpts, complete probe and raw measurements](NATIVE-LINUX-ALLOCATED-POOL-SETUP-20261204.json.gz)
+
+The probe checked the full initial capacity of RX and TX datagrams and TX bodies. On RX bodies it checked the empty filled prefix and pin on acquisition. Reacquiring released slots restored an empty logical length. The numeric configurations initialized all eight datagram buffers and all three body buffers. Their times include table setup and teardown.
+
+## Complete network reads
+
+The native Linux verifier completed 475,200 UDP reads across 72 windows. The test switched the server or client independently in two capacity workloads, 64 B unprotected and 4 KiB with OSCORE. Median paired changes in scheduled server CPU were +0.055 and −1.708 µs/read, with identical-launch spreads of 0.382 and 4.065 µs. On the client, the corresponding changes were +0.308 and +0.165 µs, against spreads of 0.317 and 1.089 µs. Throughput and p99 stayed within the control spread in each cell. These results place the observed benefit at setup.
+
+On the measured runtime source, 1,748 all-feature tests and 1,075 no-default-feature tests passed. Strict Clippy passed in both configurations. [Per-role UDP measurements, source hashes and checks](NATIVE-LINUX-ALLOCATED-POOL-UDP-20261204.json.gz)
