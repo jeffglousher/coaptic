@@ -79,6 +79,7 @@ pub(crate) fn complete_client_async<'a, Mem, T, const CALLS: usize, const REQUES
     now_ms: u64,
     peer: Endpoint,
     parsed: &'a ParsedMessage<'_, Mem::Token>,
+    matched: Option<MatchedResponse<'a>>,
     plaintext: Option<(&'a [u8], usize)>,
     rx: SlotId,
     acknowledged: &'a mut bool,
@@ -93,9 +94,10 @@ where
         + crate::storage::DedupSlots,
     T: ProtocolIo,
 {
-    let call = lives
-        .get(Call::new(parsed.token(), peer))
-        .map(|live| live.call);
+    let call = matched
+        .as_ref()
+        .filter(|response| response.owns_continuation())
+        .map(|_| Call::new(parsed.token(), peer));
     let mut owner = Continuation {
         engine,
         inbox,
@@ -119,6 +121,7 @@ where
             now_ms,
             peer,
             parsed,
+            matched,
             plaintext,
             rx,
             acknowledged,
