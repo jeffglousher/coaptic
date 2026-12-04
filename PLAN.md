@@ -1,11 +1,17 @@
 # Project plan
 
-Updated 2026-12-04 UTC during qualification of managed OSCORE routing.
+Updated 2026-12-04 UTC during qualification of OSCORE protection.
 Current effort: **performance**, with reliability as an acceptance condition.
 This is the current status and work order. Detailed results live in linked
 [evidence and history](architecture/requirements/PROJECT-HISTORY-20261117.md).
 
 ## Current position
+
+Reusing option metadata during OSCORE encoding saved 19–30 ns per protection
+call in an isolated native Linux trial. On Windows, small unprotected p50
+increased in two six-order capacity cohorts. The experiment stays out of the
+library. The release comparison includes both roles' CPU and memory and the
+overhead of observing the server worker. [OSCORE encoding qualification](architecture/requirements/OSCORE-SEAL-20261204.md)
 
 At `f4dc8f9`, managed OSCORE ingress avoids a preliminary association-table
 walk. Native Linux server ingress took 114 ns less for a single matching

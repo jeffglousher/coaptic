@@ -13,7 +13,7 @@ Both 50% historical charged server CPU goals remain open. At 800/s, the small un
 
 Small OSCORE capacity p99 rose in all four pairs, with a median increase of 7.78 µs (19.62%) and 1.50 µs (4.15%) identical-executable spread. Large OSCORE capacity throughput rose 2.62% and charged CPU fell 2.63%, with spreads of 2.03% and 1.80%. Keep both findings scoped to four paired rounds. Native Linux ordinary-read capacity stayed within identical-executable variation in every workload. The managed Linux ingress cost fell by 114 ns for one matching recipient and 64 ns for a last-slot match out of 32, with a whole-exchange increase of 15 ns in the latter case against 63 ns spread.
 
-The separate observer cohort verified 19,200 reads over six off/on/off windows. The selected unprotected worker was waiting in 94 of 100 snapshots. The OSCORE sampler collected 2,508 inclusive wall-stack snapshots. Sampling raised p99 by 6.30 ms relative to the mean of its two observer-off brackets. These snapshots include waiting and overlapping frames and are recorded separately from the matched timings.
+The separate observer cohort verified 19,200 reads over six off/on/off windows. The selected unprotected worker was waiting in 94 of 100 snapshots. The OSCORE sampler collected 3,438 inclusive wall-stack snapshots. The first report counted 2,508 because it kept only the last row for each symbolized stack. The corrected total sums every row's weight. Sampling raised p99 by 6.30 ms relative to the mean of its two observer-off brackets. These snapshots include waiting and overlapping frames and are recorded separately from the matched timings.
 
 ## Did the small OSCORE latency increase repeat?
 
@@ -33,4 +33,4 @@ The paired p99 change was **−0.40 µs**, against **1.45 µs** of variation bet
 
 Previous and candidate columns are medians. The paired change is computed within each round against the mean of its two controls, then summarized by the median. The spread is the median absolute difference between those controls. CPU, throughput, memory and both process cycle counts also fell within that spread. This cohort measured the managed-routing revisions named above. The later Engine retarget correction has separate correctness coverage. [Six-order receipt](MANAGED-ROUTING-OSCORE-REPEAT-20261204.json.gz)
 
-[Machine-readable Windows evidence](INTEGRATED-WINDOWS.json.gz). SHA-256 `40ab1e1b26c7833ef98df482f0966fa9c3421f49c2878114b7f05cd51344cca3`.
+[Machine-readable Windows evidence](INTEGRATED-WINDOWS.json.gz). SHA-256 `8f55f1267c8ab003a94d0ee7a2fcf3cf7d3044f264408630a53ec049cbe0c107`.
