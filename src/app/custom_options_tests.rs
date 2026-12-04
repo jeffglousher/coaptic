@@ -695,6 +695,13 @@ fn assert_tail_selector(wire: &[u8], protected: bool, token: Token) {
         assert_eq!(parsed.ty(), Type::NonConfirmable);
         assert_eq!(parsed.code(), Code::GET);
         assert_eq!(parsed.token(), token);
+        assert!(
+            parsed
+                .get_options(OptionNumber::ECHO)
+                .map(|option| option.value())
+                .eq([BLOCK_ECHO.as_slice()]),
+            "the plain GET must retain its complete Echo on the recovery request"
+        );
         assert_eq!(
             parsed.uri_path().map(Result::unwrap).collect::<Vec<_>>(),
             ["tail"]
@@ -753,7 +760,12 @@ fn no_custom_q2_trailing_loss_recovers_on_receive_timeout() {
             let (mut client, mut server) = bare_pair(protected);
             let call = start!(
                 asynchronous,
-                client.get("tail").non().q_block2().to(PEER),
+                client
+                    .get("tail")
+                    .echo(crate::message::Echo::new(&BLOCK_ECHO).unwrap())
+                    .non()
+                    .q_block2()
+                    .to(PEER),
                 0
             )
             .unwrap();
