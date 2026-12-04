@@ -7,6 +7,11 @@ This is the current status and work order. Detailed results live in linked
 
 ## Current position
 
+The advanced Engine checks the destination's NSTART credit when moving an
+unsent CON reservation. A busy peer refuses the move locally, preserving the
+original packet and retry owner. A transmitted CON keeps its destination for
+ACK/RST matching. The fixed and allocated backends share the admission rule.
+
 The exact four-byte ACK shortcut saved 7–34 ns per matched in-memory ACK
 but produced mixed endpoint costs across 2,219,120 Windows and 550,400 Linux
 reads. Small paced OSCORE used more server time on both hosts. We withheld

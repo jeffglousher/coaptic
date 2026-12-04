@@ -31,9 +31,7 @@ use super::block::{
 use super::exchange::ExchangeStore;
 use super::memory::MemoryProfile;
 use super::occupancy::HeapOccupancy;
-use super::pending::{
-    PendingMark, PendingRto, next_due_slot, outstanding_pending, record_admission,
-};
+use super::pending::{PendingMark, PendingRto, next_due_slot, peer_at_nstart, record_admission};
 use super::slot::{SlotError, SlotId};
 use super::table::{DedupStore, ObserveStore};
 use crate::error::{BlockTransferError, BuildError};
@@ -488,6 +486,10 @@ impl<T: OwnedToken> DatagramSlots for AllocMemory<T> {
         self.tx.pending_mid(id)
     }
 
+    fn tx_con_started(&self, id: SlotId) -> Option<bool> {
+        self.tx.pending_rto(id).map(PendingRto::is_started)
+    }
+
     fn set_tx_pending(&mut self, id: SlotId, message_id: MessageId) -> Result<(), SlotError> {
         self.tx.set_pending_mid(id, message_id)
     }
@@ -554,9 +556,11 @@ impl<T: OwnedToken> PendingCons for AllocMemory<T> {
                 && current.endpoint() == endpoint)
                 .then_some(current);
         }
-        let outstanding =
-            outstanding_pending(self.tx.slot_count(), endpoint, |sid| self.pending_con(sid));
-        record_admission(None, message_id, endpoint, outstanding)?;
+        if peer_at_nstart(self.tx.slot_count(), endpoint, |sid| {
+            self.pending_con(sid).map(PendingCon::endpoint)
+        }) {
+            return None;
+        }
         self.tx.set_endpoint(id, endpoint).ok()?;
         self.tx
             .set_pending(id, message_id, PendingRto::reserved())
@@ -605,9 +609,11 @@ impl<T: OwnedToken> PendingCons for AllocMemory<T> {
         if existing.is_some_and(|pending| !pending.rto().is_started()) {
             return None;
         }
-        let outstanding =
-            outstanding_pending(self.tx.slot_count(), endpoint, |sid| self.pending_con(sid));
-        if !record_admission(existing, message_id, endpoint, outstanding)? {
+        if !record_admission(existing, message_id, endpoint, || {
+            peer_at_nstart(self.tx.slot_count(), endpoint, |sid| {
+                self.pending_con(sid).map(PendingCon::endpoint)
+            })
+        })? {
             return Some(id);
         }
         self.tx.set_endpoint(id, endpoint).ok()?;
