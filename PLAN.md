@@ -31,6 +31,11 @@ at 128 KiB in the same modes. Ordinary Windows capacity CPU changes stayed withi
 identical-run variation. Physical device timing and the original Windows CPU goals remain open.
 [Workloads, copy counts and both roles' costs](architecture/requirements/STATIC-SEPARATE-BLOCK2-20261204.md)
 
+Skipping the selected block's staging copy yielded a 0.95 µs saving per 4 KiB
+read in an isolated Linux test. Across 1,130,400 complete Windows reads, both
+4 KiB server CPU changes stayed within identical-launch variation. The release
+keeps its staged encoder. [Whole-read Windows comparison](architecture/requirements/WINDOWS-DIRECT-RANGE-APP-20261204.json.gz)
+
 The matched Windows comparison with the original server and stock libcoap
 puts Coaptic ahead of C in all four capacity throughput cells. It still
 uses 8.7% more CPU per unprotected 4 KiB read than C at capacity. All

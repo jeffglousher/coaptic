@@ -67,6 +67,16 @@ The earlier 64 B OSCORE capacity cell favored C in three of four rounds. A furth
 
 An additional trial passed a matching static slice directly to the encoder and removed the selected block's staging copy. A release App suite passed 339 tests, including slot identity and range bounds. At 4 KiB and 32 KiB, the isolated savings were 0.95 and 4.03 µs/read, against 0.59 and 0.81 µs of identical-run variation. At 128 KiB and 512 KiB the timing changes stayed within variation. The trial remains outside production. [Direct-range proof and isolated costs](NATIVE-LINUX-STATIC-DIRECT-RANGE-20261204.json.gz)
 
+A full Windows App comparison then tested the same direct-range patch on
+`9032e30` in six balanced orders per workload. At 4 KiB capacity the unprotected
+server saved 1.58 µs/read and the established OSCORE server used 1.06 µs/read
+more. Identical launches differed by 2.11 µs/read in both cells. The server cycle
+and throughput differences also lay within that variation. The unprotected p99
+was 19.42 µs lower at the paired median, with three of six orders below both
+baseline launches. The 72 windows, including the 64 B controls, verified
+1,130,400 reads and 3,859,200 datagrams per direction. The release retains its
+existing staging path. [Windows complete-read measurements and wire checks](WINDOWS-DIRECT-RANGE-APP-20261204.json.gz)
+
 Outlining Observe supersession cut the native Linux poll function from 50,673 to 44,411 bytes. Whole-executable text fell by only 528 bytes, and the two local frame reservations on the due-Observe path increased by 4,616 bytes in total. The release keeps the existing layout. These are compiled sizes. [Matched ELF and frame evidence](NATIVE-LINUX-COLD-OUTLINE-20261204.json.gz)
 
 ## ESP32-S3 compiled footprint
