@@ -50,6 +50,19 @@ combined server trailed both identical controls in five of six rounds.
 Keep the existing production timer order.
 [Isolated and combined deadline results](architecture/requirements/QBLOCK1-DUE-PROGRESS-20261204.md)
 
+Keeping the deadline refresh in place and selecting the paced Q-Block1 Call
+once saved 6–31 ns per idle native Linux async progress pass across 0–96
+configured Calls. All 146,880 active uploads preserved the expected wire
+output and equal-deadline ordering. At 32 Calls the paired whole-process CPU
+cost, including setup and validation, rose by 309 ns against 177 ns of
+identical-launch variation. Isolated active progress times lay within
+variation at that width. [Active uploads, idle passes and layouts](architecture/requirements/NATIVE-LINUX-QBLOCK1-SELECT-ONCE-20261204.json.gz)
+
+A longer repeat used the same two executables for 442,368 verified uploads.
+At 32 Calls, whole-process CPU was 50 ns lower per upload against 152 ns of
+identical-launch variation. At four Calls it was 181 ns lower against 113 ns
+of variation. [Balanced active-upload repeat](architecture/requirements/NATIVE-LINUX-QBLOCK1-SELECT-ONCE-ACTIVE-REPEAT-20261204.json.gz)
+
 An interrupted ACK or Reset for a discarded response now preserves a client's
 unread reply or live observation. Protected response processing reuses the
 exchange match made on the outer token, endpoint and Message ID. Linux
