@@ -2900,7 +2900,9 @@ where
         )?;
     }
     refresh_progress_deadlines(engine, io);
-    client::pace_qblock1(engine, io, inbox, lives, ids, oscore, now_ms)?;
+    if let Some(upload) = lives.take_paced_upload(now_ms) {
+        client::pace_qblock1(engine, io, inbox, lives, ids, oscore, now_ms, upload)?;
+    }
     if let Some(error) = recv_error {
         return Err(error.into());
     }

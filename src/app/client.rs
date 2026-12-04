@@ -876,6 +876,19 @@ pub(crate) struct ClientLives<const CALLS: usize, K: OwnedToken = Token> {
 }
 
 impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
+    /// Take the oldest due upload opportunity. Ingress has already had a chance
+    /// to disarm or rearm it. A late poll spends at most one opportunity.
+    pub(super) fn take_paced_upload(&mut self, now_ms: u64) -> Option<BlockKey<K>> {
+        let live = self
+            .rows
+            .iter_mut()
+            .flatten()
+            .filter(|live| live.q_pace_ms != 0 && live.q_pace_ms <= now_ms)
+            .min_by_key(|live| live.q_pace_ms)?;
+        live.q_pace_ms = 0;
+        Some(BlockKey::new(live.call.token, live.call.peer).with_identity(live.request_tag))
+    }
+
     pub(super) fn usage(&self) -> (usize, usize) {
         self.rows
             .iter()
@@ -5257,9 +5270,6 @@ fn arm_q_pacing<Mem: Storage + BodySlots>(
     };
 }
 
-/// At most one due payload set per poll, oldest deadline first. Missed time does
-/// not accumulate send credit. Ingress runs first so valid Continue/recovery can
-/// disarm or rearm this opportunity before selection.
 #[allow(clippy::too_many_arguments)]
 #[coaptic_io::dual_io(pace_qblock1_io_async, bound(crate::app::async_server::ProtocolIo), calls(continue_block1_tx => continue_block1_tx_async))]
 pub(crate) fn pace_qblock1<Mem, T, const CALLS: usize, const REQUESTS: usize>(
@@ -5270,25 +5280,13 @@ pub(crate) fn pace_qblock1<Mem, T, const CALLS: usize, const REQUESTS: usize>(
     ids: &mut AppIds,
     oscore: &mut super::oscore::Field<REQUESTS, Mem::Token>,
     now_ms: u64,
+    key: BlockKey<Mem::Token>,
 ) -> Result<(), Error<T::Error>>
 where
     Mem: Storage + DatagramSlots + PendingCons + Exchanges + BodySlots + ObserveSlots,
     T: DatagramIo,
 {
-    let Some(live) = lives
-        .rows
-        .iter_mut()
-        .flatten()
-        .filter(|live| live.q_pace_ms != 0 && live.q_pace_ms <= now_ms)
-        .min_by_key(|live| live.q_pace_ms)
-    else {
-        return Ok(());
-    };
-    // Clear before attempting: every success rearms from now, every failure
-    // retires the Call without changing the uncertainty of remote effects.
-    live.q_pace_ms = 0;
-    let call = live.call;
-    let key = BlockKey::new(call.token, call.peer).with_identity(live.request_tag);
+    let call = Call::new(key.token(), key.endpoint());
     let Some((body, _)) = upload_body(engine, || key) else {
         return Ok(());
     };
