@@ -7,6 +7,14 @@ This is the current status and work order. Detailed results live in linked
 
 ## Current position
 
+The Windows registered-I/O completion-port prototype used 51.3–60.0% of
+original server CPU at capacity and 53.0–65.4% at 800 reads/s. Packing the
+receive addresses then reduced registered memory from 32 to 28 KiB with all
+16 receives posted. On allocated
+Linux HostControl, switching the same unprotected server from Mio to blocking
+receive saved 11.8% CPU per read. One protected latency pair exceeded both
+limits. [Windows comparison](architecture/requirements/WINDOWS-RIO-APP-20261204.md#registered-io-completion-notifications) · [Linux comparison](architecture/requirements/LINUX-SMALLDEVICE-CPU-20261204.md#scheduling-comparison-on-allocated-hostcontrol)
+
 Observe deregistration now has a wire test for two 32-byte tokens that differ
 only in their final byte. After deregistration, only the second token receives
 the next notification. On Windows, two trials reduced the public progress
