@@ -43,6 +43,13 @@ setup from 24.16 to 0.99 µs with 4 KiB body slots and from 466.95 to
 77.69 µs with 128 KiB slots. Both builds requested the same heap budget.
 [Construction, teardown and allocation evidence](architecture/requirements/ALLOCATED-POOL-SETUP-20261204.md)
 
+Empty ACK handling reuses the exchange slot found during routing. Across
+1,179,648 synchronous in-memory Windows polls, elapsed time fell by 8.81 ns
+with four TX slots and 153.60 ns with 128 sparsely occupied slots. Median
+differences between identical launches were 3.08 and 7.32 ns. The release
+probe gained 288 bytes of code. This measurement covers a server ACK with
+no client exchange. [Source identities and all timed windows](architecture/requirements/ACK-EXCHANGE-LOOKUP-20261204.json.gz)
+
 Reusing option metadata during OSCORE encoding saved 19–30 ns per protection
 call in an isolated native Linux trial. On Windows, small unprotected p50
 increased in two six-order capacity cohorts. The experiment stays out of the
