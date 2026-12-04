@@ -1,0 +1,34 @@
+# Windows read capacity and CPU target
+
+Coaptic completed more verified reads per second than stock libcoap in all four capacity workloads. For unprotected 4 KiB bodies, Coaptic completed 9,291 reads/s against C's 8,512 while using 8.7% more server CPU and 8.3% more server cycles per read. Both costs were higher in all four rounds. At capacity, Coaptic still uses 91.7–97.1% of the original server's CPU per read. The target is 50%. The paced measurements leave that target open as well.
+
+The four arms were the static Block2 server released in #841, previous Coaptic at `23e5084`, original Coaptic at `b8f44fa`, and stock libcoap. Each used the same verifier, security mode and response exchange. The 128 profiler-off windows completed 1,158,400 verified reads, with 4,198,400 datagrams in each direction, 33 missed pacing periods and zero dropped starts. For a 64 B response, each peer sends two datagrams. For a 4 KiB response each sends eight. [Per-window server and client measurements, wire checks and binary identities](WINDOWS-READ-TARGET-20261204.json.gz)
+
+## Reading the comparison
+
+The first two numeric columns show the Coaptic and C endpoint medians from four matched rounds. Throughput counts whole verified bodies per second. CPU is user plus kernel microseconds charged to the server per complete read. At 800/s, both servers met the offered load. The last column is the median of the four within-round Coaptic/original CPU ratios. A value of 50% or less would meet the historical target. The half-original column expresses the budget in microseconds. Ratios of separately rounded medians can differ from the paired ratios.
+
+| Body, security and load | Reads/s Coaptic / C | Server CPU µs Coaptic / C | Paired CPU vs C | Half original CPU µs | Coaptic CPU as % of original |
+|---|---:|---:|---:|---:|---:|
+| 64 B unprotected · capacity | 38,758 / 31,680 | 25.4 / 27.0 | -4.8% | 13.8 | 91.7% |
+| 4 KiB unprotected · capacity | 9,291 / 8,512 | 106.6 / 98.2 | +8.7% | 54.9 | 97.1% |
+| 64 B OSCORE · capacity | 36,273 / 15,953 | 27.0 / 57.3 | -52.7% | 14.6 | 92.2% |
+| 4 KiB OSCORE · capacity | 8,299 / 3,726 | 117.2 / 240.7 | -50.4% | 63.3 | 91.8% |
+| 64 B unprotected · 800/s | 800 / 800 | 48.8 / 48.8 | -0.9% | 29.3 | 89.6% |
+| 4 KiB unprotected · 800/s | 800 / 800 | 113.9 / 146.5 | -8.3% | 107.4 | 53.3% |
+| 64 B OSCORE · 800/s | 800 / 800 | 87.9 / 91.1 | -9.4% | 22.8 | 207.8% |
+| 4 KiB OSCORE · 800/s | 800 / 800 | 192.1 / 286.5 | -30.3% | 87.9 | 119.5% |
+
+Windows charges process CPU in coarse intervals. At 800/s one unprotected 64 B Coaptic window registered zero charged CPU and 211,191 server cycles per read. The four unprotected 4 KiB paced CPU ratios were 27%, 169%, 58% and 49% of original, while cycles fell in every round with a paired median reduction of 10.6%. In the 64 B OSCORE paced cell, charged CPU increased by 107.8% and cycles fell by 4.6%. The table preserves those readings. Longer paced windows are needed to qualify the charged-CPU target. [Isolated static change and six-order repeats](STATIC-SEPARATE-WINDOWS-20261204.md)
+
+## Unprotected 4 KiB capacity under closer measurement
+
+A second experiment bracketed worker-state and stack sampling with uninstrumented windows on the same frozen Windows binaries. Across 48 windows, the client verified 355,200 reads. Observer-off median server CPU was 101.35 µs/read for Coaptic and 95.02 for C. Pairing the two servers within each bracket put C 3.70 µs lower in total at the median, with C higher in three of eight brackets. The separate median differences were 13.20 µs less kernel CPU and 6.33 µs more user CPU for C. The kernel difference varied from about 5 µs in the stack-sampling brackets to 20 µs in the worker-state brackets. The same client used 101.35 µs/read with Coaptic and 116.13 with C across the observer-off windows.
+
+Both servers received two datagrams and sent two datagrams per block. An independent wire driver verified another 8,192 reads and timed the four block exchanges. Median within-round request-to-response differences favored C by 0.45–0.90 µs across the four block positions. C was slower at all four positions in one round. Empty-ACK-to-response median differences were at most 0.05 µs. These wall times include client scheduling and loopback delivery. The cost of individual kernel operations remains unresolved. [Windows CPU brackets and individual block timings](WINDOWS-READ-TARGET-20261204.json.gz)
+
+### Socket operations per verified read
+
+Thirty-six additional windows completed 266,400 unprotected 4 KiB reads across the frozen executables and builds with diagnostic counters disabled or enabled. Both servers sent eight datagrams and received eight successfully per read. Coaptic also made 4.23 unsuccessful receive calls per read while checking socket readiness. The C server called `select` eight times, received a ready result each time and recorded zero unsuccessful receives. Neither server had a send return WouldBlock.
+
+Coaptic's Windows I/O driver submitted 7.85 readiness requests, cancelled 0.25 and collected 7.85 completions per read. It entered the completion-port wait 8.10 times, including nonblocking polls. Both diagnostic sockets reported 65,536-byte receive and send buffers. Enabling counters added 4,458 paired median server cycles/read for Rust and moved C by −295. The extra receive attempts identify work to investigate. Their CPU duration remains unmeasured, and the Rust adapter relies on a WouldBlock result to clear stale readiness. [Socket counts, effective options, wire checks and counter overhead](WINDOWS-READ-TARGET-20261204.json.gz)
