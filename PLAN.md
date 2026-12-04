@@ -7,6 +7,13 @@ This is the current status and work order. Detailed results live in linked
 
 ## Current position
 
+Fixed and allocated Apps now track elapsed time from the first accepted CON.
+A late progress pass stops retrying after 45 seconds. The maximum-jitter
+schedule still sends its fourth retry at 45 seconds and waits until 93 seconds
+for its ACK. Both storage backends passed the delayed-clock regressions.
+The Windows fixed test App kept its size and its async progress future grew
+by 48 bytes. [Public retry and ownership checks](tests/retransmit_span.rs)
+
 Retaining Echo once saves 40 bytes per configured Call on native Linux and
 ESP32-S3, or 1,280 bytes at 32 Calls. In the final native Linux comparison
 the paced protected 4 KiB client used 1.90 µs more scheduled CPU per read
@@ -28,7 +35,9 @@ The matched Windows comparison with the original server and stock libcoap
 puts Coaptic ahead of C in all four capacity throughput cells. It still
 uses 8.7% more CPU per unprotected 4 KiB read than C at capacity. All
 four capacity ratios are 91.7–97.1% of original against the 50% target.
-The four paced CPU ratios are sensitive to timer resolution.
+At 800 reads/s the longer 64 B windows measured 116.3% of original CPU
+unprotected and 89.5% with OSCORE. Each mode used about 4–5% fewer
+server cycles. The short 4 KiB paced readings remain sensitive to timer resolution.
 [Windows read capacity, server CPU and target budgets](architecture/requirements/WINDOWS-READ-TARGET-20261204.md)
 
 Refreshing upload deadlines only when an upload was due saved 171 ns per
@@ -37,6 +46,11 @@ it also cost 163 protected 4 KiB reads/s on Windows at capacity. The
 combined server trailed both identical controls in five of six rounds.
 Keep the existing production timer order.
 [Isolated and combined deadline results](architecture/requirements/QBLOCK1-DUE-PROGRESS-20261204.md)
+
+An interrupted ACK or Reset for a discarded response now preserves a client's
+unread reply or live observation. Protected response processing reuses the
+exchange match made on the outer token, endpoint and Message ID. Linux
+regressions covered cancellation and transport failure during both control sends.
 
 Bulk initialization of allocated byte buffers reduced native Linux storage
 setup from 24.16 to 0.99 µs with 4 KiB body slots and from 466.95 to

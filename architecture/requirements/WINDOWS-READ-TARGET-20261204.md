@@ -1,6 +1,6 @@
 # Windows read capacity and CPU target
 
-Coaptic completed more verified reads per second than stock libcoap in all four capacity workloads. For unprotected 4 KiB bodies, Coaptic completed 9,291 reads/s against C's 8,512 while using 8.7% more server CPU and 8.3% more server cycles per read. Both costs were higher in all four rounds. At capacity, Coaptic still uses 91.7–97.1% of the original server's CPU per read. The target is 50%. The paced measurements leave that target open as well.
+Coaptic completed more verified reads per second than stock libcoap in all four capacity workloads. For unprotected 4 KiB bodies, Coaptic completed 9,291 reads/s against C's 8,512 while using 8.7% more server CPU and 8.3% more server cycles per read. Both costs were higher in all four rounds. At capacity, Coaptic still uses 91.7–97.1% of the original server's CPU per read. The target is 50%. Longer 64 B windows at 800/s also missed the target in both security modes.
 
 The four arms were the static Block2 server released in #841, previous Coaptic at `23e5084`, original Coaptic at `b8f44fa`, and stock libcoap. Each used the same verifier, security mode and response exchange. The 128 profiler-off windows completed 1,158,400 verified reads, with 4,198,400 datagrams in each direction, 33 missed pacing periods and zero dropped starts. For a 64 B response, each peer sends two datagrams. For a 4 KiB response each sends eight. [Per-window server and client measurements, wire checks and binary identities](WINDOWS-READ-TARGET-20261204.json.gz)
 
@@ -19,7 +19,24 @@ The first two numeric columns show the Coaptic and C endpoint medians from four 
 | 64 B OSCORE · 800/s | 800 / 800 | 87.9 / 91.1 | -9.4% | 22.8 | 207.8% |
 | 4 KiB OSCORE · 800/s | 800 / 800 | 192.1 / 286.5 | -30.3% | 87.9 | 119.5% |
 
-Windows charges process CPU in coarse intervals. At 800/s one unprotected 64 B Coaptic window registered zero charged CPU and 211,191 server cycles per read. The four unprotected 4 KiB paced CPU ratios were 27%, 169%, 58% and 49% of original, while cycles fell in every round with a paired median reduction of 10.6%. In the 64 B OSCORE paced cell, charged CPU increased by 107.8% and cycles fell by 4.6%. The table preserves those readings. Longer paced windows are needed to qualify the charged-CPU target. [Isolated static change and six-order repeats](STATIC-SEPARATE-WINDOWS-20261204.md)
+Windows charges process CPU in coarse intervals. At 800/s one unprotected 64 B Coaptic window registered zero charged CPU and 211,191 server cycles per read. The four unprotected 4 KiB paced CPU ratios were 27%, 169%, 58% and 49% of original, while cycles fell in every round with a paired median reduction of 10.6%. In the 64 B OSCORE paced cell, charged CPU increased by 107.8% and cycles fell by 4.6%. The table preserves those readings. Longer windows for 64 B follow below. The 4 KiB paced CPU ratios still require a longer run. [Isolated static change and six-order repeats](STATIC-SEPARATE-WINDOWS-20261204.md)
+
+## Small reads at 800/s over longer windows
+
+Each window lasted 34 seconds and verified 27,200 separate confirmable reads, with 32 warmups. The same original Coaptic server ran twice per round. The candidate was the frozen static Block2 release. All six possible orders ran for each security mode. The 36 windows verified 979,200 reads with 1,958,400 measured datagrams in each direction, 153 late pacing periods and zero dropped starts. The first unprotected trio was repeated in full to exclude a possible compiler overlap. Each accepted process stayed below the fixture's outbound datagram ceiling. [Counters, binary identities, ordering and pre/post wire checks](WINDOWS-64-PACED-LONG-20261204.json.gz)
+
+| 64 B at 800/s | Original / released / identical original, server µs/read | Half original, µs/read | Released / original CPU | Released / original cycles | Rounds at or below 50% CPU |
+|---|---:|---:|---:|---:|---:|
+| Unprotected | 79.56 / 90.19 / 74.68 | 39.78 | 116.27% | 95.35% | 0/6 |
+| Established OSCORE | 84.44 / 83.58 / 89.04 | 42.22 | 89.50% | 95.77% | 1/6 |
+
+The three server times are medians across launches of each arm. The ratios pair the released and original servers within each round. Lower is better for both CPU and cycles. Using the mean of the two original launches as the denominator gives 122.47% of original CPU unprotected and 91.98% with OSCORE. The two identical launches themselves differed by 32.47% and 9.33% of their mean, respectively. The corresponding cycle spreads were 0.52% and 0.55%. Longer windows reduced a single Windows accounting tick to 0.574 µs/read. They show a roughly 4–5% cycle reduction and a substantial remaining CPU gap to the 50% target in both cells.
+
+## How long the reported read rates can run
+
+Each capacity window measures a fresh process over a finite number of reads. In a separate logical-clock test, a public App completed a GET and immediately received a valid piggybacked 2.05 response for each operation. It finished 65,536 requests and then returned `IdentityError::MessageIdExhausted`. At 100 requests/s the first refusal came at 655.360 seconds and the next successful GET at 902.350 seconds. At 800/s those times were 81.920 and 328.918 seconds. One peer and four alternating peers produced identical results. This is a limit on sustained use of the shared allocator. The finite-window reads/s still measure the work completed inside each window. [Logical-clock observations and measured source](MESSAGE-ID-LIFETIME-20261204.json.gz)
+
+Coaptic uses one 16-bit Message ID sequence and waits a full exchange lifetime after its last allocation before wrapping. RFC 7252 requires a reuse interval for communication with the same endpoint and allows multiple counters. The protocol therefore permits implementations that sustain more exchanges across independent peers. A replacement also has to preserve identity through delayed sends and retransmissions. [RFC 7252 §4.4](https://www.rfc-editor.org/rfc/rfc7252.html#section-4.4)
 
 ## Unprotected 4 KiB capacity under closer measurement
 

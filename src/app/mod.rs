@@ -207,7 +207,7 @@ use crate::storage::{
     BlockKey, BlockRole, BodySlots, DatagramIo, DatagramIoError, DatagramSlots, DedupEntry,
     DedupKey, DedupSlots, Endpoint, Engine, EngineBuilder, Exchanges, MemoryLayout, MemoryProfile,
     Metrics, Missing, ObserveInterest, ObserveKey, ObserveResource, ObserveSlots, OutgoingBlock,
-    PendingCons, Present, QBlockRecover, Retransmit, SlotError, SlotId, Storage,
+    PendingCon, PendingCons, Present, QBlockRecover, Retransmit, SlotError, SlotId, Storage,
 };
 
 /// RFC 7252 default Max-Age when a registration or notify omits it.
@@ -2158,8 +2158,9 @@ where
     /// using the request Message ID. Empty RST matching a client outstanding
     /// request forgets the exchange. Empty ACK then silence, and lost NON,
     /// expire after RFC 7252 §4.8.2 `EXCHANGE_LIFETIME` / `NON_LIFETIME`.
-    /// `now_ms` is the caller monotonic clock. Production CON jitter comes
-    /// from the configured [`RandomSource`]; retransmits retain that schedule.
+    /// `now_ms` is the caller's monotonic clock sample. This synchronous pass
+    /// uses that sample to check the transmit span before scheduling a retry.
+    /// Production CON jitter comes from the configured [`RandomSource`].
     /// Receive errors, including refusal of oversized datagrams, still allow
     /// this bounded progress pass. If later dispatch or progress fails, that
     /// error takes precedence; otherwise the receive error is returned. An
@@ -2775,21 +2776,7 @@ where
                 replacement_error = replacement.err();
             }
             Retransmit::GiveUp(pending) => {
-                client::fail_pending_client(
-                    engine,
-                    inbox,
-                    lives,
-                    oscore,
-                    pending,
-                    CallFailure::TimedOut,
-                );
-                if let Some(interest) =
-                    engine.reject_observe_notify(pending.message_id(), pending.endpoint())
-                {
-                    release_observe_response_body(engine, interest);
-                }
-                control_q_observe(engine, pending.endpoint(), pending.message_id(), false)?;
-                engine.release_tx(pending.tx_slot())?;
+                finish_retransmit(engine, inbox, lives, oscore, pending, CallFailure::TimedOut)?;
             }
         }
     }
@@ -2910,6 +2897,23 @@ where
         return Err(error);
     }
     Ok(())
+}
+
+fn finish_retransmit<S: AppStorage, const C: usize, const R: usize>(
+    engine: &mut Engine<S>,
+    inbox: &mut client::ClientInbox<C, S::Token>,
+    lives: &mut client::ClientLives<C, S::Token>,
+    oscore: &mut oscore::Field<R, S::Token>,
+    pending: PendingCon,
+    failure: CallFailure,
+) -> Result<(), SlotError> {
+    client::fail_pending_client(engine, inbox, lives, oscore, pending, failure);
+    if let Some(interest) = engine.reject_observe_notify(pending.message_id(), pending.endpoint()) {
+        release_observe_response_body(engine, interest);
+    }
+    let observe = control_q_observe(engine, pending.endpoint(), pending.message_id(), false);
+    let released = engine.release_tx(pending.tx_slot());
+    observe.and(released)
 }
 
 // Only an exact retained CON packet can advance a Q Observe representation.
@@ -3670,22 +3674,21 @@ where
         .by_ref()
         .take_while(|option| option.number() <= crate::message::OptionNumber::OSCORE)
         .any(|option| option.number() == crate::message::OptionNumber::OSCORE);
-    if oscore::is_active(oscore)
-        && has_oscore
-        && !parsed.code().is_request()
-        && !client::has_response_target(engine, &parsed, peer)
-    {
-        // RFC 7252 sections 4.2 and 5.3.2: a canceled/unmatched separate CON
-        // response must be rejected at the message layer. Silently dropping it
-        // strands the sender's NSTART budget until retransmission expiry.
-        let outcome = if parsed.ty() == Type::Confirmable {
-            send_empty_rst(engine, io, peer, parsed.message_id())
-        } else {
-            Ok(())
+    let outer_target = if oscore::is_active(oscore) && has_oscore && !parsed.code().is_request() {
+        let Some(target) = client::response_target(engine, &parsed, peer) else {
+            // An unmatched separate CON needs a reset so the sender can release NSTART.
+            let outcome = if parsed.ty() == Type::Confirmable {
+                send_empty_rst(engine, io, peer, parsed.message_id())
+            } else {
+                Ok(())
+            };
+            let _ = engine.release_rx(rx);
+            return outcome;
         };
-        let _ = engine.release_rx(rx);
-        return outcome;
-    }
+        Some(target)
+    } else {
+        None
+    };
 
     // RFC 9177 §4.1: Block and Q-Block on the Outer side are 4.02 before
     // the ciphertext is treated as a body. Inner options are still sealed.
@@ -3779,6 +3782,19 @@ where
     };
 
     if !parsed.code().is_request() {
+        // Opening a response preserves its type, MID and token. Dispatch still
+        // holds the engine and has not changed its exchange or Observe rows.
+        let target = outer_target.or_else(|| client::response_target(engine, &parsed, peer));
+        let matched = target.map(|target| {
+            client::MatchedResponse::new(
+                target,
+                &parsed,
+                lives,
+                peer,
+                now_ms,
+                oscore::is_active(oscore),
+            )
+        });
         let mut cache_ack = false;
         let outcome = client::complete_client(
             engine,
@@ -3793,6 +3809,7 @@ where
             now_ms,
             peer,
             &parsed,
+            matched,
             plaintext,
             rx,
             &mut cache_ack,
