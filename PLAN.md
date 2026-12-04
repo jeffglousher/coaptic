@@ -7,6 +7,11 @@ This is the current status and work order. Detailed results live in linked
 
 ## Current position
 
+The fixed Linux SmallDevice server at `1eb2095` used 91.3% of original
+CPU unprotected and 88.3% under OSCORE across 480,000 verified reads.
+Both security modes passed the paired and pooled latency limits.
+[SmallDevice workload and results](architecture/requirements/LINUX-SMALLDEVICE-CPU-20261204.md)
+
 Deferred Q-Block2 completion now reuses the outgoing body record found by the
 selection scan. The fixed-storage partial-send recovery test read 44 transfer
 records across its unprotected and OSCORE cases, down from 46. The Windows
@@ -67,6 +72,13 @@ original server CPU. At 800 reads/s the 64 B and 4 KiB medians were 62.0% and
 thirteen explicit capacity refusals. The public async adapter and physical-device targets remain open.
 [Full-App Windows RIO comparison](architecture/requirements/WINDOWS-RIO-APP-20261204.md)
 [Windows read capacity, server CPU and target budgets](architecture/requirements/WINDOWS-READ-TARGET-20261204.md)
+
+Passing the RIO receive descriptor directly to the App saved 1,504 inline bytes.
+Server CPU stayed within identical-run variation in all four capacity workloads.
+A separate trial skipping redundant endpoint writes on the shipped Tokio path
+increased protected server cycles at both sizes and was withheld.
+[Receive storage](architecture/requirements/WINDOWS-RIO-APP-20261204.md)
+and [core dispatch measurements](architecture/requirements/WINDOWS-READ-TARGET-20261204.md).
 
 Building each outgoing block key from the response's full token and routed
 endpoint reduced the Windows x64 separate-response future by 88, 160 and

@@ -121,3 +121,9 @@ At 64 B, RIO charged 11.39 µs/read to the server, versus 21.81 and 21.48 for th
 At 800 reads/s the small-read server CPU change was −19.53 µs/read, within 32.96 µs of variation between identical Tokio launches. At 4 KiB it was −91.55 µs/read against 48.83 µs of variation. RIO lowered p99 in every paced round at both sizes. All offered reads completed and 30 paced starts missed a period.
 
 RIO registered 8,192 bytes for two posted receives and one send. Both transports reported 65,536-byte socket buffers. The two posted receives bound how much ingress this fixture can accept while busy. Socket buffer settings alone do not establish equal burst capacity. A complete service comparison needs the App's idle deadline wake, retransmission, concurrent peers, protected reads and queue behavior. [Source identities, registered storage, wire checks and per-process measurements](WINDOWS-RIO-FLOOR-20261204.json.gz)
+
+## Skipping a repeated RX endpoint write
+
+A core trial against `ab75508` skipped the dispatch-time endpoint write when the occupied RX slot already contained the selected association. Initial UDP receipt still stored the physical endpoint. Resolution of a different managed association still wrote its routed endpoint. The original server, modified server and byte-identical original repeat used the same Tokio adapter, verifier, handler and pool sizes.
+
+Across six orders per workload the client completed all 1,130,400 reads and exchanged 3,859,200 datagrams in each direction. For unprotected 64 B and 4 KiB, paired server CPU changes were 0.00 and −1.06 µs/read against 0.33 and 1.06 µs/read between identical launches. For OSCORE they were 0.00 and +1.06 µs/read against 0.65 and 0.00 µs/read. Protected server cycles increased by 2,305 and 6,771 per read against 1,658 and 6,059 cycles of variation. The production dispatch keeps its existing endpoint writes. [Patch, fresh builds, both roles and wire checks](WINDOWS-RX-ROUTE-20261204.json.gz)

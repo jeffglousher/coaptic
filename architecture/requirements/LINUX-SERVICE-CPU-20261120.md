@@ -53,3 +53,9 @@ reports apply those limits through companion
 This is the declared 30-second C1 cohort for the accepted source.
 The older C1 partitions and ineligible historical cohort retain their
 own observations. Both #650 targets and the remaining matrix stay open.
+
+## December 4 comparison at `1eb2095`
+
+A new four-pair comparison used the same declared 16 KiB fixed Service workload, original `b8f44fa`, current `1eb2095` and a frozen original-built client. It ran on a four-vCPU Xeon 6975P-C Linux worker with 100 Hz process accounting. All 24,000 measured reads and 320 warmups completed. The client exchanged 384,000 measured datagrams each way, achieved 50.0322–50.0328 reads/s in every window, and missed zero pacing periods. The least server charge was 26 ticks. [Workflow run](https://github.com/jeffglousher/coaptic-validation/actions/runs/47311283886)
+
+In the unprotected comparison, zero-based pairs 0 and 3 exceeded the +10 µs p99 allowance by recording p99 increases of 141.59 and 40.39 µs. Pooled unprotected p99 increased by 7.79 µs and passed. OSCORE pairs 0, 1 and 3 exceeded the +2 µs median allowance. Pooled OSCORE median and p99 increased by 7.15 and 36.92 µs. Both server CPU ratios are withheld under the original latency rules. The receipt retains both roles' raw CPU measurements, paired and pooled latency checks, binary identities and the hardware profile. [Numeric receipt](LINUX-SERVICE-CPU-20261204.json.gz)

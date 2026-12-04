@@ -6,6 +6,19 @@ successfully verified complete operation by at least 50%. An eligible host
 control, a core probe or one favorable payload cannot complete the representative
 target. EDHOC establishment is a separate workload.
 
+At `1eb2095`, the Linux fixed SmallDevice server used 91.3% of original
+server CPU unprotected and 88.3% with established OSCORE. The original and
+current servers each completed 120,000 verified 32-byte reads per mode at
+1,000 starts/s. All four paired latency guards and the pooled guard passed
+in each mode. In the fixed Service workload, two unprotected and three OSCORE
+pairs exceeded latency limits. Both Service CPU ratios are withheld.
+[Fixed Service latency results](LINUX-SERVICE-CPU-20261120.md#december-4-comparison-at-1eb2095) · [Linux SmallDevice read costs](LINUX-SMALLDEVICE-CPU-20261204.md)
+
+Fresh Windows EDHOC establishment at `ab75508` used 656 µs of responder CPU
+and 763 µs of initiator CPU per session at the window medians. Both roles
+checked the peer and exported context for every session.
+[Establishment scope, controls and role costs](WINDOWS-EDHOC-ROLE-20261204.md)
+
 The [December 4 Windows comparison](WINDOWS-READ-TARGET-20261204.md)
 reports eight ordinary-read cells using the original Coaptic server,
 the released static Block2 server and stock libcoap. Coaptic led C in
