@@ -51,6 +51,9 @@ and 88.68 µs/read at unprotected 64 B and 4 KiB capacity, above the respective
 Blocking Winsock lowered the same fixed responder's CPU to 16.28 and
 65.46 µs/read. Client CPU rose in every capacity round and throughput
 fell at both sizes.
+In a fixed unprotected responder, Registered I/O lowered capacity server CPU to
+11.39 and 49.62 µs/read. Combined CPU also fell, while throughput fell and p99
+rose. Full-App and concurrent-peer comparisons are required to judge the adapter.
 [Windows read capacity, server CPU and target budgets](architecture/requirements/WINDOWS-READ-TARGET-20261204.md)
 
 Building each outgoing block key from the response's full token and routed
