@@ -763,25 +763,43 @@ enum RetainedRequest {
     Plain {
         path: Path<'static>,
         queries: RetainedQueries,
+        echo: Option<crate::message::Echo>,
     },
-    Identity(ObserveRequest),
+    Identity {
+        request: ObserveRequest,
+        has_echo: bool,
+    },
 }
 
 impl RetainedRequest {
     fn identity(&self) -> Option<&ObserveRequest> {
         match self {
             Self::Plain { .. } => None,
-            Self::Identity(identity) => Some(identity),
+            Self::Identity { request, .. } => Some(request),
         }
     }
 
     fn uri(&self) -> RequestUri<'_> {
         match self {
-            Self::Plain { path, queries } => RequestUri::Plain {
+            Self::Plain { path, queries, .. } => RequestUri::Plain {
                 path: path.segments(),
                 queries,
             },
-            Self::Identity(identity) => RequestUri::Encoded(identity),
+            Self::Identity { request, .. } => RequestUri::Encoded(request),
+        }
+    }
+
+    fn echo(&self) -> Option<&[u8]> {
+        match self {
+            Self::Plain { echo, .. } => echo.as_ref().map(crate::message::Echo::as_slice),
+            Self::Identity {
+                request,
+                has_echo: true,
+            } => request
+                .options()
+                .find(|option| option.number() == crate::message::OptionNumber::ECHO)
+                .map(Opt::value),
+            Self::Identity { .. } => None,
         }
     }
 }
@@ -836,7 +854,6 @@ struct LiveCall<K: OwnedToken = Token> {
     code: Code,
     ty: Type,
     content_format: Option<ContentFormat>,
-    echo: Option<crate::message::Echo>,
     no_response: Option<crate::message::NoResponse>,
     observe: OutgoingObserve,
     observed: Option<(u32, u64)>,
@@ -2123,7 +2140,7 @@ where
             payload: self.payload,
             custom_options: self.custom_options,
             content_format: self.content_format,
-            echo: self.echo,
+            echo: self.echo.as_ref().map(crate::message::Echo::as_slice),
             no_response: self.no_response,
             accept: self.accept,
             request_tag: self.request_tag,
@@ -2312,10 +2329,16 @@ where
         let live = LiveCall {
             call,
             request: match request_identity {
-                Some(identity) => RetainedRequest::Identity(identity),
+                Some(request) => RetainedRequest::Identity {
+                    request,
+                    // Only the typed builder can add Echo; custom options
+                    // cannot use its option number.
+                    has_echo: self.echo.is_some(),
+                },
                 None => RetainedRequest::Plain {
                     path,
                     queries: retained_queries,
+                    echo: self.echo,
                 },
             },
             accept: self.accept,
@@ -2326,7 +2349,6 @@ where
             code: self.code,
             ty: self.ty,
             content_format: self.content_format,
-            echo: self.echo,
             no_response: self.no_response,
             observe,
             observed,
@@ -2408,7 +2430,7 @@ struct ClientSend<'a, K: OwnedToken = Token> {
     payload: &'a [u8],
     custom_options: &'a [Opt<'a>],
     content_format: Option<ContentFormat>,
-    echo: Option<crate::message::Echo>,
+    echo: Option<&'a [u8]>,
     no_response: Option<crate::message::NoResponse>,
     accept: Option<ContentFormat>,
     request_tag: BodyTag,
@@ -2476,8 +2498,8 @@ fn with_client_options<R>(
         if let Some(ref value) = no_response {
             push_opt(&mut opts, Opt::no_response(value))?;
         }
-        if let Some(echo) = spec.echo.as_ref() {
-            push_opt(&mut opts, Opt::echo(echo.as_slice()))?;
+        if let Some(echo) = spec.echo {
+            push_opt(&mut opts, Opt::echo(echo))?;
         }
         if let Some(tag) = spec.request_tag.as_slice() {
             push_opt(&mut opts, Opt::request_tag(tag))?;
@@ -3536,7 +3558,7 @@ mod async_request_tests {
         }
         let prepared = builder.prepare(0, None).unwrap();
         let (_, mut live) = prepared.live.expect("prepared Call");
-        assert!(matches!(live.request, RetainedRequest::Identity(_)));
+        assert!(matches!(live.request, RetainedRequest::Identity { .. }));
         assert!(live.request.uri().options().eq([
             Opt::uri_path("sensors"),
             Opt::uri_path("plaza"),
@@ -3687,7 +3709,10 @@ mod async_request_tests {
         let (_, mut plain) = prepared.live.expect("prepared plain request");
         drop(prepared);
 
-        assert!(matches!(canonical.request, RetainedRequest::Identity(_)));
+        assert!(matches!(
+            canonical.request,
+            RetainedRequest::Identity { .. }
+        ));
         assert!(matches!(plain.request, RetainedRequest::Plain { .. }));
         canonical.backoff_until_ms = 1000;
         plain.backoff_until_ms = 500;
@@ -3880,7 +3905,7 @@ impl<S: super::AppStorage, T: crate::storage::DatagramTransport, const C: usize,
             live.request.uri(),
             live.accept,
             live.content_format,
-            live.echo,
+            live.request.echo(),
             live.no_response,
             live.if_match.as_slice(),
             live.etag.as_slice(),
@@ -4198,7 +4223,7 @@ fn send_client_block1<Mem, T, const REQUESTS: usize>(
     payload: &[u8],
     request_tag: BodyTag,
     content_format: Option<ContentFormat>,
-    echo: Option<crate::message::Echo>,
+    echo: Option<&[u8]>,
     no_response: Option<crate::message::NoResponse>,
     if_match: Option<&[u8]>,
     etag: Option<&[u8]>,
@@ -4277,7 +4302,7 @@ fn stage_client_block1<Mem, T, const REQUESTS: usize>(
     payload: &[u8],
     request_tag: BodyTag,
     content_format: Option<ContentFormat>,
-    echo: Option<crate::message::Echo>,
+    echo: Option<&[u8]>,
     no_response: Option<crate::message::NoResponse>,
     if_match: Option<&[u8]>,
     etag: Option<&[u8]>,
@@ -5207,6 +5232,7 @@ where
     };
     let filled = (|| -> Result<(), EncodeError> {
         use crate::message::OptionNumber as N;
+        let mut plain_echo = None;
         if let Some(request) = retained_request {
             // Append stable options in packet order. Only the new selectors
             // and any ETag need insertion into that order.
@@ -5228,7 +5254,13 @@ where
             if row.if_none_match {
                 push_opt(&mut opts, Opt::if_none_match())?;
             }
-            if let RetainedRequest::Plain { path, queries } = &row.request {
+            if let RetainedRequest::Plain {
+                path,
+                queries,
+                echo,
+            } = &row.request
+            {
+                plain_echo = echo.as_ref();
                 for segment in path.segments() {
                     push_opt(&mut opts, Opt::uri_path(segment))?;
                 }
@@ -5250,7 +5282,7 @@ where
             push_opt(&mut opts, Opt::q_block2(encoded))?;
         }
         if let Some(row) = plain {
-            if let Some(echo) = row.echo.as_ref() {
+            if let Some(echo) = plain_echo {
                 push_opt(&mut opts, Opt::echo(echo.as_slice()))?;
             }
             if let Some(ref value) = no_response {
@@ -5308,7 +5340,7 @@ where
                 retained_request.expect("retained FETCH identity").payload(),
                 live.request_tag,
                 live.content_format,
-                live.echo,
+                live.request.echo(),
                 live.no_response,
                 live.if_match.as_slice(),
                 if q_block2.is_empty() && code != Code::GET {
@@ -5394,7 +5426,7 @@ where
             live.request.uri(),
             live.accept,
             live.content_format,
-            live.echo,
+            live.request.echo(),
             live.no_response,
             live.if_match.as_slice(),
             live.etag.as_slice(),
@@ -5624,7 +5656,7 @@ where
     let ty = live.map(|live| live.ty).unwrap_or(Type::Confirmable);
     let code = live.map(|live| live.code).unwrap_or(Code::PUT);
     let content_format = live.and_then(|live| live.content_format);
-    let echo = live.and_then(|live| live.echo);
+    let echo = live.and_then(|live| live.request.echo());
     let no_response = live.and_then(|live| live.no_response);
     let if_match = live.and_then(|live| live.if_match.as_slice());
     let etag = live.and_then(|live| live.etag.as_slice());
@@ -5727,7 +5759,7 @@ fn issue_block1<Mem, T, const REQUESTS: usize>(
     uri: RequestUri<'_>,
     accept: Option<ContentFormat>,
     content_format: Option<ContentFormat>,
-    echo: Option<crate::message::Echo>,
+    echo: Option<&[u8]>,
     no_response: Option<crate::message::NoResponse>,
     if_match: Option<&[u8]>,
     etag: Option<&[u8]>,
@@ -5779,7 +5811,7 @@ fn issue_q_block1_window<Mem, T, const REQUESTS: usize>(
     uri: RequestUri<'_>,
     accept: Option<ContentFormat>,
     content_format: Option<ContentFormat>,
-    echo: Option<crate::message::Echo>,
+    echo: Option<&[u8]>,
     no_response: Option<crate::message::NoResponse>,
     if_match: Option<&[u8]>,
     etag: Option<&[u8]>,
@@ -5849,7 +5881,7 @@ fn send_block1_issued<Mem, T, const REQUESTS: usize>(
     uri: RequestUri<'_>,
     accept: Option<ContentFormat>,
     content_format: Option<ContentFormat>,
-    echo: Option<crate::message::Echo>,
+    echo: Option<&[u8]>,
     no_response: Option<crate::message::NoResponse>,
     if_match: Option<&[u8]>,
     etag: Option<&[u8]>,
@@ -5910,7 +5942,7 @@ fn stage_block1_issued<Mem, T, const REQUESTS: usize>(
     uri: RequestUri<'_>,
     accept: Option<ContentFormat>,
     content_format: Option<ContentFormat>,
-    echo: Option<crate::message::Echo>,
+    echo: Option<&[u8]>,
     no_response: Option<crate::message::NoResponse>,
     if_match: Option<&[u8]>,
     etag: Option<&[u8]>,
@@ -6008,7 +6040,7 @@ fn encode_block1_request<Mem, E, const REQUESTS: usize>(
     uri: RequestUri<'_>,
     accept: Option<ContentFormat>,
     content_format: Option<ContentFormat>,
-    echo: Option<crate::message::Echo>,
+    echo: Option<&[u8]>,
     no_response: Option<crate::message::NoResponse>,
     if_match: Option<&[u8]>,
     etag: Option<&[u8]>,
@@ -6072,8 +6104,8 @@ where
         if let Some(ref value) = no_response {
             push_opt(&mut opts, Opt::no_response(value))?;
         }
-        if let Some(echo) = echo.as_ref() {
-            push_opt(&mut opts, Opt::echo(echo.as_slice()))?;
+        if let Some(echo) = echo {
+            push_opt(&mut opts, Opt::echo(echo))?;
         }
         if let Some(tag) = tag.as_slice() {
             push_opt(&mut opts, Opt::request_tag(tag))?;

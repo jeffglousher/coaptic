@@ -7,6 +7,13 @@ This is the current status and work order. Detailed results live in linked
 
 ## Current position
 
+Retaining Echo once saves 40 bytes per configured Call on native Linux and
+ESP32-S3, or 1,280 bytes at 32 Calls. In the final native Linux comparison
+the paced protected 4 KiB client used 1.90 µs more scheduled CPU per read
+against 1.52 µs of identical-launch variation. The final Windows protected
+4 KiB client p50 change was +0.30 µs against 1.40 µs of variation.
+[Call memory, transfer tests and matched client costs](architecture/requirements/CALL-ECHO-20261204.md)
+
 Separate Block2 reads can reference an immutable handler representation in
 the bounded body slot. At 128 KiB, the previous server copied 16 MiB into
 that slot during a single read. Six matched Linux UDP orders measured
@@ -737,8 +744,11 @@ for actual stop or transfer conditions.
 - [#650](https://github.com/jeffglousher/coaptic/issues/650) tracks the open CPU
   targets and the peer comparison. At unprotected 4 KiB capacity, C still uses
   less Windows server CPU per read. Coaptic recorded 4.23 additional
-  unsuccessful receives per read in the diagnostic run. Their share of the
-  CPU difference remains open. [Paired Windows measurements](architecture/requirements/WINDOWS-READ-TARGET-20261204.md)
+  unsuccessful receives per read in the diagnostic run. Eliminating them
+  with overlapped receives on a matched synchronous App reduced throughput
+  by 5.2–7.9% against two Mio launches. The four random jitter draws cost
+  about 0.094 µs/read. The original CPU gap remains open.
+  [Paired Windows measurements](architecture/requirements/WINDOWS-READ-TARGET-20261204.md)
 - [#647](https://github.com/jeffglousher/coaptic/issues/647): volatile plaintext and
   zeroization policy is future hardening research, not an established remote defect.
 - Runtime adapter development is complete for the preceding optimization batch.
