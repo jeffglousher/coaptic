@@ -3668,22 +3668,21 @@ where
         .by_ref()
         .take_while(|option| option.number() <= crate::message::OptionNumber::OSCORE)
         .any(|option| option.number() == crate::message::OptionNumber::OSCORE);
-    if oscore::is_active(oscore)
-        && has_oscore
-        && !parsed.code().is_request()
-        && !client::has_response_target(engine, &parsed, peer)
-    {
-        // RFC 7252 sections 4.2 and 5.3.2: a canceled/unmatched separate CON
-        // response must be rejected at the message layer. Silently dropping it
-        // strands the sender's NSTART budget until retransmission expiry.
-        let outcome = if parsed.ty() == Type::Confirmable {
-            send_empty_rst(engine, io, peer, parsed.message_id())
-        } else {
-            Ok(())
+    let outer_target = if oscore::is_active(oscore) && has_oscore && !parsed.code().is_request() {
+        let Some(target) = client::response_target(engine, &parsed, peer) else {
+            // An unmatched separate CON needs a reset so the sender can release NSTART.
+            let outcome = if parsed.ty() == Type::Confirmable {
+                send_empty_rst(engine, io, peer, parsed.message_id())
+            } else {
+                Ok(())
+            };
+            let _ = engine.release_rx(rx);
+            return outcome;
         };
-        let _ = engine.release_rx(rx);
-        return outcome;
-    }
+        Some(target)
+    } else {
+        None
+    };
 
     // RFC 9177 §4.1: Block and Q-Block on the Outer side are 4.02 before
     // the ciphertext is treated as a body. Inner options are still sealed.
@@ -3777,6 +3776,9 @@ where
     };
 
     if !parsed.code().is_request() {
+        // Opening a response preserves its type, MID and token. Dispatch still
+        // holds the engine and has not changed its exchange or Observe rows.
+        let target = outer_target.or_else(|| client::response_target(engine, &parsed, peer));
         let mut cache_ack = false;
         let outcome = client::complete_client(
             engine,
@@ -3791,6 +3793,7 @@ where
             now_ms,
             peer,
             &parsed,
+            target,
             plaintext,
             rx,
             &mut cache_ack,

@@ -2997,6 +2997,7 @@ mod async_request_tests {
             app.engine.set_rx_endpoint(rx, PEER).unwrap();
             {
                 let mut acknowledged = false;
+                let target = response_target(&app.engine, &parsed, PEER);
                 let future = complete_client_async(
                     &mut app.engine,
                     &mut app.io,
@@ -3010,6 +3011,7 @@ mod async_request_tests {
                     90,
                     PEER,
                     &parsed,
+                    target,
                     None,
                     rx,
                     &mut acknowledged,
@@ -3097,6 +3099,64 @@ mod async_request_tests {
     }
 
     #[test]
+    fn cancelling_an_unmatched_response_reset_preserves_the_unread_reply() {
+        let state = State::default();
+        state.ready.set(true);
+        let mut app = App::with_resources(crate::resources::SmallDevice::new())
+            .deterministic_for_tests()
+            .allow_unprotected()
+            .bind(AsyncOnly(&state))
+            .unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut timer = NeverTimer;
+        let call = {
+            let mut send = pin!(app.get("sensor").to(PEER).send_async(
+                90,
+                || Ok::<_, ()>(90),
+                &mut timer
+            ));
+            let Poll::Ready(Ok(call)) = send.as_mut().poll(&mut cx) else {
+                panic!("initial request must be accepted");
+            };
+            call
+        };
+        let key = ExchangeKey::new(call.token(), PEER);
+        let slot = app.engine.lookup_exchange(key).unwrap();
+        let mid = app.engine.exchange_entry(slot).unwrap().message_id();
+        let reply = Message::new(Type::Acknowledgement, Code::CONTENT, mid)
+            .with_token(call.token())
+            .with_payload(b"original");
+        let rx = app.engine.acquire_rx().unwrap();
+        app.engine.encode_rx(rx, &reply).unwrap();
+        app.engine.set_rx_endpoint(rx, PEER).unwrap();
+        let mut clock = || Ok::<_, ()>(90);
+        assert!(matches!(
+            pin!(app.progress_async(90, &mut clock, &mut timer, 1000))
+                .as_mut()
+                .poll(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(app.engine.lookup_exchange(key).is_none());
+
+        let late = Message::new(Type::Confirmable, Code::CONTENT, MessageId::new(71))
+            .with_token(call.token());
+        let rx = app.engine.acquire_rx().unwrap();
+        app.engine.encode_rx(rx, &late).unwrap();
+        app.engine.set_rx_endpoint(rx, PEER).unwrap();
+        {
+            let mut progress = pin!(app.progress_async(90, &mut clock, &mut timer, 1000));
+            assert!(progress.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(state.entered.get(), 2, "the reset is waiting for transport");
+        }
+        assert_eq!(
+            app.take_response(call).unwrap().unwrap().payload(),
+            b"original"
+        );
+        assert_eq!(app.engine.rx_occupied(), 0);
+        assert_eq!(app.engine.tx_occupied(), 0);
+    }
+
+    #[test]
     fn native_async_response_continuation_acceptance_keeps_completion() {
         let mut timer = NeverTimer;
         let state = State::default();
@@ -3128,6 +3188,7 @@ mod async_request_tests {
         app.engine.set_rx_endpoint(rx, PEER).unwrap();
         {
             let mut acknowledged = false;
+            let target = response_target(&app.engine, &parsed, PEER);
             let future = complete_client_async(
                 &mut app.engine,
                 &mut app.io,
@@ -3141,6 +3202,7 @@ mod async_request_tests {
                 90,
                 PEER,
                 &parsed,
+                target,
                 None,
                 rx,
                 &mut acknowledged,
@@ -4236,6 +4298,7 @@ pub(crate) fn complete_client<Mem, T, const CALLS: usize, const REQUESTS: usize>
     now_ms: u64,
     peer: Endpoint,
     parsed: &ParsedMessage<'_, Mem::Token>,
+    target: Option<ResponseTarget>,
     plaintext: Option<(&[u8], usize)>,
     rx: SlotId,
     acknowledged: &mut bool,
@@ -4250,9 +4313,11 @@ where
         + crate::storage::DedupSlots,
     T: DatagramIo,
 {
-    let via_exchange = matching_exchange(engine, parsed, peer);
-    let matched = via_exchange.is_some() || matching_observe(engine, parsed, peer);
-    let options = matched.then(|| ResponseOptions::read(parsed));
+    let exchange_mid = match target {
+        Some(ResponseTarget::Exchange(mid)) => Some(mid),
+        _ => None,
+    };
+    let options = target.map(|_| ResponseOptions::read(parsed));
     let overloaded = matches!(
         parsed.code(),
         Code::TOO_MANY_REQUESTS | Code::SERVICE_UNAVAILABLE
@@ -4280,8 +4345,8 @@ where
     // otherwise matching ACK. No inbox/body/Observe state may accept it.
     if options.unknown_critical {
         if parsed.ty() == Type::Acknowledgement
-            && let Some(entry) = via_exchange
-            && let Some(tx) = engine.take_pending_con(entry.message_id(), peer)
+            && let Some(mid) = exchange_mid
+            && let Some(tx) = engine.take_pending_con(mid, peer)
         {
             let _ = engine.release_tx(tx);
         }
@@ -4328,8 +4393,8 @@ where
     // notification with the same token cannot acknowledge a refreshed exchange.
     let stale = matches!(observation, ResponseObservation::Stale);
     if (!stale || parsed.ty() == Type::Acknowledgement)
-        && let Some(entry) = via_exchange
-        && let Some(tx) = engine.take_pending_con(entry.message_id(), peer)
+        && let Some(mid) = exchange_mid
+        && let Some(tx) = engine.take_pending_con(mid, peer)
     {
         let _ = engine.release_tx(tx);
     }
@@ -4337,7 +4402,7 @@ where
         let _ = engine.release_rx(rx);
         return Ok(());
     }
-    if via_exchange.is_none_or(|entry| entry.message_id() != parsed.message_id())
+    if exchange_mid != Some(parsed.message_id())
         && let Some(tx) = engine.take_pending_con(parsed.message_id(), peer)
     {
         let _ = engine.release_tx(tx);
@@ -4742,13 +4807,22 @@ fn store_block_reply<Mem: Storage + BodySlots + DatagramSlots>(
     Some((observe_age, received_at_ms))
 }
 
-/// Check unencrypted routing fields before touching protected response state.
-pub(super) fn has_response_target<Mem: Storage + Exchanges + ObserveSlots + PendingCons>(
+/// Protocol owner matched by the wire routing fields before applying a response.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ResponseTarget {
+    Exchange(MessageId),
+    Observe,
+}
+
+pub(super) fn response_target<Mem: Storage + Exchanges + ObserveSlots + PendingCons>(
     engine: &Engine<Mem>,
     parsed: &ParsedMessage<'_, Mem::Token>,
     peer: Endpoint,
-) -> bool {
-    matching_exchange(engine, parsed, peer).is_some() || matching_observe(engine, parsed, peer)
+) -> Option<ResponseTarget> {
+    if let Some(exchange) = matching_exchange(engine, parsed, peer) {
+        return Some(ResponseTarget::Exchange(exchange.message_id()));
+    }
+    matching_observe(engine, parsed, peer).then_some(ResponseTarget::Observe)
 }
 
 fn matching_observe<Mem: Storage + ObserveSlots>(
@@ -6479,7 +6553,7 @@ mod reservation_tests {
             )
             .unwrap();
             let parsed = crate::message::decode(&wire[..len]).unwrap();
-            assert!(!has_response_target(&engine, &parsed, entry.endpoint()));
+            assert_eq!(response_target(&engine, &parsed, entry.endpoint()), None);
         }
         engine.commit_pending_con(reserved, 40, 0).unwrap();
         let len = crate::message::encode(
@@ -6488,7 +6562,10 @@ mod reservation_tests {
         )
         .unwrap();
         let parsed = crate::message::decode(&wire[..len]).unwrap();
-        assert!(has_response_target(&engine, &parsed, entry.endpoint()));
+        assert_eq!(
+            response_target(&engine, &parsed, entry.endpoint()),
+            Some(ResponseTarget::Exchange(entry.message_id()))
+        );
     }
 
     #[test]
