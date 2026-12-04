@@ -7,6 +7,13 @@ This is the current status and work order. Detailed results live in linked
 
 ## Current position
 
+Retaining Echo once saves 40 bytes per configured Call on native Linux and
+ESP32-S3, or 1,280 bytes at 32 Calls. In the final native Linux comparison
+the paced protected 4 KiB client used 1.90 µs more scheduled CPU per read
+against 1.52 µs of identical-launch variation. The final Windows protected
+4 KiB client p50 change was +0.30 µs against 1.40 µs of variation.
+[Call memory, transfer tests and matched client costs](architecture/requirements/CALL-ECHO-20261204.md)
+
 Separate Block2 reads can reference an immutable handler representation in
 the bounded body slot. At 128 KiB, the previous server copied 16 MiB into
 that slot during a single read. Six matched Linux UDP orders measured
