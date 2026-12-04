@@ -113,6 +113,21 @@ An independent socket test also tried ordinary Winsock `sendto` after creating t
 
 Counting completions inside a separate build of the full App distinguished the send and receive costs. In eight fresh processes, all 32,768 sampled sends completed on the first dequeue. At one peer, just 7–22 of the first 4,096 receives per workload were already ready. At three peers and 64 B, 3,098 were ready immediately unprotected and 3,172 with OSCORE. At two peers and 4 KiB the counts were 2,991 and 3,290. The sample includes startup and warmup. Each run completed 2,400 measured reads. These counts identify which queues waited. They provide no duration for the waits or the protocol work. [Counter patch, checks and per-process counts](WINDOWS-RIO-THREE-PEERS-20261204.json.gz)
 
+## Arming the receive notification before dispatch
+
+The completion counts suggested that a single client could benefit if the server asked for its next receive notification while processing the current datagram. A trial called `RIONotify` after reposting the consumed slot when no notification was outstanding and the next slot had no retained completion. The normal receive wait retried a failed speculative registration. The send queue kept its existing completion path. Event and completion-port modes passed IPv4 and IPv6 timeout, burst, oversize recovery and teardown checks with the early registration both enabled and disabled. [Winsock notification semantics](https://learn.microsoft.com/en-us/windows/win32/api/mswsock/nc-mswsock-lpfn_rionotify) · [Source patch and functional output](WINDOWS-RIO-EARLY-RECEIVE-20261204.json.gz)
+
+The full App served 1,512,000 verified 64 B capacity reads across 72 windows, with 3,024,000 datagrams in each direction. One executable ran all three arms in each order. The early mode and two ordinary launches shared the completion-port adapter, 16 posted receives, 28 KiB of registration and 64 KiB socket buffers. Each pair below gives the median change from the two ordinary launches followed by the median difference between those identical launches. Positive CPU and p99 changes mean more time per read. [Window hashes, both roles, full wire checks and six orders](WINDOWS-RIO-EARLY-RECEIVE-20261204.json.gz)
+
+| Capacity workload | Server CPU change / spread (µs/read) | Server cycles change / spread | Throughput change / spread (reads/s) | p99 change / spread (µs) |
+| --- | ---: | ---: | ---: | ---: |
+| One peer, unprotected | −0.16 / 1.30 | −218 / 1,266 | −643 / 697 | +0.03 / 6.45 |
+| One peer, established OSCORE | +0.16 / 2.60 | +1,149 / 669 | −1,336 / 541 | +1.62 / 3.95 |
+| Three peers, unprotected | +1.52 / 0.87 | +4,465 / 1,100 | −187 / 1,094 | +3.75 / 4.75 |
+| Three peers, established OSCORE | −0.43 / 0.87 | +4,814 / 475 | −900 / 951 | +5.70 / 1.70 |
+
+With three clients, early registration used more server cycles than both ordinary launches in all six orders under each security mode. With one client the unprotected CPU saving stayed inside identical-launch variation, and protected throughput fell. The reference prototype continues to request notification after finding an empty completion queue.
+
 ## Rebuilding the 28 KiB prototype
 
 The source bundle gives both starting revisions and the unified patch for the native validation fixture. On Windows, check out validation at `572a43f`, then check out Coaptic at `36e3b41` under its `coaptic/` directory. Use LF checkouts for applying the patch. From the validation root, extract the patch and build the native server as follows. [Validation source](https://github.com/jeffglousher/coaptic-validation/tree/572a43fbc740eeda560393802af9643bdb6c219d) · [Core source](https://github.com/jeffglousher/coaptic/tree/36e3b41890534937e63198c6370339506299a9fe) · [Patch and input hashes](WINDOWS-RIO-PACKED-SOURCE-20261204.json.gz)
