@@ -59,6 +59,8 @@ For a paced small protected read the previous Rust server executed about 3.9 rec
 
 The original Windows halving target uses `b8f44fa`, the specified 64 B and 4 KiB bodies, and charged server CPU. Each security mode remains open. The last recorded Waveshare fixture served its large GET piggybacked. That physical result predates this change and does not exercise the separate-response path.
 
+On Windows, the same 128 KiB change saved 671 microseconds of charged server CPU per unprotected read and 397 microseconds per protected read. Identical-run spreads were 122 and 183 microseconds. At 64 B and 4 KiB the four capacity CPU changes stayed within control variation. A longer 4 KiB paced OSCORE repeat cleared the initial CPU regression signal. [Windows endpoint and repeat results](STATIC-SEPARATE-WINDOWS-20261204.md)
+
 ## ESP32-S3 compiled footprint
 
 On the source-matched ESP32-S3 archives, the complete Constrained App stays at 28,752 bytes. The unprotected and protected progress futures stay at 8,648 and 8,672 bytes. The static change adds 100 bytes of archive text and 128 bytes of literals. Its `start_outgoing` frames grow by 16 bytes to 1,760 and 1,728 bytes in the two measured instantiations. The surrounding dispatch and progress frames keep their sizes. Archive sections and individual frame reservations do not measure final flash or task stack high-water use. CoAP, OTA and hostname checks were unsuccessful and Windows reported zero serial ports in both presence checks. [Target, symbols, sections, layouts and presence](ESP32S3-TAIL-STATIC-20261204.json.gz)

@@ -12,8 +12,9 @@ the bounded body slot. At 128 KiB, the previous server copied 16 MiB into
 that slot during a single read. Six matched Linux UDP orders measured
 545 µs less scheduled server CPU per unprotected read and 564 µs less
 under established OSCORE. Libcoap had a smaller resident server in all
-large-body rounds. Windows ordinary and large-read validation, constrained
-device timing and both original 50% Windows CPU goals remain open.
+large-body rounds. Windows saved 671 and 397 microseconds of charged server CPU
+at 128 KiB in the same modes. Ordinary Windows capacity CPU changes stayed within
+identical-run variation. Physical device timing and the original Windows CPU goals remain open.
 [Workloads, copy counts and both roles' costs](architecture/requirements/STATIC-SEPARATE-BLOCK2-20261204.md)
 
 Reusing option metadata during OSCORE encoding saved 19–30 ns per protection
