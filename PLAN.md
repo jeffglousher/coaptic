@@ -37,7 +37,9 @@ uses 8.7% more CPU per unprotected 4 KiB read than C at capacity. All
 four capacity ratios are 91.7–97.1% of original against the 50% target.
 At 800 reads/s the longer 64 B windows measured 116.3% of original CPU
 unprotected and 89.5% with OSCORE. Each mode used about 4–5% fewer
-server cycles. The short 4 KiB paced readings remain sensitive to timer resolution.
+server cycles. The longer 4 KiB paced runs measured 82.6% unprotected
+and 81.3% with OSCORE against the mean of the two original launches.
+Neither mode reached half the original CPU in any of its 12 rounds.
 A single-peer fixed responder on the same Tokio adapter still charged 22.14
 and 88.68 µs/read at unprotected 64 B and 4 KiB capacity, above the respective
 13.8 and 54.9 µs target budgets.
