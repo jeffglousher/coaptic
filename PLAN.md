@@ -17,6 +17,20 @@ at 128 KiB in the same modes. Ordinary Windows capacity CPU changes stayed withi
 identical-run variation. Physical device timing and the original Windows CPU goals remain open.
 [Workloads, copy counts and both roles' costs](architecture/requirements/STATIC-SEPARATE-BLOCK2-20261204.md)
 
+The matched Windows comparison with the original server and stock libcoap
+puts Coaptic ahead of C in all four capacity throughput cells. It still
+uses 8.7% more CPU per unprotected 4 KiB read than C at capacity. All
+four capacity ratios are 91.7–97.1% of original against the 50% target.
+The four paced CPU ratios are sensitive to timer resolution.
+[Windows read capacity, server CPU and target budgets](architecture/requirements/WINDOWS-READ-TARGET-20261204.md)
+
+Refreshing upload deadlines only when an upload was due saved 171 ns per
+in-memory GET at 96 slots per table. On top of the released Block2 change
+it also cost 163 protected 4 KiB reads/s on Windows at capacity. The
+combined server trailed both identical controls in five of six rounds.
+Keep the existing production timer order.
+[Isolated and combined deadline results](architecture/requirements/QBLOCK1-DUE-PROGRESS-20261204.md)
+
 Bulk initialization of allocated byte buffers reduced native Linux storage
 setup from 24.16 to 0.99 µs with 4 KiB body slots and from 466.95 to
 77.69 µs with 128 KiB slots. Both builds requested the same heap budget.
@@ -721,8 +735,10 @@ for actual stop or transfer conditions.
 - [#341](https://github.com/jeffglousher/coaptic/issues/341): reverse MCU-to-host LAN
   cells require scoped inbound UDP access. Host-to-MCU proof does not complete them.
 - [#650](https://github.com/jeffglousher/coaptic/issues/650) tracks the open CPU
-  targets and the peer comparison. The latest Call storage change reduces memory
-  on both ABIs. The small unprotected Windows read still costs less server CPU in C.
+  targets and the peer comparison. At unprotected 4 KiB capacity, C still uses
+  less Windows server CPU per read. Coaptic recorded 4.23 additional
+  unsuccessful receives per read in the diagnostic run. Their share of the
+  CPU difference remains open. [Paired Windows measurements](architecture/requirements/WINDOWS-READ-TARGET-20261204.md)
 - [#647](https://github.com/jeffglousher/coaptic/issues/647): volatile plaintext and
   zeroization policy is future hardening research, not an established remote defect.
 - Runtime adapter development is complete for the preceding optimization batch.
