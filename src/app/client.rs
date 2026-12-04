@@ -3402,8 +3402,7 @@ mod async_request_tests {
                     &mut app.ids,
                     &mut app.oscore,
                     90,
-                    entry.token(),
-                    PEER,
+                    &Call::new(entry.token(), PEER),
                 ));
                 if poll_before_drop {
                     assert!(
@@ -5550,8 +5549,7 @@ pub(crate) fn continue_qblock1_ack<Mem, T, const CALLS: usize, const REQUESTS: u
     ids: &mut AppIds,
     oscore: &mut super::oscore::Field<REQUESTS, Mem::Token>,
     now_ms: u64,
-    token: Mem::Token,
-    peer: Endpoint,
+    call: &Call<Mem::Token>,
 ) -> Result<(), Error<T::Error>>
 where
     Mem: Storage + DatagramSlots + PendingCons + Exchanges + BodySlots + ObserveSlots,
@@ -5559,8 +5557,8 @@ where
 {
     // Called only after a matching pending CON was taken. Duplicate/wrong
     // endpoint/MID ACKs cannot drive the next payload.
-    let call = Call::new(token, peer);
-    let Some(live) = lives.get(call) else {
+    let peer = call.peer();
+    let Some(live) = lives.get(*call) else {
         return Ok(());
     };
     if live.ty != Type::Confirmable {
@@ -5607,7 +5605,7 @@ where
             inbox,
             lives,
             oscore,
-            call,
+            *call,
             CallFailure::ContinuationFailed,
             true,
         );

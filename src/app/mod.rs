@@ -3564,8 +3564,7 @@ where
                     ids,
                     oscore,
                     now_ms,
-                    entry.token(),
-                    peer,
+                    &Call::new(entry.token(), peer),
                 )
             {
                 let _ = engine.release_rx(rx);
