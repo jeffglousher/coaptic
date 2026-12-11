@@ -13351,6 +13351,56 @@ fn notification_snapshot_lifecycle_reclaims_only_server_response_body() {
 }
 
 #[test]
+fn classic_block2_orders_etag_format_and_block_on_every_fragment() {
+    static BODY: [u8; 2000] = {
+        let mut body = [0; 2000];
+        let mut i = 0;
+        while i < body.len() {
+            body[i] = (i % 251) as u8;
+            i += 1;
+        }
+        body
+    };
+    fn handler(_: Request<'_>) -> Response<'static> {
+        Response::content(&BODY)
+            .content_format(ContentFormat::OCTET_STREAM)
+            .etag(b"v1")
+    }
+    let peer = Endpoint::v4([192, 0, 2, 1], 5683);
+    for num in 0..4u8 {
+        let mut app = App::profile::<profiles::Default>()
+            .deterministic_for_tests()
+            .block_wise::<true>()
+            .route("large", get(handler))
+            .allow_unprotected()
+            .bind(WideLoopback::default())
+            .unwrap();
+        let request = [(num << 4) | 5];
+        let (wire, n) = encode_wide(
+            Code::GET,
+            &["large"],
+            &[Opt::opaque(OptionNumber::BLOCK2, &request)],
+            0x1234,
+        );
+        app.transport_mut().inbox = Some((peer, wire, n));
+        app.poll(0).unwrap();
+        // ACK, 2.05, token a1, ETag, Content-Format 42, Block2, payload marker.
+        let block = request[0] | if num < 3 { 8 } else { 0 };
+        let prefix = [
+            0x61, 69, 0x12, 0x34, 0xa1, 0x42, b'v', b'1', 0x81, 42, 0xb1, block, 0xff,
+        ];
+        let io = app.transport();
+        assert_eq!(io.send_n, 1);
+        let reply = &io.sends[0][..io.send_lens[0]];
+        let start = usize::from(num) * 512;
+        assert_eq!(
+            reply.strip_prefix(&prefix[..]),
+            Some(&BODY[start..(start + 512).min(BODY.len())])
+        );
+    }
+}
+
+#[test]
 fn classic_block2_replays_exact_fragment_without_reexecuting_handler() {
     use core::sync::atomic::{AtomicUsize, Ordering};
     static CALLS: AtomicUsize = AtomicUsize::new(0);

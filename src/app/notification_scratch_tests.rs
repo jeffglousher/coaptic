@@ -364,6 +364,38 @@ fn ordinary_response_cases(contexts: impl Copy + Fn() -> (oscore::Store<4, 1>, o
     let base = Response::content(b"original")
         .etag(b"fixture")
         .content_format(ContentFormat::OCTET_STREAM);
+    for num in 0..3 {
+        let block = Some(BlockOpt {
+            value: BlockValue::new(num, num != 2, 2).unwrap(),
+            q_block: false,
+            size2: None,
+        });
+        for occupied in [false, true] {
+            for response in [base, base.content_format(ContentFormat::TEXT_PLAIN)] {
+                let ty = Type::Acknowledgement;
+                assert!(
+                    response_encoding_oracle::<128>(contexts, &response, ty, block, None, occupied)
+                        .is_ok()
+                );
+                assert!(
+                    response_encoding_oracle::<16>(contexts, &response, ty, block, None, occupied)
+                        .is_err()
+                );
+            }
+        }
+        let invalid = base.etag(&[]);
+        assert_eq!(
+            response_encoding_oracle::<1>(
+                contexts,
+                &invalid,
+                Type::Acknowledgement,
+                block,
+                None,
+                false
+            ),
+            Err(Error::Response(invalid.validate().unwrap_err()))
+        );
+    }
     for occupied in [false, true] {
         assert!(
             response_encoding_oracle::<16>(

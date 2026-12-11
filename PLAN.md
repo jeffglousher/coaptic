@@ -724,6 +724,15 @@ evidence locations belong in the batch handoff.
 
 ## Active performance and reliability effort
 
+On 2026-12-11 the [CoAP comparison](https://github.com/jeffglousher/coaptic-validation/pull/285)
+tested 41df7b7 against stock libcoap 4.3.5 on Windows loopback. Keep the
+classic Block2 encoder. In 12 of 48 rotated windows (four per arm), observed
+median server cycles per verified 4096-byte unprotected GET were 8.4% higher
+with the ordered encoder even though process CPU time fell. Keep the exact
+fragment and validation-order tests.
+Next isolate unprotected per-datagram cost with fixed client and peer controls.
+The single-client screen leaves sustained, memory, LAN and device work open.
+
 This is a continuation checkpoint. After verifying current state and custody,
 execute the next unblocked batch in the same run; completed qualification and
 advisory-check settlement alone are not reasons to end. Follow the
