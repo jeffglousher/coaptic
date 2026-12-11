@@ -7419,14 +7419,35 @@ fn encode_response<S: Storage + DatagramSlots, E, const REQUESTS: usize>(
     oscore_ctx: &mut oscore::Field<REQUESTS, S::Token>,
     oscore_req: oscore::Request,
 ) -> Result<(), Error<E>> {
-    if block.is_none()
-        && block1.is_none()
-        && response.has_only_etag_and_format()
-        && !response.fresh_piv()
-    {
-        return encode_response_basic(
-            engine, peer, tx, ty, mid, token, response, payload, oscore_ctx, oscore_req,
-        );
+    if block1.is_none() && response.has_only_etag_and_format() && !response.fresh_piv() {
+        if block.is_none() {
+            return encode_response_basic(
+                engine, peer, tx, ty, mid, token, response, payload, oscore_ctx, oscore_req,
+            );
+        }
+        // Classic fragments with a validator and format are already in wire
+        // order. Q-Block and fresh-PIV responses retain the notification path.
+        if let Some(BlockOpt {
+            value,
+            q_block: false,
+            size2: None,
+        }) = block
+            && let (Some(etag), Some(format)) = (response.etag_bytes(), response.format())
+        {
+            response.validate().map_err(Error::Response)?;
+            let format = format.encode();
+            let value = value.encode();
+            let options = [
+                Opt::etag(etag),
+                Opt::content_format(&format),
+                Opt::block2(&value),
+            ];
+            let msg = Message::new(ty, response.code(), mid)
+                .with_token(token)
+                .with_options(&options)
+                .with_payload(payload);
+            return oscore::encode_message(oscore_ctx, peer, oscore_req, engine, tx, &msg);
+        }
     }
     // Without Location options at most eight entries are reachable: ETag,
     // Observe, Content-Format, Max-Age, Block2/Q-Block2, Size2, Block1 and Echo.
