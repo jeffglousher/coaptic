@@ -51,7 +51,7 @@ sha2 = { version = "0.11.0", default-features = false, optional = true }
 defmt-or-log = { version = "0.2.3", default-features = false, optional = true }
 subtle = { version = "2.6.1", default-features = false, optional = true }
 p256 = { version = "0.14.0", default-features = false, features = ["ecdh"], optional = true }
-blake3 = { version = "=1.8.8", default-features = false, optional = true }
+blake3 = { version = "=1.8.9", default-features = false, optional = true }
 uuid = { version = "=1.29.3", default-features = false, features = ["v8"], optional = true }
 
 [package.metadata.docs.rs]
@@ -106,7 +106,7 @@ required-features = ["std", "edhoc"]
 
 [dev-dependencies]
 # Host examples/doctests and fixtures supply OS entropy; not a library runtime dependency.
-getrandom = "=0.3.4"
+getrandom = "=0.4.4"
 
 [target.'cfg(any(unix, windows))'.dev-dependencies]
 rustix = { version = "=1.1.6", features = ["event"] }
