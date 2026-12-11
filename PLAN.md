@@ -1,13 +1,33 @@
 # Project plan
 
-Updated 2026-12-04 UTC after the three-client Windows read comparison.
-Track the remaining CPU reduction in [#650](https://github.com/jeffglousher/coaptic/issues/650)
-and outstanding device qualification in [#130](https://github.com/jeffglousher/coaptic/issues/130).
-Current effort: **performance**, with reliability as an acceptance condition.
-This is the current status and work order. Detailed results live in linked
-[evidence and history](architecture/requirements/PROJECT-HISTORY-20261117.md).
+Updated 2026-12-11 UTC. Full-time adoption depends on CPU load and predictable
+timing first, equivalent blockwise memory requirements second, and stability
+over sustained use. Track implementation and comparison work in
+[#650](https://github.com/jeffglousher/coaptic/issues/650) and remaining device
+qualification in [#130](https://github.com/jeffglousher/coaptic/issues/130).
 
-## Current position
+## Current goal
+
+Beat the strongest functionally comparable CoAP implementation on CPU in every
+supported workload. Match or improve on peer memory use and long-run stability.
+Start with a real streaming client's page, wait, replay, cancellation and resume
+operations. Use the [validation suite](https://github.com/jeffglousher/coaptic-validation/tree/main/tools/benchmark)
+to select the leading peer for each workload and extend it where coverage is
+missing. Include stock libcoap wherever it supports the same operation.
+
+Compare idle, steady, burst, capacity, saturation and recovery under unprotected
+and established OSCORE operation. Record CPU for each endpoint, verified useful
+work, tail latency, jitter, missed deadlines and refusals. Match block size,
+retained bodies, concurrent exchanges, security and replay capacity before
+comparing memory. Exercise reconnect and resource reuse over a sustained run.
+Publish losses, measurement uncertainty and unsupported cells alongside wins.
+
+## Evidence from earlier goals
+
+The December 4 comparison used a 50% CPU reduction against original Coaptic
+as its target. Those measurements remain available for regression analysis.
+Current acceptance uses matched peer results across the full workload matrix.
+Detailed results are in the [evidence history](architecture/requirements/PROJECT-HISTORY-20261117.md).
 
 The packed Windows registered-I/O prototype served three simultaneous clients at
 76.1% of original server CPU unprotected and 73.8% with established OSCORE at
@@ -734,8 +754,8 @@ for actual stop or transfer conditions.
    misses the pacing guard. The [paired-start follow-up](architecture/requirements/WINDOWS-PAIRED-PEERS-20261119.md)
    verifies overlapping 4,096-byte operations across two endpoints and
    passes the protected 800/s rung. The 1,000/s rung misses pace in the
-   libcoap arms. Keep the original #650 baseline, both 50% targets and
-   physical prerequisites.
+   libcoap arms. Retain the original #650 baseline and the physical
+   prerequisites when reproducing that comparison.
 4. The [Tokio loopback tests](tools/coaptic-tokio/README.md) exercise body
    refusal and reuse, Call refusal and established OSCORE binding refusal.
    Keep #130 open for the remaining runtime/security cells and device
@@ -873,8 +893,8 @@ for actual stop or transfer conditions.
   backup-owner recovery requires the operator's deferred credential touch.
 - [#341](https://github.com/jeffglousher/coaptic/issues/341): reverse MCU-to-host LAN
   cells require scoped inbound UDP access. Host-to-MCU proof does not complete them.
-- [#650](https://github.com/jeffglousher/coaptic/issues/650) tracks the open CPU
-  targets and the peer comparison. At unprotected 4 KiB capacity, C still uses
+- [#650](https://github.com/jeffglousher/coaptic/issues/650) tracks peer-relative CPU, deterministic
+  timing, memory and long-run stability. At unprotected 4 KiB capacity, C still uses
   less Windows server CPU per read. Coaptic recorded 4.23 additional
   unsuccessful receives per read in the diagnostic run. Eliminating them
   with overlapped receives on a matched synchronous App reduced throughput
