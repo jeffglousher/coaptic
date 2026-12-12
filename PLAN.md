@@ -702,6 +702,13 @@ sync qualification. All advisory checks on #765 settled without failure.
 
 ## Latest recovery batch
 
+The host EDHOC recovery example misrouted a payload-free error receipt to
+the live App. With the same independent libedhoc and aiocoap UDP harness
+at companion f593015, routing by outbound MID owner changed the recovery
+result from 15/16 to 16/16. Both roles rejected replay while the old context
+was live, then admitted a fresh PUT and replacement session. This covers
+the example on Windows loopback. Device persistence remains separate.
+
 All four sync/async and unprotected/durable OSCORE device cells passed observable
 duplicate effects, explicit Observe refusal/reuse, known-size NON Q-Block2 suffix
 loss/repair and same-App Call retry/reconnect during a bounded per-device Wi-Fi
