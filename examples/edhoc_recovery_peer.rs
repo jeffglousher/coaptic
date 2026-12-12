@@ -40,6 +40,12 @@ thread_local! {
     static USED: Cell<[Option<MessageId>; MID_CAPACITY]> = const { Cell::new([None; MID_CAPACITY]) };
 }
 
+fn available(first: MessageId, draw_len: usize, used: &[Option<MessageId>]) -> bool {
+    // The 22-byte initiator draw reserves M1, M3, Echo and error MIDs.
+    let count = if draw_len == 22 { 4 } else { 1 };
+    (0..count).all(|offset| !used.contains(&Some(first.wrapping_add(offset))))
+}
+
 fn entropy(bytes: &mut [u8]) -> bool {
     for _ in 0..8 {
         if getrandom::fill(bytes).is_err() {
@@ -49,10 +55,7 @@ fn entropy(bytes: &mut [u8]) -> bool {
             return true;
         }
         let first = MessageId::new(u16::from_be_bytes([bytes[0], bytes[1]]));
-        if USED.with(|table| {
-            !table.get().contains(&Some(first))
-                && (bytes.len() == 2 || !table.get().contains(&Some(first.wrapping_add(1))))
-        }) {
+        if USED.with(|table| available(first, bytes.len(), &table.get())) {
             return true;
         }
     }
@@ -69,12 +72,21 @@ fn identity(value: u8, kid: u8) -> Identity {
     Identity::from_private_key(bytes, kid).expect("public test identity")
 }
 
-fn bootstrap(message: ParsedMessage<'_>) -> bool {
+fn bootstrap(message: ParsedMessage<'_>, used: &[Option<(MessageId, bool)>]) -> bool {
     if message
         .options()
         .any(|option| option.number() == OptionNumber::OSCORE)
     {
         return false;
+    }
+    // An error POST can finish with a payload-free Changed ACK. Only route
+    // it by our outbound MID owner. Recovery still validates the token.
+    if message.ty() == Type::Acknowledgement
+        && message.code() == Code::CHANGED
+        && message.payload().is_empty()
+        && message.options().next().is_none()
+    {
+        return used.contains(&Some((message.message_id(), true)));
     }
     let mut paths = message
         .options()
@@ -151,7 +163,7 @@ impl DatagramIo for QueuedIo {
             && matches!(message.ty(), Type::Confirmable | Type::NonConfirmable)
         {
             let mid = message.message_id();
-            let is_bootstrap = bootstrap(message);
+            let is_bootstrap = bootstrap(message, &self.used);
             if let Some((_, owner)) = self.used.iter().flatten().find(|(used, _)| *used == mid) {
                 if *owner != is_bootstrap {
                     return Err(io::ErrorKind::AddrInUse.into());
@@ -384,7 +396,7 @@ fn run() -> Result<(), String> {
             && let Some((len, from)) = transport.receive(&mut bytes).map_err(|e| e.to_string())?
             && from == endpoint
         {
-            if decode(&bytes[..len]).is_ok_and(bootstrap) {
+            if decode(&bytes[..len]).is_ok_and(|message| bootstrap(message, &transport.used)) {
                 if let Err(error) = recovery.ingest(&bytes[..len], from, now, entropy, |p| {
                     trust.permits(grant, p)
                 }) {
@@ -508,6 +520,41 @@ fn run() -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(1));
     }
     Err("recovery fixture deadline".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_draw_excludes_every_reserved_mid_across_wrap() {
+        let first = MessageId::new(u16::MAX - 1);
+        for offset in 0..4 {
+            let used = [Some(first.wrapping_add(offset))];
+            assert!(!available(first, 22, &used));
+            assert_eq!(available(first, 2, &used), offset != 0);
+        }
+        assert!(available(first, 22, &[Some(first.wrapping_add(4))]));
+    }
+
+    #[test]
+    fn error_receipt_follows_only_the_bootstrap_mid_owner() {
+        let ack = decode(&[0x61, 68, 0, 7, 42]).unwrap();
+        let owned = [Some((MessageId::new(7), true))];
+        assert!(bootstrap(ack, &owned));
+        assert!(!bootstrap(ack, &[]));
+        assert!(!bootstrap(ack, &[Some((MessageId::new(7), false))]));
+        for packet in [
+            &[0x61, 68, 0, 8, 42][..],
+            &[0x51, 68, 0, 7, 42],
+            &[0x61, 69, 0, 7, 42],
+            &[0x61, 68, 0, 7, 42, 0xe0, 0, 1],
+            &[0x61, 68, 0, 7, 42, 0x90],
+            &[0x61, 68, 0, 7, 42, 0xff, 1],
+        ] {
+            assert!(!bootstrap(decode(packet).unwrap(), &owned));
+        }
+    }
 }
 
 fn main() {
