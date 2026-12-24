@@ -319,19 +319,25 @@ impl<S: Storage + ObserveSlots> Drop for NotifyOwner<'_, S> {
     }
 }
 
-struct DeferredObserveOwner<'a, S: AppStorage> {
+struct DeferredObserveOwner<
+    'a,
+    S: AppStorage,
+    Snap: super::response::DeferredSnapshotSlot = Option<super::response::DeferredSnapshot>,
+> {
     engine: &'a mut Engine<S>,
-    row: &'a mut DeferredRow<S::Token>,
+    row: &'a mut DeferredRow<S::Token, Snap>,
     armed: bool,
 }
 
-impl<S: AppStorage> DeferredObserveOwner<'_, S> {
+impl<S: AppStorage, Snap: super::response::DeferredSnapshotSlot> DeferredObserveOwner<'_, S, Snap> {
     fn disarm(&mut self) {
         self.armed = false;
     }
 }
 
-impl<S: AppStorage> Drop for DeferredObserveOwner<'_, S> {
+impl<S: AppStorage, Snap: super::response::DeferredSnapshotSlot> Drop
+    for DeferredObserveOwner<'_, S, Snap>
+{
     fn drop(&mut self) {
         if !self.armed {
             return;
@@ -769,6 +775,7 @@ where
 pub(super) async fn dispatch_rx_async<
     Mem,
     T,
+    Snap: super::response::DeferredSnapshotSlot,
     const N: usize,
     const DEFERRED: usize,
     const CALLS: usize,
@@ -787,7 +794,7 @@ pub(super) async fn dispatch_rx_async<
     echo_policy: Option<EchoPolicy>,
     dedup_closed: &mut Option<DedupClosed>,
     full_responses: bool,
-    deferred: &mut DeferredTable<DEFERRED, Mem::Token>,
+    deferred: &mut DeferredTable<DEFERRED, Mem::Token, Snap>,
     deferred_lifetime_ms: u64,
     dispatch: Option<&mut AppDispatch<'_, Mem::Token>>,
     now_ms: u64,
@@ -876,6 +883,7 @@ where
 pub(super) async fn complete_deferred_observe_async<
     S: AppStorage,
     T: ProtocolIo,
+    Snap: super::response::DeferredSnapshotSlot,
     const REQUESTS: usize,
 >(
     engine: &mut Engine<S>,
@@ -883,7 +891,7 @@ pub(super) async fn complete_deferred_observe_async<
     ids: &mut AppIds,
     oscore: &mut oscore::Field<REQUESTS, S::Token>,
     now_ms: u64,
-    row: &mut DeferredRow<S::Token>,
+    row: &mut DeferredRow<S::Token, Snap>,
     response: &Response<'_, S::Token>,
 ) -> Result<(), Error<T::Error>> {
     let mut owner = DeferredObserveOwner {
@@ -919,31 +927,57 @@ where
         }
     };
     let caps = engine.capacities();
-    for index in 0..caps.observe_entries {
-        if let Some(row) = engine.observe_interest(SlotId::from_index(index)) {
-            if let Some(lifetime) = row.lifetime() {
-                limit(lifetime.due_ms());
-            }
-            if let Some(crate::storage::ObserveNotifyHold::Non { until_ms, .. }) = row.notify_hold()
+    if engine.observe_occupied_hint() != Some(0) {
+        let mut remaining = engine.observe_occupied_hint().unwrap_or(usize::MAX);
+        for index in 0..caps.observe_entries {
+            if let Some((lifetime, hold)) = engine
+                .with_observe_interest(SlotId::from_index(index), |row| {
+                    (row.lifetime(), row.notify_hold())
+                })
             {
-                limit(until_ms);
+                if let Some(lifetime) = lifetime {
+                    limit(lifetime.due_ms());
+                }
+                if let Some(crate::storage::ObserveNotifyHold::Non { until_ms, .. }) = hold {
+                    limit(until_ms);
+                }
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
             }
         }
     }
-    for index in 0..caps.rx_body_slots.unwrap_or(0) {
-        if let Some(wait) = engine
-            .rx_body_transfer(SlotId::from_index(index))
-            .and_then(|row| row.q_receive())
-        {
-            limit(wait.next_timeout_ms());
+    if engine.rx_body_occupied_hint() != Some(0) {
+        let mut remaining = engine.rx_body_occupied_hint().unwrap_or(usize::MAX);
+        for index in 0..caps.rx_body_slots.unwrap_or(0) {
+            if let Some(wait) =
+                engine.with_rx_body_transfer(SlotId::from_index(index), |row| row.q_receive())
+            {
+                if let Some(wait) = wait {
+                    limit(wait.next_timeout_ms());
+                }
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
         }
     }
-    for index in 0..caps.tx_body_slots.unwrap_or(0) {
-        if let Some(due) = engine
-            .tx_body_transfer(SlotId::from_index(index))
-            .and_then(|row| row.terminal_deadline())
-        {
-            limit(due);
+    if engine.tx_body_occupied_hint() != Some(0) {
+        let mut remaining = engine.tx_body_occupied_hint().unwrap_or(usize::MAX);
+        for index in 0..caps.tx_body_slots.unwrap_or(0) {
+            if let Some(due) = engine
+                .with_tx_body_transfer(SlotId::from_index(index), |row| row.terminal_deadline())
+            {
+                if let Some(due) = due {
+                    limit(due);
+                }
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
         }
     }
 }

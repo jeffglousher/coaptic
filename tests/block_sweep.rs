@@ -31,6 +31,24 @@ fn key_for(tag: u8) -> BlockKey {
     BlockKey::new(token_for(tag), Endpoint::v4([198, 51, 100, tag], 5683))
 }
 
+#[test]
+fn outgoing_q_rejects_incoming_writes_without_mutating_the_window() {
+    for szx in BlockValue::SZX_MIN..=BlockValue::SZX_MAX {
+        let block = BlockValue::new(0, true, szx).unwrap();
+        let size = usize::from(block.size());
+        let baseline = [
+            BlockTransfer::outgoing_q_block1(key_for(1), size * 2, szx, 4096).unwrap(),
+            BlockTransfer::outgoing_q_block2(key_for(2), size * 2, szx, 4096).unwrap(),
+        ];
+        let mut transfers = baseline;
+        let results = transfers
+            .each_mut()
+            .map(|t| t.accept_q_incoming(block, size, 4096));
+        assert_eq!(results, [Err(BlockTransferError::IdentityMismatch); 2]);
+        assert_eq!(transfers, baseline);
+    }
+}
+
 fn body_len(blocks: u32, size: u16) -> usize {
     (blocks as usize)
         .checked_mul(usize::from(size))

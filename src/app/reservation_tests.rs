@@ -60,7 +60,7 @@ fn unsent_observe_hold_does_not_authorize_control() {
             reserved.message_id(),
             40
         ),
-        Some((reserved.endpoint(), None))
+        Some((reserved.endpoint(), None, Some(reserved.tx_slot())))
     );
 }
 

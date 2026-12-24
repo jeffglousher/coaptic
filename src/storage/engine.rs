@@ -518,6 +518,10 @@ impl<S: Storage + DedupSlots> Engine<S> {
         self.storage.dedup_entry_ref(id)
     }
 
+    pub(crate) fn dedup_occupied_hint(&self) -> Option<usize> {
+        self.storage.dedup_occupied_count()
+    }
+
     /// Copy the occupied Dedup Table payload at `id`, including its replay buffer.
     #[must_use]
     pub fn dedup_entry(&self, id: SlotId) -> Option<DedupEntry> {
@@ -653,6 +657,16 @@ impl<S: Storage + PendingCons> Engine<S> {
         self.storage.pending_con(id)
     }
 
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_pending_cons(&self) -> bool {
+        self.storage.has_pending_cons()
+    }
+
+    pub(crate) fn pending_con_count_hint(&self) -> Option<usize> {
+        self.storage.pending_con_count()
+    }
+
     /// If `parsed` is an empty ACK or RST, take the matching pending CON.
     ///
     /// Match is Message ID plus `endpoint`. Clears pending and RTO. Returns
@@ -667,12 +681,28 @@ impl<S: Storage + PendingCons> Engine<S> {
         if !parsed.is_empty_ack_or_rst() {
             return None;
         }
-        if parsed.is_empty_ack() {
+        self.match_empty_control(parsed.is_empty_ack(), parsed.message_id(), endpoint, None)
+    }
+
+    pub(crate) fn match_empty_control(
+        &mut self,
+        is_ack: bool,
+        message_id: MessageId,
+        endpoint: Endpoint,
+        pending_hint: Option<SlotId>,
+    ) -> Option<SlotId> {
+        if is_ack {
             Metrics::inc(&mut self.metrics.empty_ack);
         } else {
             Metrics::inc(&mut self.metrics.empty_rst);
         }
-        self.storage.take_pending_con(parsed.message_id(), endpoint)
+        if !self.storage.has_pending_cons() {
+            return None;
+        }
+        match pending_hint {
+            Some(tx) => self.storage.take_pending_con_at(tx, message_id, endpoint),
+            None => self.storage.take_pending_con(message_id, endpoint),
+        }
     }
 
     /// Decode occupied RX `id` and [`Self::match_empty_ack_rst`] using its sidecar endpoint.
@@ -744,7 +774,7 @@ impl<S: Storage + PendingCons> Engine<S> {
     /// Does not send — [`crate::App::poll`] sends Due and releases GiveUp.
     /// See `knowledge/rfcs/rfc7252.txt` §4.2.
     pub fn poll_retransmit(&mut self, now_ms: u64) -> Option<Retransmit> {
-        if self.storage.tx_datagram().is_empty() {
+        if !self.storage.has_pending_cons() || self.storage.tx_datagram().is_empty() {
             return None;
         }
         let event = self.storage.poll_retransmit(now_ms);
@@ -786,6 +816,10 @@ impl<S: Storage + Exchanges> Engine<S> {
         self.storage.exchange_entry(id)
     }
 
+    pub(crate) fn exchange_occupied_hint(&self) -> Option<usize> {
+        self.storage.exchange_occupied_count()
+    }
+
     /// Record an outstanding CON/NON request from occupied TX `id`.
     ///
     /// Sets the TX sidecar endpoint. Captures a well-formed Echo on the
@@ -811,6 +845,25 @@ impl<S: Storage + Exchanges> Engine<S> {
             )
         };
         if !is_request {
+            return Ok(None);
+        }
+        self.record_request_parts(id, endpoint, token, message_id, ty, echo)
+    }
+
+    /// Record an already-known CON/NON request without re-decoding occupied TX `id`.
+    pub(crate) fn record_request_parts(
+        &mut self,
+        id: SlotId,
+        endpoint: Endpoint,
+        token: S::Token,
+        message_id: MessageId,
+        ty: Type,
+        echo: Option<Echo>,
+    ) -> Result<Option<ExchangeEntry<S::Token>>, SlotMessageError>
+    where
+        S: DatagramSlots,
+    {
+        if !matches!(ty, Type::Confirmable | Type::NonConfirmable) {
             return Ok(None);
         }
         self.check_tx_destination(id, endpoint, |mid| {
@@ -934,20 +987,34 @@ impl<S: Storage + ObserveSlots> Engine<S> {
 
     /// Release the Observe slot matching `key`, if occupied. O(n) in capacity.
     pub fn remove_observe(&mut self, key: ObserveKey<S::Token>) -> bool {
-        let removed = self.storage.remove_observe(key);
-        if removed {
-            Metrics::inc(&mut self.metrics.observe_cancel);
-        }
-        removed
+        self.take_observe(key).is_some()
     }
 
     /// Remove and return the Observe interest matching `key`, if any.
+    /// In the built-in stores a surviving server relation at the same physical
+    /// endpoint retains the NON deadline without acquiring the token or MID.
+    /// Custom stores must permit in-place updates for this guarantee. No
+    /// deadline is retained once the last server relation leaves the table.
     pub fn take_observe(&mut self, key: ObserveKey<S::Token>) -> Option<ObserveInterest<S::Token>> {
-        let taken = self.storage.take_observe(key);
-        if taken.is_some() {
-            Metrics::inc(&mut self.metrics.observe_cancel);
+        let taken = self.storage.take_observe(key)?;
+        Metrics::inc(&mut self.metrics.observe_cancel);
+        if let Some(super::ObserveNotifyHold::Non { until_ms, .. }) = taken.notify_hold() {
+            let peer = key.endpoint().physical();
+            for index in 0..self.capacities().observe_entries {
+                let id = SlotId::from_index(index);
+                if self.storage.with_observe_interest(id, |row| {
+                    !row.key().is_client() && row.endpoint().physical() == peer
+                }) == Some(true)
+                    && self
+                        .storage
+                        .update_observe_interest(id, |row| row.retain_non_deadline(until_ms))
+                        .is_some()
+                {
+                    break;
+                }
+            }
         }
-        taken
+        Some(taken)
     }
 
     /// Occupied Observe payload at `id`.
@@ -966,6 +1033,10 @@ impl<S: Storage + ObserveSlots> Engine<S> {
         read: impl FnOnce(&ObserveInterest<S::Token>) -> R,
     ) -> Option<R> {
         self.storage.with_observe_interest(id, read)
+    }
+
+    pub(crate) fn observe_occupied_hint(&self) -> Option<usize> {
+        self.storage.observe_occupied_count()
     }
 
     /// Mark the interest matching `key` as due for one notification.
@@ -1020,7 +1091,10 @@ impl<S: Storage + ObserveSlots> Engine<S> {
     /// Used after an empty ACK matches a pending CON notify. Does not drop
     /// the row and does not invent RST policy. `None` when no row matches.
     pub fn ack_observe_con(&mut self, message_id: MessageId, endpoint: Endpoint) -> Option<SlotId> {
-        let id = lookup_observe_unacked(&mut self.storage, message_id, endpoint)?;
+        if self.storage.observe().is_empty() {
+            return None;
+        }
+        let id = lookup_observe_delivery(&self.storage, message_id, endpoint, false)?;
         self.storage.update_observe_interest(id, |row| {
             row.set_lifetime(None);
             row.clear_notify_hold();
@@ -1077,6 +1151,20 @@ impl<S: Storage + ObserveSlots> Engine<S> {
         Some(id)
     }
 
+    /// Remove the interest after the final retransmission timeout of its
+    /// current CON notification. Pass the MID and endpoint from
+    /// [`Retransmit::GiveUp`]. A superseded delivery cannot retire a newer one.
+    /// The caller still owns the timed-out TX slot.
+    pub fn give_up_observe_con(
+        &mut self,
+        message_id: MessageId,
+        endpoint: Endpoint,
+    ) -> Option<ObserveInterest<S::Token>> {
+        let id = lookup_observe_delivery(&self.storage, message_id, endpoint, false)?;
+        let key = self.with_observe_interest(id, |row| row.key())?;
+        self.take_observe(key)
+    }
+
     /// Drop the interest whose outstanding notification used `message_id`.
     ///
     /// Empty RST has no Token (RFC 7252). Match is Message ID plus
@@ -1088,10 +1176,14 @@ impl<S: Storage + ObserveSlots> Engine<S> {
         message_id: MessageId,
         endpoint: Endpoint,
     ) -> Option<ObserveInterest<S::Token>> {
-        let id = lookup_observe_unacked(&mut self.storage, message_id, endpoint).or_else(|| {
-            self.superseded_observe_notify(message_id, endpoint)
-                .and_then(|row| self.lookup_observe(row.key()))
-        })?;
+        if self.storage.observe().is_empty() {
+            return None;
+        }
+        let id =
+            lookup_observe_delivery(&self.storage, message_id, endpoint, true).or_else(|| {
+                self.superseded_observe_notify(message_id, endpoint)
+                    .and_then(|row| self.lookup_observe(row.key()))
+            })?;
         let interest = self.storage.observe_interest(id)?;
         self.take_observe(interest.key())
     }
@@ -1295,7 +1387,7 @@ impl<S: Storage + ObserveSlots> Engine<S> {
         endpoint: Endpoint,
         now_ms: u64,
     ) -> Option<SlotId> {
-        let id = lookup_observe_unacked(&mut self.storage, message_id, endpoint)?;
+        let id = lookup_observe_delivery(&self.storage, message_id, endpoint, false)?;
         let interest = self.storage.observe_interest(id)?;
         self.storage
             .set_observe_interest(
@@ -1357,21 +1449,26 @@ pub(crate) fn endpoint_notify_held<S: Storage + ObserveSlots>(
     })
 }
 
-fn lookup_observe_unacked<S: Storage + ObserveSlots>(
-    storage: &mut S,
+fn lookup_observe_delivery<S: Storage + ObserveSlots>(
+    storage: &S,
     message_id: MessageId,
     endpoint: Endpoint,
+    allow_non: bool,
 ) -> Option<SlotId> {
-    let n = storage.observe().slot_count();
+    let n = storage.capacities().observe_entries;
     for i in 0..n {
         let id = SlotId::from_index(i);
         if storage.with_observe_interest(id, |row| {
             !row.key().is_client()
                 && row.endpoint() == endpoint
                 && (row.lifetime().and_then(ObserveLifetime::con_mid) == Some(message_id)
-                    || row
-                        .notify_hold()
-                        .is_some_and(|h| h.message_id() == message_id))
+                    || row.notify_hold().and_then(|hold| {
+                        if allow_non {
+                            hold.message_id()
+                        } else {
+                            hold.con_mid()
+                        }
+                    }) == Some(message_id))
         }) == Some(true)
         {
             return Some(id);
@@ -1547,6 +1644,66 @@ impl<S: Storage + BodySlots> Engine<S> {
         self.storage.tx_body_transfer(id)
     }
 
+    #[inline]
+    pub(crate) fn with_rx_body_transfer<R>(
+        &self,
+        id: SlotId,
+        read: impl FnOnce(&BlockTransfer<S::Token>) -> R,
+    ) -> Option<R> {
+        self.storage.with_rx_body_transfer(id, read)
+    }
+
+    pub(crate) fn rx_body_occupied_hint(&self) -> Option<usize> {
+        self.storage.rx_body_occupied_count()
+    }
+
+    pub(crate) fn tx_body_occupied_hint(&self) -> Option<usize> {
+        self.storage.tx_body_occupied_count()
+    }
+
+    pub(crate) fn with_tx_body_transfer<R>(
+        &self,
+        id: SlotId,
+        read: impl FnOnce(&BlockTransfer<S::Token>) -> R,
+    ) -> Option<R> {
+        self.storage.with_tx_body_transfer(id, read)
+    }
+
+    /// Encode directly from an occupied TX body slice into a fresh TX datagram
+    /// slot when the backend supports simultaneous borrows. Returns `None` if
+    /// the backend does not expose direct split borrows or a slot/range is unavailable.
+    pub(crate) fn encode_tx_from_body<E>(
+        &mut self,
+        body_id: SlotId,
+        offset: usize,
+        len: usize,
+        tx_id: SlotId,
+        encode: impl FnOnce(&[u8], &mut [u8]) -> Result<usize, E>,
+    ) -> Option<Result<usize, E>>
+    where
+        S: DatagramSlots,
+        E: From<SlotError>,
+    {
+        let end = offset.checked_add(len)?;
+        let result = self.storage.with_tx_body_slice_and_tx_buf(
+            body_id,
+            offset..end,
+            tx_id,
+            |slice, tx_buf| encode(slice, tx_buf),
+        )?;
+        match result {
+            Ok(n) => {
+                if let Err(err) = self.storage.set_tx_len(tx_id, n) {
+                    return Some(Err(E::from(err)));
+                }
+                #[cfg(feature = "diagnostics")]
+                super::WorkMetrics::add(&mut self.work_metrics.tx_payload_encoded_bytes, len);
+                Some(Ok(n))
+            }
+            Err(err) => Some(Err(err)),
+        }
+    }
+
     /// First incoming body matching `key` across roles; see [`Self::lookup_rx_body_role`].
     #[inline]
     #[must_use]
@@ -1584,9 +1741,11 @@ impl<S: Storage + BodySlots> Engine<S> {
         (0..self.capacities().tx_body_slots.unwrap_or(0)).find_map(|index| {
             let id = SlotId::from_index(index);
             self.storage
-                .tx_body_transfer(id)
-                .filter(|transfer| transfer.key() == key && transfer.role() == role)
-                .map(|_| id)
+                .with_tx_body_transfer(id, |transfer| {
+                    transfer.key() == key && transfer.role() == role
+                })
+                .unwrap_or(false)
+                .then_some(id)
         })
     }
 
@@ -1962,14 +2121,14 @@ impl<S: Storage + BodySlots> Engine<S> {
         id: SlotId,
         requested: BlockValue,
     ) -> Result<OutgoingBlock, BlockTransferError> {
-        let transfer = self
+        let (role, filled) = self
             .storage
-            .tx_body_transfer(id)
+            .with_tx_body_transfer(id, |t| (t.role(), t.filled()))
             .ok_or(BlockTransferError::NoTransfer)?;
-        if transfer.role() != BlockRole::OutgoingBlock2 || requested.is_bert() {
+        if role != BlockRole::OutgoingBlock2 || requested.is_bert() {
             return Err(BlockTransferError::IdentityMismatch);
         }
-        let (block, range) = super::classic_block2_range(transfer.filled(), requested)?;
+        let (block, range) = super::classic_block2_range(filled, requested)?;
         Ok(OutgoingBlock::new(
             id,
             block,
@@ -2013,8 +2172,11 @@ impl<S: Storage + BodySlots> Engine<S> {
 
     /// [`Self::encode_block2_tx`] plus Observe (RFC 7641) on this block.
     ///
-    /// Use on the first block of a block-wise notification. Subsequent
-    /// blocks stay on [`Self::encode_block2_tx`]. Does not invent 2.31.
+    /// Use on the first block of a block-wise notification. A continuation
+    /// returns [`BlockTransferError::ObserveContinuation`] without consuming
+    /// the block. For subsequent GETs use [`Self::next_block2`] and encode
+    /// the response with the requesting exchange's token and the same ETag
+    /// (RFC 7959 §§2.6 and 3.4). Only 2.xx notifications may carry Observe.
     /// See `knowledge/rfcs/rfc7641.txt` and `knowledge/rfcs/rfc7959.txt`.
     /// Errors preserve outgoing progress and body bytes, as with [`Self::encode_block1_tx`].
     pub fn encode_block2_observe_tx(
@@ -2029,6 +2191,9 @@ impl<S: Storage + BodySlots> Engine<S> {
     where
         S: DatagramSlots,
     {
+        if !code.is_success() {
+            return Err(BlockTransferError::ObserveResponseCode);
+        }
         self.issue_and_encode_tx(
             body_id,
             tx_id,
@@ -2511,7 +2676,7 @@ impl<S: Storage + BodySlots> Engine<S> {
         };
         #[cfg(feature = "diagnostics")]
         super::WorkMetrics::add(&mut self.work_metrics.block_rx_staged_bytes, n);
-        self.apply_incoming(incoming, &tmp.as_ref()[..n])
+        self.apply_incoming_inner(incoming, &tmp.as_ref()[..n], false)
     }
 
     fn upload_slot(
@@ -2558,6 +2723,15 @@ impl<S: Storage + BodySlots> Engine<S> {
         &mut self,
         incoming: IncomingBlock<S::Token>,
         payload: &[u8],
+    ) -> Result<BlockProgress, BlockTransferError> {
+        self.apply_incoming_inner(incoming, payload, true)
+    }
+
+    fn apply_incoming_inner(
+        &mut self,
+        incoming: IncomingBlock<S::Token>,
+        payload: &[u8],
+        app_manages_refusal: bool,
     ) -> Result<BlockProgress, BlockTransferError> {
         let IncomingBlock {
             which,
@@ -2631,7 +2805,28 @@ impl<S: Storage + BodySlots> Engine<S> {
                 Err(BlockTransferError::LengthInconsistent)
             }
             Some((id, _)) if role.is_q_block() => self.write_q_block1(id, block, payload),
-            Some((id, _)) => self.write_block1(id, block, payload),
+            Some((id, _)) => {
+                let result = self.write_block1(id, block, payload);
+                // App ends a classic upload with 4.13 on actual byte overflow.
+                // Only this already matched continuation owns the partial body.
+                // Raw slot callers decide their own response and retention.
+                if app_manages_refusal && matches!(result, Err(BlockTransferError::Overflow)) {
+                    self.release_rx_body(id)?;
+                }
+                result
+            }
+            // RFC 9177 §4.6 requires an exact Size1. An oversized new upload
+            // cannot complete in this pool, so it never needs to own a slot.
+            None if app_manages_refusal
+                && role.is_q_block()
+                && expected
+                    .zip(capacity.rx_body_bytes)
+                    .is_some_and(|(size, limit)| {
+                        u32::try_from(limit).is_ok_and(|limit| size > limit)
+                    }) =>
+            {
+                Err(BlockTransferError::Overflow)
+            }
             None => {
                 let admitted = if role.is_q_block() {
                     self.admit_q_block1(key, block, payload, expected)
@@ -2680,8 +2875,9 @@ impl<S: Storage + BodySlots> Engine<S> {
             if let Some(id) = self.lookup_rx_body_role(key, role) {
                 if q_block
                     && self
-                        .rx_body_transfer(id)
-                        .is_some_and(|t| t.expected_len() != expected)
+                        .storage
+                        .with_rx_body_transfer(id, |t| t.expected_len() != expected)
+                        == Some(true)
                 {
                     return Err(BlockTransferError::LengthInconsistent);
                 }
@@ -2696,14 +2892,11 @@ impl<S: Storage + BodySlots> Engine<S> {
             } else {
                 self.admit_block2(key, block, payload, expected)?
             };
-            let transfer = self
-                .rx_body_transfer(id)
+            let (filled, complete) = self
+                .storage
+                .with_rx_body_transfer(id, |t| (t.filled(), t.is_complete()))
                 .ok_or(BlockTransferError::NoTransfer)?;
-            Ok(BlockProgress::new(
-                id,
-                transfer.filled(),
-                transfer.is_complete(),
-            ))
+            Ok(BlockProgress::new(id, filled, complete))
         })();
         self.metrics.tally_block(result.as_ref().map(|_| ()), false);
         result
@@ -2726,6 +2919,9 @@ impl<S: Storage + BodySlots> Engine<S> {
             .tx_body_transfer(body_id)
             .map(|transfer| transfer.issue_checkpoint());
         let result = match issue(&mut self.storage) {
+            Ok(issued) if observe_seq.is_some() && issued.block().num() != 0 => {
+                Err(BlockTransferError::ObserveContinuation)
+            }
             Ok(issued) => {
                 self.finish_outgoing_tx_observe(issued, body_id, tx_id, header, which, observe_seq)
             }

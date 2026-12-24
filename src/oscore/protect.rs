@@ -165,15 +165,16 @@ pub fn protect_request<const REQUESTS: usize, T: OwnedToken>(
         Some(ctx.sender_id()),
         out,
     )?;
-    let observe = plain.options().iter().any(is_observe);
-    if !observe
-        && plain.options().iter().any(|option| {
-            matches!(
-                option.number(),
-                OptionNumber::BLOCK2 | OptionNumber::Q_BLOCK2
-            )
-        })
-    {
+    let mut observe = false;
+    let mut block2 = false;
+    for option in plain.options() {
+        match option.number() {
+            OptionNumber::OBSERVE => observe = true,
+            OptionNumber::BLOCK2 | OptionNumber::Q_BLOCK2 => block2 = true,
+            _ => {}
+        }
+    }
+    if !observe && block2 {
         ctx.remember_download(plain.token(), request)?;
     } else {
         ctx.remember_live(plain.token(), request, observe)?;
@@ -187,15 +188,6 @@ pub fn unprotect_request<'a, const REQUESTS: usize, T: OwnedToken>(
     protected: &ParsedMessage<'_, T>,
     out: &'a mut [u8],
 ) -> Result<(ParsedMessage<'a, T>, RequestRef), Error> {
-    let (wire, request) = unprotect_request_wire(ctx, protected, out)?;
-    Ok((decode_owned::<T>(wire)?, request))
-}
-
-fn unprotect_request_wire<'a, const REQUESTS: usize, T: OwnedToken>(
-    ctx: &mut BoundedSecurityContext<REQUESTS, T>,
-    protected: &ParsedMessage<'_, T>,
-    out: &'a mut [u8],
-) -> Result<(&'a [u8], RequestRef), Error> {
     let header = parse_protected(protected)?;
     if !ctx.matches_recipient(header.kid, header.kid_context) {
         return Err(Error::Context);
@@ -210,11 +202,107 @@ fn unprotect_request_wire<'a, const REQUESTS: usize, T: OwnedToken>(
     let kid = header.kid.unwrap_or(&[]);
     let aad = Aad::new(kid, piv.as_bytes())?;
     let nonce = ctx.recipient_nonce(piv);
+    let (parsed, _, request) =
+        unprotect_request_staged(ctx, protected, kid, piv, &nonce, aad.as_bytes(), out)?;
+    Ok((parsed, request))
+}
+
+fn has_outer_class_u(outer_opts: crate::message::Options<'_>) -> bool {
+    outer_opts.into_iter().any(|opt| {
+        let n = opt.number().get();
+        !header::is_oscore(n) && header::classify(n) == OptionClass::Outer
+    })
+}
+
+fn unprotect_request_opened<'a, const REQUESTS: usize, T: OwnedToken>(
+    ctx: &mut BoundedSecurityContext<REQUESTS, T>,
+    protected: &ParsedMessage<'_, T>,
+    header: OscoreHeader<'_>,
+    out: &'a mut [u8],
+) -> Result<(ParsedMessage<'a, T>, &'a [u8], RequestRef), Error> {
+    if !ctx.matches_recipient(header.kid, header.kid_context) {
+        return Err(Error::Context);
+    }
+    let piv = header.piv.ok_or(Error::PartialIv)?;
+    if !ctx.replay_fresh(piv.seq()) {
+        return Err(Error::Replay);
+    }
+    if protected.payload().len() < TAG_LEN {
+        return Err(Error::MessageLength);
+    }
+    let pt_len = protected.payload().len() - TAG_LEN;
+    let kid = header.kid.unwrap_or(&[]);
+    let aad = Aad::new(kid, piv.as_bytes())?;
+    let nonce = ctx.recipient_nonce(piv);
+    let header_len = crate::message::header_prefix_len(protected.token())?;
+    let limit = out.len().min(INNER);
+    let total_len = header_len.saturating_sub(1).saturating_add(pt_len);
+    if pt_len > 0 && total_len <= limit && !has_outer_class_u(protected.options()) {
+        let pt_start = header_len - 1;
+        aead::open(
+            ctx.recipient_key(),
+            &nonce,
+            aad.as_bytes(),
+            protected.payload(),
+            &mut out[pt_start..total_len],
+        )?;
+        ctx.replay_accept(piv.seq());
+        let code = Code::from_raw(out[pt_start]);
+        if !code.is_request() {
+            out[pt_start..total_len].fill(0);
+            return Err(Error::MessageCode);
+        }
+        let (opts_len, payload_start, payload_len, opt_count) =
+            match crate::message::decode_options_payload_counted(&out[header_len..total_len]) {
+                Ok((opts, payload, count)) => {
+                    (opts.len(), total_len - payload.len(), payload.len(), count)
+                }
+                Err(err) => {
+                    out[pt_start..total_len].fill(0);
+                    return Err(Error::Parse(err));
+                }
+            };
+        if opt_count > OPT_SLOTS {
+            out[pt_start..total_len].fill(0);
+            return Err(Error::Options);
+        }
+        let (hdr, _) = crate::message::write_header_prefix(
+            &mut out[..header_len],
+            protected.ty(),
+            code,
+            protected.message_id(),
+            protected.token(),
+        )?;
+        let request = RequestRef::from_kid(kid, piv)?;
+        let wire = &out[..total_len];
+        let parsed = ParsedMessage::from_validated_parts(
+            hdr,
+            protected.token(),
+            &wire[header_len..header_len + opts_len],
+            &wire[payload_start..payload_start + payload_len],
+        );
+        return Ok((parsed, wire, request));
+    }
+    unprotect_request_staged(ctx, protected, kid, piv, &nonce, aad.as_bytes(), out)
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn unprotect_request_staged<'a, const REQUESTS: usize, T: OwnedToken>(
+    ctx: &mut BoundedSecurityContext<REQUESTS, T>,
+    protected: &ParsedMessage<'_, T>,
+    kid: &[u8],
+    piv: PartialIv,
+    nonce: &[u8; super::NONCE_LEN],
+    aad: &[u8],
+    out: &'a mut [u8],
+) -> Result<(ParsedMessage<'a, T>, &'a [u8], RequestRef), Error> {
     let mut plaintext = [0u8; INNER];
     let pt_len = aead::open(
         ctx.recipient_key(),
-        &nonce,
-        aad.as_bytes(),
+        nonce,
+        aad,
         protected.payload(),
         &mut plaintext,
     )?;
@@ -232,11 +320,12 @@ fn unprotect_request_wire<'a, const REQUESTS: usize, T: OwnedToken>(
         out,
     )?;
     let request = RequestRef::from_kid(kid, piv)?;
+    let wire = &out[..n];
     // Caller (App) holds `request` on the inbound exchange for
     // `protect_response`. The live Token table is the client in-flight
     // set (`protect_request` → `unprotect_response`); do not remember
     // here or sequential server Tokens saturate the outbound binding table.
-    Ok((&out[..n], request))
+    Ok((decode_owned::<T>(wire)?, wire, request))
 }
 
 /// See [`super::SecurityContext::protect_response`].
@@ -295,17 +384,22 @@ pub fn unprotect_response<'a, const REQUESTS: usize, T: OwnedToken>(
     request: RequestRef,
     out: &'a mut [u8],
 ) -> Result<ParsedMessage<'a, T>, Error> {
-    let (wire, _) = unprotect_response_candidates(ctx, protected, request, None, out)?;
-    decode_owned::<T>(wire)
+    let header = parse_protected(protected)?;
+    if protected.payload().len() < TAG_LEN {
+        return Err(Error::MessageLength);
+    }
+    let (parsed, _, _) = unprotect_response_staged(ctx, protected, header, request, None, out)?;
+    Ok(parsed)
 }
 
 impl<const REQUESTS: usize, T: OwnedToken> BoundedSecurityContext<REQUESTS, T> {
-    pub(crate) fn unprotect_request_wire<'a>(
+    pub(crate) fn unprotect_request_opened<'a>(
         &mut self,
         protected: &ParsedMessage<'_, T>,
+        header: OscoreHeader<'_>,
         out: &'a mut [u8],
-    ) -> Result<(&'a [u8], RequestRef), Error> {
-        unprotect_request_wire(self, protected, out)
+    ) -> Result<(ParsedMessage<'a, T>, &'a [u8], RequestRef), Error> {
+        unprotect_request_opened(self, protected, header, out)
     }
 
     #[cfg(test)]
@@ -314,34 +408,131 @@ impl<const REQUESTS: usize, T: OwnedToken> BoundedSecurityContext<REQUESTS, T> {
         protected: &ParsedMessage<'_, T>,
         out: &'a mut [u8],
     ) -> Result<(ParsedMessage<'a, T>, RequestRef), Error> {
-        let (wire, request) = self.unprotect_bound_response_wire(protected, out)?;
-        Ok((decode_owned::<T>(wire)?, request))
+        let header = parse_protected(protected)?;
+        let (parsed, _, request, _) =
+            self.unprotect_bound_response_opened(protected, header, out)?;
+        Ok((parsed, request))
     }
 
-    pub(crate) fn unprotect_bound_response_wire<'a>(
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn unprotect_bound_response_opened<'a>(
         &self,
         protected: &ParsedMessage<'_, T>,
+        header: OscoreHeader<'_>,
         out: &'a mut [u8],
-    ) -> Result<(&'a [u8], RequestRef), Error> {
-        let request = self.lookup(protected.token()).ok_or(Error::Context)?;
-        let observation = self
-            .observe_request(protected.token())
-            .filter(|old| *old != request);
-        unprotect_response_candidates(self, protected, request, observation, out)
+    ) -> Result<
+        (
+            ParsedMessage<'a, T>,
+            &'a [u8],
+            RequestRef,
+            Option<RequestRef>,
+        ),
+        Error,
+    > {
+        let (request, observe_req) = self
+            .lookup_with_observe(protected.token())
+            .ok_or(Error::Context)?;
+        let observation = observe_req.filter(|old| *old != request);
+        let (parsed, wire, accepted) = unprotect_response_candidates_opened(
+            self,
+            protected,
+            header,
+            request,
+            observation,
+            out,
+        )?;
+        Ok((parsed, wire, accepted, observe_req))
     }
 }
 
-fn unprotect_response_candidates<'a, const REQUESTS: usize, T: OwnedToken>(
+fn unprotect_response_candidates_opened<'a, const REQUESTS: usize, T: OwnedToken>(
     ctx: &BoundedSecurityContext<REQUESTS, T>,
     protected: &ParsedMessage<'_, T>,
+    header: OscoreHeader<'_>,
     request: RequestRef,
     fallback: Option<RequestRef>,
     out: &'a mut [u8],
-) -> Result<(&'a [u8], RequestRef), Error> {
-    let header = parse_protected(protected)?;
+) -> Result<(ParsedMessage<'a, T>, &'a [u8], RequestRef), Error> {
     if protected.payload().len() < TAG_LEN {
         return Err(Error::MessageLength);
     }
+    let pt_len = protected.payload().len() - TAG_LEN;
+    let header_len = crate::message::header_prefix_len(protected.token())?;
+    let limit = out.len().min(INNER);
+    let total_len = header_len.saturating_sub(1).saturating_add(pt_len);
+    if pt_len > 0 && total_len <= limit && !has_outer_class_u(protected.options()) {
+        let pt_start = header_len - 1;
+        let mut accepted = None;
+        for candidate in [Some(request), fallback].into_iter().flatten() {
+            let aad = Aad::new(candidate.kid(), candidate.piv().as_bytes())?;
+            let nonce = match header.piv {
+                Some(piv) => aead::nonce(ctx.common_iv(), ctx.recipient_id(), piv),
+                None => aead::nonce(ctx.common_iv(), candidate.kid(), candidate.piv()),
+            };
+            match aead::open(
+                ctx.recipient_key(),
+                &nonce,
+                aad.as_bytes(),
+                protected.payload(),
+                &mut out[pt_start..total_len],
+            ) {
+                Ok(_) => {
+                    accepted = Some(candidate);
+                    break;
+                }
+                Err(Error::Decrypt) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let request = accepted.ok_or(Error::Decrypt)?;
+        let code = Code::from_raw(out[pt_start]);
+        if !code.is_response() {
+            out[pt_start..total_len].fill(0);
+            return Err(Error::MessageCode);
+        }
+        let (opts_len, payload_start, payload_len, opt_count) =
+            match crate::message::decode_options_payload_counted(&out[header_len..total_len]) {
+                Ok((opts, payload, count)) => {
+                    (opts.len(), total_len - payload.len(), payload.len(), count)
+                }
+                Err(err) => {
+                    out[pt_start..total_len].fill(0);
+                    return Err(Error::Parse(err));
+                }
+            };
+        if opt_count > OPT_SLOTS {
+            out[pt_start..total_len].fill(0);
+            return Err(Error::Options);
+        }
+        let (hdr, _) = crate::message::write_header_prefix(
+            &mut out[..header_len],
+            protected.ty(),
+            code,
+            protected.message_id(),
+            protected.token(),
+        )?;
+        let wire = &out[..total_len];
+        let parsed = ParsedMessage::from_validated_parts(
+            hdr,
+            protected.token(),
+            &wire[header_len..header_len + opts_len],
+            &wire[payload_start..payload_start + payload_len],
+        );
+        return Ok((parsed, wire, request));
+    }
+    unprotect_response_staged(ctx, protected, header, request, fallback, out)
+}
+
+#[cold]
+#[inline(never)]
+fn unprotect_response_staged<'a, const REQUESTS: usize, T: OwnedToken>(
+    ctx: &BoundedSecurityContext<REQUESTS, T>,
+    protected: &ParsedMessage<'_, T>,
+    header: OscoreHeader<'_>,
+    request: RequestRef,
+    fallback: Option<RequestRef>,
+    out: &'a mut [u8],
+) -> Result<(ParsedMessage<'a, T>, &'a [u8], RequestRef), Error> {
     let mut plaintext = [0u8; INNER];
     let mut accepted = None;
     // At most two AEAD attempts, using the same fixed scratch. Decode and
@@ -380,7 +571,8 @@ fn unprotect_response_candidates<'a, const REQUESTS: usize, T: OwnedToken>(
         &plaintext[..len],
         out,
     )?;
-    Ok((&out[..n], request))
+    let wire = &out[..n];
+    Ok((decode_owned::<T>(wire)?, wire, request))
 }
 
 fn parse_protected<'a, T: OwnedToken>(
@@ -470,6 +662,7 @@ fn seal_message<T: OwnedToken>(
     kid: Option<&[u8]>,
     out: &mut [u8],
 ) -> Result<usize, Error> {
+    let mut plaintext_exceeds_inner = false;
     let direct: Result<usize, Error> = (|| {
         let prefix = encode_outer(
             plain.ty(),
@@ -489,14 +682,56 @@ fn seal_message<T: OwnedToken>(
         // INNER includes the authentication tag, exactly as in the staging path.
         let capacity = ciphertext.len().min(INNER);
         let ciphertext = &mut ciphertext[..capacity];
-        let pt_len = encode_plaintext(plain, ciphertext)?;
-        let ct_len = aead::seal_in_place(key, nonce, aad, pt_len, ciphertext)?;
-        Ok(prefix + 1 + ct_len)
+        let pt_len = match encode_plaintext(plain, ciphertext) {
+            Ok(len) => len,
+            Err(Error::BufferTooSmall)
+                if capacity == INNER
+                    || (capacity > 0
+                        && plain.payload().len() > INNER.saturating_sub(TAG_LEN + 2)
+                        && plain_options_valid_for_inner(plain.options())) =>
+            {
+                ciphertext.fill(0);
+                plaintext_exceeds_inner = true;
+                return Err(Error::BufferTooSmall);
+            }
+            Err(err) => {
+                ciphertext.fill(0);
+                return Err(err);
+            }
+        };
+        match aead::seal_in_place(key, nonce, aad, pt_len, ciphertext) {
+            Ok(ct_len) => Ok(prefix + 1 + ct_len),
+            Err(Error::BufferTooSmall) if pt_len + TAG_LEN > INNER => {
+                ciphertext.fill(0);
+                plaintext_exceeds_inner = true;
+                Err(Error::BufferTooSmall)
+            }
+            Err(err) => {
+                ciphertext.fill(0);
+                Err(err)
+            }
+        }
     })();
     match direct {
         Ok(n) => Ok(n),
+        Err(Error::BufferTooSmall) if plaintext_exceeds_inner => Err(Error::BufferTooSmall),
         Err(_) => seal_message_staged(plain, key, nonce, aad, piv, kid_context, kid, out),
     }
+}
+
+fn plain_options_valid_for_inner(options: &[Opt<'_>]) -> bool {
+    let mut prev = 0u16;
+    for opt in options {
+        let n = opt.number().get();
+        if header::is_oscore(n) || !header::classify(n).in_plaintext() {
+            continue;
+        }
+        if n < prev || opt.value().len() > 269 + 65535 {
+            return false;
+        }
+        prev = n;
+    }
+    true
 }
 
 #[cold]
@@ -544,6 +779,18 @@ fn encode_outer<T: OwnedToken>(
 ) -> Result<usize, Error> {
     let mut oscore = [0u8; 1 + MAX_PIV_LEN + 1 + MAX_ID_CONTEXT_LEN + MAX_ID_LEN];
     let oscore_n = header::encode_option(&mut oscore, piv, kid_context, kid)?;
+    let has_outer = inner_opts.iter().any(|opt| {
+        let n = opt.number().get();
+        !header::is_oscore(n) && header::encode_as_outer(n)
+    });
+    if !has_outer {
+        let opts = [Opt::oscore(&oscore[..oscore_n])];
+        let msg = Message::new(ty, code, mid)
+            .with_token(token)
+            .with_options(&opts)
+            .with_payload(ciphertext);
+        return Ok(msg.encode(out)?);
+    }
     let mut opts = OptionsBuilder::<OPT_SLOTS>::new();
     for opt in inner_opts {
         let n = opt.number().get();
@@ -844,5 +1091,95 @@ mod tests {
                 Err(Error::Encode(EncodeError::BufferTooSmall))
             );
         }
+    }
+
+    #[test]
+    fn direct_unprotect_matches_staged_for_requests_responses_and_errors() {
+        use super::super::DeriveParams;
+
+        let make_pair = || {
+            let client = BoundedSecurityContext::<4, extended::Token<13>>::derive(DeriveParams {
+                master_secret: b"direct-unprotect-secret",
+                master_salt: b"salt",
+                sender_id: b"cli",
+                recipient_id: b"srv",
+                id_context: b"ctx",
+            })
+            .unwrap();
+            let server = BoundedSecurityContext::<4, extended::Token<13>>::derive(DeriveParams {
+                master_secret: b"direct-unprotect-secret",
+                master_salt: b"salt",
+                sender_id: b"srv",
+                recipient_id: b"cli",
+                id_context: b"ctx",
+            })
+            .unwrap();
+            (client, server)
+        };
+        let (mut cli_a, mut srv_a) = make_pair();
+        let (mut cli_b, mut srv_b) = make_pair();
+        let token = extended::Token::<13>::new(b"extendedtoken").unwrap();
+        let cf = crate::ContentFormat::TEXT_PLAIN.encode();
+        let opts = [Opt::uri_path("temp"), Opt::content_format(&cf)];
+        let req = Message::new(Type::Confirmable, Code::POST, MessageId::new(42))
+            .with_token(token)
+            .with_options(&opts)
+            .with_payload(b"hello-direct");
+        let mut wire = [0u8; 256];
+        let n_a = cli_a.protect_request(&req, &mut wire).unwrap();
+        let n_b = cli_b.protect_request(&req, &mut [0u8; 256]).unwrap();
+        assert_eq!(n_a, n_b);
+
+        let outer = decode_with_token::<extended::Token<13>>(&wire[..n_a]).unwrap();
+        let hdr = parse_protected(&outer).unwrap();
+        let mut out_direct = [0xa5u8; 256];
+        let mut out_staged = [0xa5u8; 256];
+        let (p_direct, w_direct, r_direct) = srv_a
+            .unprotect_request_opened(&outer, hdr, &mut out_direct)
+            .unwrap();
+        let (p_staged, r_staged) = srv_b.unprotect_request(&outer, &mut out_staged).unwrap();
+        assert_eq!(p_direct, p_staged);
+        assert_eq!(r_direct, r_staged);
+        assert_eq!(
+            decode_with_token::<extended::Token<13>>(w_direct).unwrap(),
+            p_direct
+        );
+
+        // Response fast path matches staged path.
+        let resp = Message::new(Type::Acknowledgement, Code::CONTENT, MessageId::new(42))
+            .with_token(token)
+            .with_payload(b"response-body");
+        let mut rwire = [0u8; 256];
+        let rn = srv_a.protect_response(&resp, r_direct, &mut rwire).unwrap();
+        let router = decode_with_token::<extended::Token<13>>(&rwire[..rn]).unwrap();
+        let rhdr = parse_protected(&router).unwrap();
+        let mut rout_direct = [0xa5u8; 256];
+        let mut rout_staged = [0xa5u8; 256];
+        let (rp_direct, rw_direct, rr_direct, _) = cli_a
+            .unprotect_bound_response_opened(&router, rhdr, &mut rout_direct)
+            .unwrap();
+        let rp_staged = cli_b
+            .unprotect_response(&router, r_staged, &mut rout_staged)
+            .unwrap();
+        assert_eq!(rp_direct, rp_staged);
+        assert_eq!(rr_direct, r_direct);
+        assert_eq!(
+            decode_with_token::<extended::Token<13>>(rw_direct).unwrap(),
+            rp_direct
+        );
+
+        // Tampered tag zeroes the decrypted output slice and leaves replay untouched.
+        let mut tampered = rwire;
+        tampered[rn - 1] ^= 0xff;
+        let t_outer = decode_with_token::<extended::Token<13>>(&tampered[..rn]).unwrap();
+        let t_hdr = parse_protected(&t_outer).unwrap();
+        let mut bad_out = [0xccu8; 256];
+        assert_eq!(
+            cli_a.unprotect_bound_response_opened(&t_outer, t_hdr, &mut bad_out),
+            Err(Error::Decrypt)
+        );
+        let hlen = crate::message::header_prefix_len(token).unwrap();
+        let pt_len = t_outer.payload().len() - TAG_LEN;
+        assert!(bad_out[hlen - 1..hlen - 1 + pt_len].iter().all(|&b| b == 0));
     }
 }

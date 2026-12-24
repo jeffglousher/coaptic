@@ -252,6 +252,16 @@ pub(crate) type InboundError = OscoreError;
 pub(crate) type InboundError = core::convert::Infallible;
 
 #[cfg(feature = "oscore")]
+pub(crate) const fn has_request(request: Request) -> bool {
+    request.is_some()
+}
+
+#[cfg(not(feature = "oscore"))]
+pub(crate) const fn has_request(_request: Request) -> bool {
+    false
+}
+
+#[cfg(feature = "oscore")]
 pub(crate) const fn no_request() -> Request {
     None
 }
@@ -309,26 +319,26 @@ pub(crate) fn inbound<'a, const REQUESTS: usize, K: OwnedToken>(
     let Some(ctx) = selected_mut(ctx, peer.association())? else {
         return Ok(None);
     };
-    if parsed.oscore().is_some() {
+    if let Some(oscore_value) = parsed.oscore() {
+        if parsed.payload().is_empty() {
+            return Err(OscoreError::MessageLength);
+        }
+        let header = crate::oscore::OscoreHeader::parse(oscore_value)?;
         // Keep the opened wire in the caller's local owner, but initialize it
         // only after context selection and the OSCORE-option check.
         let scratch = scratch();
         let mut response_state = ResponseState::None;
-        let (wire, request) = if parsed.code().is_request() {
-            checkpoint.track_request(ctx, |ctx| ctx.unprotect_request_wire(parsed, scratch))?
-        } else {
-            ctx.unprotect_bound_response_wire(parsed, scratch)?
-        };
-        let inner: ParsedMessage<'a, K> =
-            crate::message::decode_with_token(wire).map_err(|error| match error {
-                crate::message::TokenDecodeError::Malformed(error) => OscoreError::Parse(error),
-                crate::message::TokenDecodeError::Capacity(_) => OscoreError::MessageLength,
+        let (inner, wire, request, observe_req) = if parsed.code().is_request() {
+            let (inner, wire, request) = checkpoint.track_request(ctx, |ctx| {
+                ctx.unprotect_request_opened(parsed, header, scratch)
             })?;
+            (inner, wire, request, None)
+        } else {
+            ctx.unprotect_bound_response_opened(parsed, header, scratch)?
+        };
         if !parsed.code().is_request() {
-            let header =
-                crate::oscore::OscoreHeader::parse(parsed.oscore().ok_or(OscoreError::Header)?)?;
             let observe = inner.observe().is_some();
-            if observe && ctx.observe_request(parsed.token()) != Some(request) {
+            if observe && observe_req != Some(request) {
                 // Response to a non-Observe request must not carry Inner Observe.
                 return Err(OscoreError::Replay);
             }
@@ -359,7 +369,7 @@ pub(crate) fn inbound<'a, const REQUESTS: usize, K: OwnedToken>(
                 } else {
                     // One no-PIV response is permitted for a request, including
                     // from independent peers. Others need fresh response PIVs.
-                    if ctx.observe_request(parsed.token()) == Some(request) {
+                    if observe_req == Some(request) {
                         ctx.notification_fresh(parsed.token(), None)?;
                         response_state = ResponseState::Notification(parsed.token(), None);
                     } else {
@@ -471,6 +481,28 @@ pub(crate) fn encode_notification<S: Storage + DatagramSlots, E, const REQUESTS:
         .encode_tx(tx, msg)
         .map(|_| ())
         .map_err(super::Error::from)
+}
+
+pub(crate) fn stage_message<E, const REQUESTS: usize, K: OwnedToken>(
+    ctx: &Field<REQUESTS, K>,
+    peer: Endpoint,
+    request: Request,
+    msg: &Message<'_, K>,
+    out: &mut [u8],
+) -> Result<usize, super::Error<E>> {
+    #[cfg(not(feature = "oscore"))]
+    let _ = (ctx, request, peer);
+    #[cfg(feature = "oscore")]
+    if let Some(oscore) = selected(ctx, peer.association()).map_err(super::Error::Oscore)? {
+        let Some(request) = request else {
+            return Err(protect_err(OscoreError::Context));
+        };
+        return oscore
+            .protect_response(msg, request, out)
+            .map_err(protect_err);
+    }
+    crate::message::encode(msg, out)
+        .map_err(|error| super::Error::Message(SlotMessageError::Encode(error)))
 }
 
 pub(crate) fn stage_notification<E, const REQUESTS: usize, K: OwnedToken>(
@@ -671,8 +703,15 @@ where
         return Ok(());
     };
     if projected.ty() == Type::Confirmable
-        && let super::Replay::Hit(outcome) =
-            super::replay_con_request(engine, io, peer, &projected, now_ms, dedup_closed)
+        && let super::Replay::Hit(outcome) = super::replay_con_request(
+            engine,
+            io,
+            peer,
+            projected.message_id(),
+            projected.code(),
+            now_ms,
+            dedup_closed,
+        )
     {
         return outcome;
     }

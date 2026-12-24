@@ -885,8 +885,12 @@ impl<'a, T: OwnedToken> Response<'a, T> {
     /// [`Self::payload_copy_full`].
     #[must_use]
     pub fn payload_borrowed(mut self, payload: &'a [u8]) -> Self {
-        self.payload = Payload::Borrowed(payload);
-        self.payload_src_len = payload.len();
+        self.payload = if payload.is_empty() {
+            Payload::Empty
+        } else {
+            Payload::Borrowed(payload)
+        };
+        self.payload_src_len = src_len(payload.len());
         self
     }
 
@@ -932,6 +936,9 @@ impl<'a, T: OwnedToken> Response<'a, T> {
     // A Response<'static> can also own inline bytes; borrowing those past the
     // response's lifetime would not be valid.
     pub(crate) fn static_payload(&self) -> Option<&'static [u8]> {
+        if self.payload().is_empty() {
+            return Some(&[]);
+        }
         match self.payload {
             Payload::Static(bytes) => Some(bytes),
             _ => None,
@@ -1292,6 +1299,59 @@ impl<R: ResidentScratch> DispatchScratch for SharedScratch<R> {
     }
 }
 
+/// Retained blockwise snapshot for a deferred response.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct DeferredSnapshot(
+    pub(super) crate::storage::SlotId,
+    pub(super) super::client::ReplyHeader,
+);
+
+/// Storage for [`DeferredSnapshot`], zero-sized when blockwise is disabled.
+#[doc(hidden)]
+pub trait DeferredSnapshotSlot: Copy {
+    const EMPTY: Self;
+    fn get(&self) -> Option<DeferredSnapshot>;
+    fn as_ref(&self) -> Option<&DeferredSnapshot>;
+    fn set(&mut self, value: Option<DeferredSnapshot>);
+    #[inline]
+    fn is_some(&self) -> bool {
+        self.as_ref().is_some()
+    }
+}
+
+impl DeferredSnapshotSlot for () {
+    const EMPTY: Self = ();
+    #[inline]
+    fn get(&self) -> Option<DeferredSnapshot> {
+        None
+    }
+    #[inline]
+    fn as_ref(&self) -> Option<&DeferredSnapshot> {
+        None
+    }
+    #[inline]
+    fn set(&mut self, value: Option<DeferredSnapshot>) {
+        debug_assert!(value.is_none());
+    }
+}
+
+impl DeferredSnapshotSlot for Option<DeferredSnapshot> {
+    const EMPTY: Self = None;
+    #[inline]
+    fn get(&self) -> Option<DeferredSnapshot> {
+        *self
+    }
+    #[inline]
+    fn as_ref(&self) -> Option<&DeferredSnapshot> {
+        Option::as_ref(self)
+    }
+    #[inline]
+    fn set(&mut self, value: Option<DeferredSnapshot>) {
+        *self = value;
+    }
+}
+
 /// Selects reusable dispatch storage, sharing the client hold when blockwise.
 #[doc(hidden)]
 pub trait AppAssembled<const BLOCK_WISE: bool> {
@@ -1299,6 +1359,8 @@ pub trait AppAssembled<const BLOCK_WISE: bool> {
     type Buf<S: DatagramSlots>: Default;
     /// Datagram-only providers carry no borrowed owner across suspension.
     type Provider<'a, S: DatagramSlots + 'a>: DispatchScratch;
+    /// Deferred blockwise snapshot slot (`()` when blockwise is disabled).
+    type DeferredSnap: DeferredSnapshotSlot;
     fn provider<'a, S: DatagramSlots + 'a>(buf: &'a mut Self::Buf<S>) -> Self::Provider<'a, S>;
     /// Copy collected bytes, or do nothing when blockwise is disabled.
     fn store<S: DatagramSlots>(buf: &mut Self::Buf<S>, src: &[u8]);
@@ -1309,6 +1371,7 @@ pub trait AppAssembled<const BLOCK_WISE: bool> {
 impl<P: MemoryProfile> AppAssembled<false> for P {
     type Buf<S: DatagramSlots> = ();
     type Provider<'a, S: DatagramSlots + 'a> = DatagramDispatch<S::RxScratch>;
+    type DeferredSnap = ();
     fn provider<'a, S: DatagramSlots + 'a>(_buf: &'a mut Self::Buf<S>) -> Self::Provider<'a, S> {
         DatagramDispatch::default()
     }
@@ -1321,6 +1384,7 @@ impl<P: MemoryProfile> AppAssembled<false> for P {
 impl<P: MemoryProfile> AppAssembled<true> for P {
     type Buf<S: DatagramSlots> = SharedScratch<S::ResidentRxScratch>;
     type Provider<'a, S: DatagramSlots + 'a> = &'a mut SharedScratch<S::ResidentRxScratch>;
+    type DeferredSnap = Option<DeferredSnapshot>;
     fn provider<'a, S: DatagramSlots + 'a>(buf: &'a mut Self::Buf<S>) -> Self::Provider<'a, S> {
         buf
     }

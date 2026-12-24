@@ -12,8 +12,8 @@ The [IETF plan](../IETF-RFC-PLAN.md) owns role selection and compliance levels.
   unprotected operation or pairwise OSCORE. `coaps` URI parsing identifies a
   required DTLS transport; parsing does not supply that transport.
 - **Discovery:** enabled Site origin `/.well-known/core`, root-relative links,
-  static borrowed route metadata, borrowed Link Format parsing and absolute
-  `coap`/`coaps` URI views. Unsupported unicast filters are ignored.
+  RFC 6690 §4.1 unicast query filtering, static borrowed route metadata,
+  borrowed Link Format parsing and absolute `coap`/`coaps` URI views.
 - **Extended tokens:** RFC 8974 UDP with profile-selected owned capacity and an
   eight-byte compact default. Caller packet/scratch/header capacities remain
   independent limits. Reliable transport signaling and stateless-client state
@@ -62,10 +62,11 @@ The [origin discovery ledger](RFC6690.md) gives exact original clause mappings.
   refusal. Parsing is incremental: consume the iterator to validate the whole
   document. Anchor/URI resolution and extension-specific semantics stay caller-owned.
 - **Sections 4–4.1:** [Site](../../src/app/site.rs) supplies enabled GET discovery,
-  Content-Format, empty catalog and query-ignore behavior; route metadata changes
-  the catalog ETag. [Site metadata tests](../../src/app/site_metadata_tests.rs)
-  prove replacement/removal, refusal/recovery and one borrowed pointer per route.
-  Existing [App discovery tests](../../src/app/tests.rs) prove wire URI identity.
+  Content-Format, empty catalog and zero-allocation query filtering (`href`,
+  core attributes, extensions, prefix and empty-prefix `*`); route metadata
+  and filters change the catalog ETag. [Site metadata tests](../../src/app/site_metadata_tests.rs)
+  prove replacement/removal, query filtering, refusal/recovery and one borrowed
+  pointer per route. Existing [App discovery tests](../../src/app/tests.rs) prove wire URI identity.
 - **Proof boundary:** direct tests do not qualify an independent discovery client,
   protected remote interoperability, default-port deployment or multicast.
   RFC 9423 registry relevance does not imply every registered extension's semantics.

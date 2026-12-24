@@ -485,9 +485,11 @@ where
                 && current.endpoint() == endpoint)
                 .then_some(current);
         }
-        if peer_at_nstart(self.tx.slot_count(), endpoint, |sid| {
-            self.pending_con(sid).map(PendingCon::endpoint)
-        }) {
+        if self.tx.has_pending()
+            && peer_at_nstart(self.tx.slot_count(), endpoint, |sid| {
+                self.pending_con(sid).map(PendingCon::endpoint)
+            })
+        {
             return None;
         }
         DatagramBytes::set_endpoint(&mut self.tx, id, endpoint).ok()?;
@@ -537,9 +539,10 @@ where
             return None;
         }
         if !record_admission(existing, message_id, endpoint, || {
-            peer_at_nstart(self.tx.slot_count(), endpoint, |sid| {
-                self.pending_con(sid).map(PendingCon::endpoint)
-            })
+            self.tx.has_pending()
+                && peer_at_nstart(self.tx.slot_count(), endpoint, |sid| {
+                    self.pending_con(sid).map(PendingCon::endpoint)
+                })
         })? {
             return Some(id);
         }
@@ -564,6 +567,21 @@ where
         Some(id)
     }
 
+    fn take_pending_con_at(
+        &mut self,
+        id: SlotId,
+        message_id: MessageId,
+        endpoint: Endpoint,
+    ) -> Option<SlotId> {
+        if self.pending_con(id).is_some_and(|p| {
+            p.message_id() == message_id && p.endpoint() == endpoint && p.rto().is_started()
+        }) && DatagramBytes::clear_pending_mid(&mut self.tx, id).is_ok()
+        {
+            return Some(id);
+        }
+        self.take_pending_con(message_id, endpoint)
+    }
+
     fn pending_con(&self, id: SlotId) -> Option<PendingCon> {
         let message_id = DatagramBytes::pending_mid(&self.tx, id)?;
         let endpoint = DatagramBytes::endpoint(&self.tx, id)?;
@@ -571,7 +589,18 @@ where
         Some(PendingCon::new(message_id, endpoint, id).with_rto(rto))
     }
 
+    fn has_pending_cons(&self) -> bool {
+        DatagramBytes::has_pending(&self.tx)
+    }
+
+    fn pending_con_count(&self) -> Option<usize> {
+        Some(DatagramBytes::pending_count(&self.tx))
+    }
+
     fn peek_retransmit(&self, now_ms: u64) -> Option<PendingCon> {
+        if !DatagramBytes::has_pending(&self.tx) {
+            return None;
+        }
         let due = next_due_slot(self.tx.slot_count(), self.retransmit_cursor, now_ms, |id| {
             self.pending_con(id)
         })?;
@@ -604,12 +633,65 @@ where
 impl<P: MemoryProfile, B> DedupSlots for Memory<P, B>
 where
     P::Dedup: DedupStore,
+    P::TxDatagram: DatagramBytes,
 {
     fn try_store_app_dedup(&mut self, entry: DedupEntry) -> Option<bool> {
         let tx = &mut self.tx;
+        let skip = entry.tx_pin();
         self.dedup.try_store_app(entry, |pin| {
+            if Some(pin) != skip {
+                let _ = tx.release(pin);
+            }
+        })
+    }
+
+    fn try_store_app_dedup_reply(
+        &mut self,
+        key: DedupKey,
+        due_ms: u64,
+        replay: Option<&[u8]>,
+        tx_pin: Option<SlotId>,
+    ) -> Option<bool> {
+        let tx = &mut self.tx;
+        self.dedup
+            .try_store_app_reply(key, due_ms, replay, tx_pin, |pin| {
+                if Some(pin) != tx_pin {
+                    let _ = tx.release(pin);
+                }
+            })
+    }
+
+    fn try_store_app_dedup_tx(
+        &mut self,
+        tx_slot: SlotId,
+        key: DedupKey,
+        due_ms: u64,
+    ) -> Option<(bool, bool)> {
+        if !self.tx.is_occupied(tx_slot) || self.tx.is_pinned(tx_slot) {
+            return None;
+        }
+        let len = self.tx.payload(tx_slot)?.len();
+        if len == 0 {
+            return Some((false, false));
+        }
+        let inline = len <= DedupEntry::REPLAY_MAX;
+        self.dedup
+            .try_store_app_from_tx(key, due_ms, inline, tx_slot, &mut self.tx)
+    }
+
+    fn try_expire_dedup(&mut self, now_ms: u64) -> bool {
+        let tx = &mut self.tx;
+        self.dedup.try_expire(now_ms, |pin| {
             let _ = tx.release(pin);
         })
+    }
+
+    fn dedup_expiry_check(&self, now_ms: u64) -> super::DedupExpiry {
+        self.dedup.expiry_check(now_ms)
+    }
+
+    fn finish_dedup_expiry(&mut self, lower_bound_ms: u64) {
+        self.dedup.finish_expiry(lower_bound_ms);
     }
 
     fn insert_dedup(&mut self, entry: DedupEntry) -> Option<SlotId> {
@@ -626,6 +708,10 @@ where
 
     fn dedup_entry_ref(&self, id: SlotId) -> Option<&DedupEntry> {
         self.dedup.entry_ref(id)
+    }
+
+    fn dedup_occupied_count(&self) -> Option<usize> {
+        Some(self.dedup.occupied_count())
     }
 }
 
@@ -648,6 +734,10 @@ where
 
     fn exchange_entry(&self, id: SlotId) -> Option<ExchangeEntry<P::Token>> {
         self.exchange.entry(id)
+    }
+
+    fn exchange_occupied_count(&self) -> Option<usize> {
+        Some(self.exchange.exchange_count())
     }
 }
 
@@ -687,6 +777,10 @@ where
 
     fn lookup_observe(&self, key: ObserveKey<P::Token>) -> Option<SlotId> {
         self.observe.lookup(key)
+    }
+
+    fn observe_occupied_count(&self) -> Option<usize> {
+        Some(self.observe.occupied_count())
     }
 
     fn remove_observe(&mut self, key: ObserveKey<P::Token>) -> bool {
@@ -755,6 +849,14 @@ impl<P: MemoryProfile> BodySlots for Memory<P> {
 
     fn tx_body_transfer(&self, _id: SlotId) -> Option<BlockTransfer<P::Token>> {
         None
+    }
+
+    fn rx_body_occupied_count(&self) -> Option<usize> {
+        Some(0)
+    }
+
+    fn tx_body_occupied_count(&self) -> Option<usize> {
+        Some(0)
     }
 
     fn lookup_rx_body(&self, _key: BlockKey<P::Token>) -> Option<SlotId> {
@@ -1000,6 +1102,7 @@ impl<P: MemoryProfile> BodySlots for Memory<P, WithBodies<P>>
 where
     P::RxBody: BodyOps<P::Token>,
     P::TxBody: BodyOps<P::Token>,
+    P::TxDatagram: DatagramBytes,
 {
     #[allow(clippy::too_many_arguments)]
     fn replace_observe_body(
@@ -1011,6 +1114,7 @@ where
         previous: Option<SlotId>,
         transfer: BlockTransfer<Self::Token>,
         payload: &[u8],
+        static_payload: Option<&'static [u8]>,
     ) -> Result<(), super::PendingReplaceError>
     where
         Self: Storage + PendingCons + ObserveSlots,
@@ -1024,6 +1128,7 @@ where
             previous,
             transfer,
             payload,
+            static_payload,
         )
     }
 
@@ -1057,6 +1162,37 @@ where
 
     fn tx_body_transfer(&self, id: SlotId) -> Option<BlockTransfer<P::Token>> {
         self.bodies.tx.transfer(id)
+    }
+
+    fn with_tx_body_transfer<R>(
+        &self,
+        id: SlotId,
+        read: impl FnOnce(&BlockTransfer<P::Token>) -> R,
+    ) -> Option<R> {
+        self.bodies.tx.transfer_ref(id).map(read)
+    }
+
+    fn rx_body_occupied_count(&self) -> Option<usize> {
+        Some(self.bodies.rx.occupied_count())
+    }
+
+    fn tx_body_occupied_count(&self) -> Option<usize> {
+        Some(self.bodies.tx.occupied_count())
+    }
+
+    fn with_tx_body_slice_and_tx_buf<R>(
+        &mut self,
+        body: SlotId,
+        range: core::ops::Range<usize>,
+        tx: SlotId,
+        f: impl FnOnce(&[u8], &mut [u8]) -> R,
+    ) -> Option<R>
+    where
+        Self: DatagramSlots,
+    {
+        let slice = self.bodies.tx.payload(body)?.get(range)?;
+        let buf = DatagramBytes::payload_mut(&mut self.tx, tx)?;
+        Some(f(slice, buf))
     }
 
     fn set_tx_body_transfer(

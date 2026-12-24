@@ -510,10 +510,17 @@ struct QWindow {
     mask: u16,
     final_num: Option<u32>,
     final_payload_len: u16,
-    /// NUM whose first acceptance completed a `MAX_PAYLOADS_SET`.
-    continue_trigger: Option<u32>,
-    /// Q-Block NUM acknowledged by that completion.
-    continue_ack: Option<u32>,
+    control: QControl,
+}
+
+// The receiver's cached Continue, a notification MID and an ordinary
+// sender's deadline are mutually exclusive. Static backing stays independent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum QControl {
+    None,
+    Continue { trigger: u32, ack: u32 },
+    Notification(crate::message::MessageId),
+    PlainDeadline(u64),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -937,8 +944,7 @@ impl<T: OwnedToken> BlockTransfer<T> {
                 mask: 0,
                 final_num: None,
                 final_payload_len: 0,
-                continue_trigger: None,
-                continue_ack: None,
+                control: QControl::None,
             }),
             q_receive: BodyRetention::None,
             request_binding: None,
@@ -1033,8 +1039,7 @@ impl<T: OwnedToken> BlockTransfer<T> {
                 mask: 0,
                 final_num: None,
                 final_payload_len: 0,
-                continue_trigger: None,
-                continue_ack: None,
+                control: QControl::None,
             }),
         )
     }
@@ -1222,13 +1227,13 @@ impl<T: OwnedToken> BlockTransfer<T> {
 
     /// Acknowledged NUM when `num` is the block that completed the latest set.
     pub(crate) fn q_continue_for(&self, num: u32) -> Option<u32> {
-        match self.q {
-            Some(q) if q.continue_trigger == Some(num) => q.continue_ack,
+        match self.q?.control {
+            QControl::Continue { trigger, ack } if trigger == num => Some(ack),
             _ => None,
         }
     }
 
-    /// Retain code, Content-Format and Max-Age for a large notification body.
+    /// Retain code, Content-Format and Max-Age for a response snapshot.
     pub(crate) fn remember_notification(
         &mut self,
         code: crate::message::Code,
@@ -1269,7 +1274,32 @@ impl<T: OwnedToken> BlockTransfer<T> {
         }
     }
 
+    // A stalled ordinary NON response must also return its slot. Keep this
+    // deadline distinct from a notification's sequence and retry state.
+    pub(crate) fn expire_plain_q_at(&mut self, deadline: u64) {
+        debug_assert_eq!(self.role, BlockRole::OutgoingQBlock2);
+        debug_assert!(self.q_observe_sequence().is_none());
+        self.q.as_mut().expect("outgoing Q window").control = QControl::PlainDeadline(deadline);
+    }
+
+    pub(crate) fn plain_q_snapshot(&self) -> bool {
+        matches!(
+            self.q,
+            Some(QWindow {
+                control: QControl::PlainDeadline(_),
+                ..
+            })
+        ) && matches!(self.q_receive, BodyRetention::None)
+    }
+
     pub(crate) const fn terminal_deadline(&self) -> Option<u64> {
+        if let Some(QWindow {
+            control: QControl::PlainDeadline(due),
+            ..
+        }) = self.q
+        {
+            return Some(due);
+        }
         if matches!(
             self.role,
             BlockRole::OutgoingBlock2 | BlockRole::OutgoingQBlock2
@@ -1391,9 +1421,10 @@ impl<T: OwnedToken> BlockTransfer<T> {
 
     pub(crate) fn q_observe_last_mid(&self) -> Option<crate::message::MessageId> {
         self.q_observe_sequence()?;
-        self.q?
-            .continue_ack
-            .map(|mid| crate::message::MessageId::new(mid as u16))
+        match self.q?.control {
+            QControl::Notification(mid) => Some(mid),
+            _ => None,
+        }
     }
 
     pub(crate) fn set_q_observe_pending_mid(&mut self, mid: Option<crate::message::MessageId>) {
@@ -1404,11 +1435,11 @@ impl<T: OwnedToken> BlockTransfer<T> {
     pub(crate) fn set_q_observe_last_mid(&mut self, mid: Option<crate::message::MessageId>) {
         debug_assert!(self.q_observe_sequence().is_some());
         if let Some(window) = self.q.as_mut() {
-            window.continue_ack = mid.map(|mid| u32::from(mid.get()));
+            window.control = mid.map_or(QControl::None, QControl::Notification);
         }
     }
 
-    /// Outgoing notification bodies reuse the inactive upload-binding area.
+    /// Outgoing response snapshots reuse the inactive upload-binding area.
     pub(crate) fn retain_observe_selection(&mut self, selection: Option<super::ObserveSelection>) {
         self.request_binding = selection.map(|selection| RequestBinding {
             bytes: selection.bytes,
@@ -1652,14 +1683,16 @@ impl<T: OwnedToken> BlockTransfer<T> {
     /// stored. Duplicates and NUMs outside that window are rejected. The window
     /// advances when every slot in the current `MAX_PAYLOADS_SET` is filled.
     /// The body completes when the M=0 block is stored and the prefix has no
-    /// gaps. See `knowledge/rfcs/rfc9177.txt`.
+    /// gaps. Outgoing and classic transfers return
+    /// [`BlockTransferError::IdentityMismatch`] without changing the window.
+    /// See `knowledge/rfcs/rfc9177.txt`.
     pub fn accept_q_incoming(
         &mut self,
         block: BlockValue,
         payload_len: usize,
         capacity: usize,
     ) -> Result<usize, BlockTransferError> {
-        if !self.role.is_q_block() {
+        if !self.role.is_incoming() || !self.role.is_q_block() {
             return Err(BlockTransferError::IdentityMismatch);
         }
         if block.is_bert() {
@@ -1716,8 +1749,10 @@ impl<T: OwnedToken> BlockTransfer<T> {
                 .base
                 .checked_add(u32::from(BlockTransfer::MAX_PAYLOADS) - 1)
                 .ok_or(BlockTransferError::Overflow)?;
-            q.continue_trigger = Some(block.num());
-            q.continue_ack = Some(ack);
+            q.control = QControl::Continue {
+                trigger: block.num(),
+                ack,
+            };
             q.base = q
                 .base
                 .checked_add(u32::from(BlockTransfer::MAX_PAYLOADS))

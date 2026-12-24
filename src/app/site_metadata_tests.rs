@@ -173,3 +173,241 @@ fn metadata_adds_only_one_pointer_to_each_route_and_no_catalog_buffer() {
         size_of::<LinkFormatScratch<1>>()
     );
 }
+
+fn dispatch_query<'a, const N: usize>(
+    site: &Site<N>,
+    queries: &[&[u8]],
+    scratch: &'a mut [u8],
+) -> Response<'a> {
+    use crate::message::{Message, MessageId, Opt, OptionNumber, OptionsBuilder, Type, encode};
+    let mut opts = OptionsBuilder::<10>::new();
+    opts.push(Opt::uri_path(".well-known")).unwrap();
+    opts.push(Opt::uri_path("core")).unwrap();
+    for query in queries {
+        opts.push(Opt::new(OptionNumber::URI_QUERY, query)).unwrap();
+    }
+    let message =
+        Message::new(Type::Confirmable, Code::GET, MessageId::new(1)).with_options(opts.as_slice());
+    let mut wire = [0u8; 256];
+    let len = encode(&message, &mut wire).unwrap();
+    let request = crate::app::request::DecodedTestRequest::new(
+        decode(&wire[..len]).unwrap(),
+        Endpoint::v4([192, 0, 2, 1], 5683),
+    )
+    .unwrap();
+    site.dispatch(request.view(), scratch)
+}
+
+#[test]
+fn discovery_query_filtering_covers_core_attributes_prefixes_and_extensions() {
+    static TEMP: Metadata<'static> = Metadata {
+        resource_types: Some("temperature-c core.sen-temp"),
+        interfaces: Some("sensor core.s"),
+        content_formats: &[0, 50],
+        size_estimate: Some(1024),
+        observable: true,
+        extensions: &[
+            Extension {
+                name: "title",
+                value: Some("Kitchen \"sensor\""),
+            },
+            Extension {
+                name: "ed-csuite",
+                value: Some("0"),
+            },
+            Extension {
+                name: "ed-csuite",
+                value: Some("2"),
+            },
+            Extension {
+                name: "osc",
+                value: None,
+            },
+            Extension {
+                name: "empty",
+                value: Some(""),
+            },
+        ],
+    };
+    static LIGHT: Metadata<'static> = Metadata {
+        resource_types: Some("light-lux"),
+        interfaces: Some("actuator"),
+        content_formats: &[40],
+        size_estimate: Some(u64::MAX),
+        observable: false,
+        extensions: &[
+            Extension {
+                name: "rel",
+                value: Some("alternate describedby"),
+            },
+            Extension {
+                name: "rev",
+                value: Some("parent canonical"),
+            },
+        ],
+    };
+    let mut site = Site::<3>::new();
+    site.route("sensors/temp", super::super::get(handler))
+        .route("sensors/light", super::super::get(handler))
+        .route(&["a/b"], super::super::get(handler))
+        .well_known_core();
+    site.set_discovery_metadata("sensors/temp", Some(&TEMP))
+        .unwrap();
+    site.set_discovery_metadata("sensors/light", Some(&LIGHT))
+        .unwrap();
+
+    let mut scratch = [0u8; 512];
+    let targets = |queries: &[&[u8]], scratch: &mut [u8]| -> std::vec::Vec<std::string::String> {
+        let response = dispatch_query(&site, queries, scratch);
+        assert_eq!(response.code(), Code::CONTENT);
+        assert_eq!(response.format(), Some(ContentFormat::LINK_FORMAT));
+        let text = core::str::from_utf8(response.payload()).unwrap();
+        link_format::parse(text)
+            .map(|link| std::string::String::from(link.unwrap().target()))
+            .collect()
+    };
+
+    // Unfiltered returns every registered route.
+    assert_eq!(
+        targets(&[], &mut scratch),
+        ["/sensors/temp", "/sensors/light", "/a%2Fb"]
+    );
+    // Multi-value rt/if/ct exact, prefix, and empty-prefix matching (case-insensitive names).
+    assert_eq!(
+        targets(&[b"rt=core.sen-temp"], &mut scratch),
+        ["/sensors/temp"]
+    );
+    assert_eq!(targets(&[b"RT=temp*"], &mut scratch), ["/sensors/temp"]);
+    assert_eq!(
+        targets(&[b"rt=*"], &mut scratch),
+        ["/sensors/temp", "/sensors/light"]
+    );
+    assert_eq!(targets(&[b"if=core.s"], &mut scratch), ["/sensors/temp"]);
+    assert_eq!(targets(&[b"if=act*"], &mut scratch), ["/sensors/light"]);
+    assert_eq!(targets(&[b"ct=50"], &mut scratch), ["/sensors/temp"]);
+    assert_eq!(targets(&[b"ct=4*"], &mut scratch), ["/sensors/light"]);
+    assert_eq!(
+        targets(&[b"ct=00"], &mut scratch),
+        std::vec::Vec::<std::string::String>::new()
+    );
+    assert_eq!(targets(&[b"sz=1024"], &mut scratch), ["/sensors/temp"]);
+    assert_eq!(
+        targets(&[b"sz=18446744073709551615"], &mut scratch),
+        ["/sensors/light"]
+    );
+    assert_eq!(targets(&[b"sz=18446*"], &mut scratch), ["/sensors/light"]);
+    // Flag attributes match empty prefix only; empty quoted value matches both empty and empty prefix.
+    assert_eq!(targets(&[b"obs=*"], &mut scratch), ["/sensors/temp"]);
+    assert_eq!(
+        targets(&[b"obs="], &mut scratch),
+        std::vec::Vec::<std::string::String>::new()
+    );
+    assert_eq!(
+        targets(&[b"obs=1"], &mut scratch),
+        std::vec::Vec::<std::string::String>::new()
+    );
+    assert_eq!(targets(&[b"osc=*"], &mut scratch), ["/sensors/temp"]);
+    assert_eq!(
+        targets(&[b"osc="], &mut scratch),
+        std::vec::Vec::<std::string::String>::new()
+    );
+    assert_eq!(targets(&[b"empty="], &mut scratch), ["/sensors/temp"]);
+    assert_eq!(targets(&[b"empty=*"], &mut scratch), ["/sensors/temp"]);
+    // Extension logical text (unescaped quotes) and repeated attributes.
+    assert_eq!(
+        targets(&[b"title=Kitchen \"sensor\""], &mut scratch),
+        ["/sensors/temp"]
+    );
+    assert_eq!(
+        targets(&[b"title=Kitchen*"], &mut scratch),
+        ["/sensors/temp"]
+    );
+    assert_eq!(targets(&[b"ed-csuite=2"], &mut scratch), ["/sensors/temp"]);
+    // Default rel="hosts" when absent vs explicit multi-value rel and rev.
+    assert_eq!(
+        targets(&[b"rel=hosts"], &mut scratch),
+        ["/sensors/temp", "/a%2Fb"]
+    );
+    assert_eq!(
+        targets(&[b"rel=described*"], &mut scratch),
+        ["/sensors/light"]
+    );
+    assert_eq!(
+        targets(&[b"rev=canonical"], &mut scratch),
+        ["/sensors/light"]
+    );
+    assert_eq!(
+        targets(&[b"rev=hosts"], &mut scratch),
+        std::vec::Vec::<std::string::String>::new()
+    );
+    // Percent-encoded href exact, prefix, empty exact, and empty-prefix matching.
+    assert_eq!(targets(&[b"href=/a%2Fb"], &mut scratch), ["/a%2Fb"]);
+    assert_eq!(targets(&[b"href=/a%2F*"], &mut scratch), ["/a%2Fb"]);
+    assert_eq!(
+        targets(&[b"href="], &mut scratch),
+        std::vec::Vec::<std::string::String>::new()
+    );
+    assert_eq!(
+        targets(&[b"href=/a/b"], &mut scratch),
+        std::vec::Vec::<std::string::String>::new()
+    );
+    assert_eq!(
+        targets(&[b"href=/sensors*"], &mut scratch),
+        ["/sensors/temp", "/sensors/light"]
+    );
+    assert_eq!(
+        targets(&[b"href=*"], &mut scratch),
+        ["/sensors/temp", "/sensors/light", "/a%2Fb"]
+    );
+    // Multiple query filters combine as logical AND.
+    assert_eq!(
+        targets(&[b"href=/sensors*", b"obs=*"], &mut scratch),
+        ["/sensors/temp"]
+    );
+    assert_eq!(
+        targets(
+            &[b"href=/sensors*", b"rt=light-lux", b"obs=*"],
+            &mut scratch
+        ),
+        std::vec::Vec::<std::string::String>::new()
+    );
+    // Missing '=' or empty name matches no route (zero-length Link Format payload).
+    assert_eq!(
+        targets(&[b"obs"], &mut scratch),
+        std::vec::Vec::<std::string::String>::new()
+    );
+    assert_eq!(
+        targets(&[b"=temp"], &mut scratch),
+        std::vec::Vec::<std::string::String>::new()
+    );
+    // Invalid UTF-8 Uri-Query (first or later option) returns 4.00 without consuming scratch.
+    let mut untouched = [0xAA; 16];
+    let bad = dispatch_query(&site, &[&[0xFF]], &mut untouched);
+    assert_eq!(bad.code(), Code::BAD_REQUEST);
+    assert_eq!(untouched, [0xAA; 16]);
+    let bad_second = dispatch_query(&site, &[b"rt=temp*", &[0xFF]], &mut untouched);
+    assert_eq!(bad_second.code(), Code::BAD_REQUEST);
+    assert_eq!(untouched, [0xAA; 16]);
+}
+
+#[test]
+fn discovery_filtered_subset_changes_etag_and_fits_tight_scratch() {
+    let mut site = Site::<2>::new();
+    site.route("t", super::super::get(handler))
+        .route("s", super::super::get(handler))
+        .well_known_core();
+    site.set_discovery_metadata("t", Some(&LARGE)).unwrap();
+    let mut small = [0u8; 4];
+    // Full catalog overflows because /t carries LARGE metadata.
+    let overflow = dispatch(&site, &mut small);
+    assert_eq!(overflow.code(), Code::INTERNAL_SERVER_ERROR);
+    // Filtering to /s fits exact 4-byte scratch and returns a distinct ETag from empty.
+    let filtered = dispatch_query(&site, &[b"href=/s"], &mut small);
+    assert_eq!(filtered.code(), Code::CONTENT);
+    assert_eq!(filtered.payload(), b"</s>");
+    let s_etag = filtered.etag_bytes().unwrap().to_vec();
+    let empty = dispatch_query(&site, &[b"rt=missing"], &mut []);
+    assert_eq!(empty.code(), Code::CONTENT);
+    assert!(empty.payload().is_empty());
+    assert_ne!(empty.etag_bytes(), Some(s_etag.as_slice()));
+}

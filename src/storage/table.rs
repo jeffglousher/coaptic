@@ -39,6 +39,59 @@ impl DedupKey {
     }
 }
 
+#[derive(Clone, Copy)]
+#[allow(clippy::large_enum_variant)] // Inline no_std Dedup replay buffer; TxPin and Inline are mutually exclusive.
+enum DedupReply {
+    None,
+    TxPin(SlotId),
+    Inline {
+        len: u16,
+        bytes: [u8; DedupEntry::REPLAY_MAX],
+    },
+}
+
+impl core::fmt::Debug for DedupReply {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::TxPin(id) => f.debug_tuple("TxPin").field(id).finish(),
+            Self::Inline { len, bytes } => f
+                .debug_tuple("Inline")
+                .field(&&bytes[..usize::from(*len)])
+                .finish(),
+        }
+    }
+}
+
+impl PartialEq for DedupReply {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::None, Self::None) => true,
+            (Self::TxPin(a), Self::TxPin(b)) => a == b,
+            (Self::Inline { len: la, bytes: ba }, Self::Inline { len: lb, bytes: bb }) => {
+                la == lb && ba[..usize::from(*la)] == bb[..usize::from(*lb)]
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for DedupReply {}
+
+impl core::hash::Hash for DedupReply {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        core::mem::discriminant(self).hash(state);
+        match self {
+            Self::None => {}
+            Self::TxPin(id) => id.hash(state),
+            Self::Inline { len, bytes } => {
+                len.hash(state);
+                bytes[..usize::from(*len)].hash(state);
+            }
+        }
+    }
+}
+
 /// Occupied Dedup Table payload.
 ///
 /// Stored in the table slot itself. [`Self::due_ms`] `0` means the row does
@@ -50,9 +103,7 @@ impl DedupKey {
 pub struct DedupEntry {
     key: DedupKey,
     due_ms: u64,
-    replay_len: u16,
-    replay: [u8; Self::REPLAY_MAX],
-    tx_pin: Option<SlotId>,
+    reply: DedupReply,
 }
 
 impl DedupEntry {
@@ -62,6 +113,12 @@ impl DedupEntry {
     /// replay is still the same bytes. This is not a seventh memory area.
     pub const REPLAY_MAX: usize = 256;
 
+    pub(crate) const EMPTY: Self = Self {
+        key: DedupKey::new(MessageId::new(0), Endpoint::v4([0, 0, 0, 0], 0)),
+        due_ms: 0,
+        reply: DedupReply::None,
+    };
+
     /// History row for `message_id` from `endpoint`.
     ///
     /// No expiry (`due_ms == 0`), no replay, no TX pin.
@@ -70,9 +127,7 @@ impl DedupEntry {
         Self {
             key: DedupKey::new(message_id, endpoint),
             due_ms: 0,
-            replay_len: 0,
-            replay: [0; Self::REPLAY_MAX],
-            tx_pin: None,
+            reply: DedupReply::None,
         }
     }
 
@@ -93,9 +148,16 @@ impl DedupEntry {
         if bytes.len() > Self::REPLAY_MAX {
             return self;
         }
-        self.replay[..bytes.len()].copy_from_slice(bytes);
-        self.replay_len = bytes.len() as u16;
-        self.tx_pin = None;
+        if bytes.is_empty() {
+            self.reply = DedupReply::None;
+            return self;
+        }
+        let mut buf = [0u8; Self::REPLAY_MAX];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        self.reply = DedupReply::Inline {
+            len: bytes.len() as u16,
+            bytes: buf,
+        };
         self
     }
 
@@ -105,9 +167,37 @@ impl DedupEntry {
     /// until this row expires or is replaced.
     #[must_use]
     pub const fn with_tx_pin(mut self, id: SlotId) -> Self {
-        self.tx_pin = Some(id);
-        self.replay_len = 0;
+        self.reply = DedupReply::TxPin(id);
         self
+    }
+
+    /// Update this slot in place without zero-initializing or moving a 256-byte buffer.
+    pub(crate) fn write_app(
+        &mut self,
+        key: DedupKey,
+        due_ms: u64,
+        replay: Option<&[u8]>,
+        tx_pin: Option<SlotId>,
+    ) {
+        self.key = key;
+        self.due_ms = due_ms;
+        if let Some(src) = replay.filter(|b| !b.is_empty() && b.len() <= Self::REPLAY_MAX) {
+            if let DedupReply::Inline { len, bytes } = &mut self.reply {
+                bytes[..src.len()].copy_from_slice(src);
+                *len = src.len() as u16;
+            } else {
+                let mut bytes = [0u8; Self::REPLAY_MAX];
+                bytes[..src.len()].copy_from_slice(src);
+                self.reply = DedupReply::Inline {
+                    len: src.len() as u16,
+                    bytes,
+                };
+            }
+        } else if let Some(pin) = tx_pin {
+            self.reply = DedupReply::TxPin(pin);
+        } else {
+            self.reply = DedupReply::None;
+        }
     }
 
     /// Lookup identity.
@@ -137,17 +227,19 @@ impl DedupEntry {
     /// Cached piggybacked / empty-ACK bytes, if stored inline.
     #[must_use]
     pub fn replay(&self) -> Option<&[u8]> {
-        if self.replay_len == 0 {
-            None
-        } else {
-            Some(&self.replay[..usize::from(self.replay_len)])
+        match &self.reply {
+            DedupReply::Inline { len, bytes } if *len != 0 => Some(&bytes[..usize::from(*len)]),
+            _ => None,
         }
     }
 
     /// Occupied TX slot holding the encoded ACK, if pinned.
     #[must_use]
     pub const fn tx_pin(self) -> Option<SlotId> {
-        self.tx_pin
+        match self.reply {
+            DedupReply::TxPin(id) => Some(id),
+            DedupReply::None | DedupReply::Inline { .. } => None,
+        }
     }
 
     /// Whether this row can answer a CON retransmit (`replay` or `tx_pin`).
@@ -178,6 +270,33 @@ pub(crate) trait DedupStore {
     ) -> Option<bool> {
         None
     }
+    fn try_store_app_reply(
+        &mut self,
+        _key: DedupKey,
+        _due_ms: u64,
+        _replay: Option<&[u8]>,
+        _tx_pin: Option<SlotId>,
+        _release_tx: impl FnMut(SlotId),
+    ) -> Option<bool> {
+        None
+    }
+    fn try_store_app_from_tx<Tx: super::pool::DatagramBytes + SlotPool>(
+        &mut self,
+        _key: DedupKey,
+        _due_ms: u64,
+        _inline: bool,
+        _tx_slot: SlotId,
+        _tx: &mut Tx,
+    ) -> Option<(bool, bool)> {
+        None
+    }
+    fn try_expire(&mut self, _now_ms: u64, _release_tx: impl FnMut(SlotId)) -> bool {
+        false
+    }
+    fn expiry_check(&self, _now_ms: u64) -> super::DedupExpiry {
+        super::DedupExpiry::Scan
+    }
+    fn finish_expiry(&mut self, _lower_bound_ms: u64) {}
     fn insert(&mut self, entry: DedupEntry) -> Option<SlotId>;
     fn lookup(&self, key: DedupKey) -> Option<SlotId>;
     fn remove(&mut self, key: DedupKey) -> bool;
@@ -400,8 +519,8 @@ impl ObserveExpiry {
 ///
 /// NSTART counts these per remote [`Endpoint`]. CON is outstanding until
 /// empty ACK or give-up; NON until [`ObserveTransmission::NON_TIMEOUT_MS`].
-/// Both variants store the notification Message ID so an empty RST can
-/// drop the interest (RFC 7641 §4.5; RST has no Token). See
+/// Only the original sender owns a Message ID for RST matching. A
+/// surviving relation can retain a peer's deadline without its MID. See
 /// `knowledge/rfcs/rfc7641.txt` §4.5 / §4.5.1.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ObserveNotifyHold {
@@ -409,8 +528,8 @@ pub enum ObserveNotifyHold {
     Non {
         /// Absolute millisecond time when this NON hold ends.
         until_ms: u64,
-        /// Message ID of the NON notification (RST match).
-        message_id: MessageId,
+        /// This relation's own NON Message ID, absent for pacing alone.
+        message_id: Option<MessageId>,
     },
     /// CON notification; outstanding until ACK or give-up.
     Con {
@@ -425,7 +544,7 @@ impl ObserveNotifyHold {
     pub const fn non(now_ms: u64, message_id: MessageId) -> Self {
         Self::Non {
             until_ms: now_ms.saturating_add(ObserveTransmission::NON_TIMEOUT_MS as u64),
-            message_id,
+            message_id: Some(message_id),
         }
     }
 
@@ -453,13 +572,14 @@ impl ObserveNotifyHold {
         }
     }
 
-    /// Notification Message ID on either hold (CON or NON).
+    /// Owned notification Message ID, if any.
     ///
     /// Empty RST is matched by this ID plus endpoint, not by Token.
     #[must_use]
-    pub const fn message_id(self) -> MessageId {
+    pub const fn message_id(self) -> Option<MessageId> {
         match self {
-            Self::Non { message_id, .. } | Self::Con { message_id } => message_id,
+            Self::Non { message_id, .. } => message_id,
+            Self::Con { message_id } => Some(message_id),
         }
     }
 }
@@ -756,6 +876,20 @@ impl<T: OwnedToken> ObserveInterest<T> {
         self.notify_hold
     }
 
+    // A late RST must still identify only this relation's own notification.
+    pub(crate) fn retain_non_deadline(&mut self, deadline: u64) {
+        match &mut self.notify_hold {
+            Some(ObserveNotifyHold::Non { until_ms, .. }) => *until_ms = (*until_ms).max(deadline),
+            Some(ObserveNotifyHold::Con { .. }) => {}
+            None => {
+                self.notify_hold = Some(ObserveNotifyHold::Non {
+                    until_ms: deadline,
+                    message_id: None,
+                })
+            }
+        }
+    }
+
     /// Whether this row still counts toward per-endpoint notification NSTART.
     ///
     /// True while [`ObserveLifetime::Unacked`] is set, or while
@@ -952,8 +1086,11 @@ pub(crate) trait ObserveStore<T: OwnedToken = Token> {
 /// Saturation returns `None` from insert; this type does not evict. [`Self::rotate`]
 /// still advances the occupancy cursor used by acquire.
 pub struct DedupTable<const ENTRIES: usize> {
-    entries: [Option<DedupEntry>; ENTRIES],
+    entries: [DedupEntry; ENTRIES],
+    has_payload: [bool; ENTRIES],
     occ: Occupancy<ENTRIES, 0>,
+    next_due_ms: u64,
+    manual_set: bool,
 }
 
 impl<const ENTRIES: usize> DedupTable<ENTRIES> {
@@ -961,9 +1098,22 @@ impl<const ENTRIES: usize> DedupTable<ENTRIES> {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            entries: [None; ENTRIES],
+            entries: [DedupEntry::EMPTY; ENTRIES],
+            has_payload: [false; ENTRIES],
             occ: Occupancy::new(),
+            next_due_ms: 0,
+            manual_set: false,
         }
+    }
+
+    fn note_due(&mut self, due_ms: u64) {
+        if due_ms != 0 && (self.next_due_ms == 0 || due_ms < self.next_due_ms) {
+            self.next_due_ms = due_ms;
+        }
+    }
+
+    fn may_expire(&self, now_ms: u64) -> bool {
+        self.next_due_ms != 0 && now_ms >= self.next_due_ms
     }
 
     /// Insert `entry`, or return the existing slot if the key is already present.
@@ -975,7 +1125,9 @@ impl<const ENTRIES: usize> DedupTable<ENTRIES> {
             return Some(id);
         }
         let id = self.occ.acquire()?;
-        self.entries[id.index()] = Some(entry);
+        self.note_due(entry.due_ms());
+        self.entries[id.index()] = entry;
+        self.has_payload[id.index()] = true;
         Some(id)
     }
 
@@ -984,13 +1136,24 @@ impl<const ENTRIES: usize> DedupTable<ENTRIES> {
     /// Scans the configured capacity (O(n)).
     #[must_use]
     pub fn lookup(&self, key: DedupKey) -> Option<SlotId> {
-        (0..ENTRIES).find_map(|i| {
+        let mut remaining = self.occ.occupied_count();
+        if remaining == 0 {
+            return None;
+        }
+        for i in 0..ENTRIES {
             let id = SlotId::from_index(i);
-            match self.entry_ref(id) {
-                Some(entry) if entry.key() == key => Some(id),
-                _ => None,
+            if !self.occ.is_occupied(id) {
+                continue;
             }
-        })
+            if self.has_payload[i] && self.entries[i].key() == key {
+                return Some(id);
+            }
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+        None
     }
 
     /// Release the slot matching `key`, if occupied.
@@ -1015,7 +1178,12 @@ impl<const ENTRIES: usize> DedupTable<ENTRIES> {
         if !self.occ.is_occupied(id) {
             return None;
         }
-        self.entries.get(id.index()).and_then(Option::as_ref)
+        let idx = id.index();
+        if self.has_payload.get(idx).copied().unwrap_or(false) {
+            self.entries.get(idx)
+        } else {
+            None
+        }
     }
 
     /// Write payload into an already-acquired slot.
@@ -1027,14 +1195,87 @@ impl<const ENTRIES: usize> DedupTable<ENTRIES> {
                 SlotError::InvalidSlot
             });
         }
-        self.entries[id.index()] = Some(entry);
+        self.manual_set = true;
+        self.note_due(entry.due_ms());
+        self.entries[id.index()] = entry;
+        self.has_payload[id.index()] = true;
         Ok(())
     }
 
     fn reset(&mut self, id: SlotId) {
-        if let Some(slot) = self.entries.get_mut(id.index()) {
-            *slot = None;
+        if let Some(flag) = self.has_payload.get_mut(id.index()) {
+            *flag = false;
         }
+    }
+
+    fn prepare_app_slot(
+        &mut self,
+        key: DedupKey,
+        mut release_tx: impl FnMut(SlotId),
+    ) -> Result<Option<SlotId>, bool> {
+        let mut remaining = self.occ.occupied_count();
+        if remaining == 0 {
+            return Ok(self.occ.acquire());
+        }
+        let mut existing = None;
+        let mut oldest: Option<(SlotId, u64)> = None;
+        for i in 0..ENTRIES {
+            let id = SlotId::from_index(i);
+            if !self.occ.is_occupied(id) {
+                continue;
+            }
+            remaining -= 1;
+            if self.has_payload[i] {
+                let row = &self.entries[i];
+                if row.key() == key {
+                    existing = Some(id);
+                    break;
+                }
+                let due = row.due_ms();
+                if due != 0 && oldest.is_none_or(|(_, old_due)| due < old_due) {
+                    oldest = Some((id, due));
+                }
+            }
+            if remaining == 0 {
+                break;
+            }
+        }
+        if let Some(id) = existing {
+            let pin = self.entries[id.index()].tx_pin();
+            let old_key = self.entries[id.index()].key();
+            if let Some(pin) = pin {
+                release_tx(pin);
+            }
+            if self.manual_set {
+                let _ = self.remove(old_key);
+                // set_entry permits duplicate keys. Preserve the second matching
+                // row and the original insertion cursor rather than overwriting.
+                if self.lookup(key).is_some() {
+                    return Err(true);
+                }
+            } else {
+                let _ = self.release(id);
+            }
+        }
+        if let Some(id) = self.occ.acquire() {
+            return Ok(Some(id));
+        }
+        let Some((victim, _)) = oldest else {
+            return Err(false);
+        };
+        let pin = self.entries[victim.index()].tx_pin();
+        let old_key = self.entries[victim.index()].key();
+        if let Some(pin) = pin {
+            release_tx(pin);
+        }
+        if self.manual_set {
+            // Removal by key can select an earlier duplicate of the
+            // victim. Keep that ordering, including its pin semantics.
+            let _ = self.remove(old_key);
+        } else {
+            let _ = self.release(victim);
+        }
+        Ok(self.occ.acquire())
     }
 }
 
@@ -1045,60 +1286,119 @@ impl<const ENTRIES: usize> Default for DedupTable<ENTRIES> {
 }
 
 impl<const ENTRIES: usize> DedupStore for DedupTable<ENTRIES> {
-    fn try_store_app(
+    fn try_store_app(&mut self, entry: DedupEntry, release_tx: impl FnMut(SlotId)) -> Option<bool> {
+        let id = match self.prepare_app_slot(entry.key(), release_tx) {
+            Ok(Some(id)) => id,
+            Ok(None) => return Some(false),
+            Err(stored) => return Some(stored),
+        };
+        self.note_due(entry.due_ms());
+        self.entries[id.index()] = entry;
+        self.has_payload[id.index()] = true;
+        Some(true)
+    }
+
+    fn try_store_app_reply(
         &mut self,
-        entry: DedupEntry,
-        mut release_tx: impl FnMut(SlotId),
+        key: DedupKey,
+        due_ms: u64,
+        replay: Option<&[u8]>,
+        tx_pin: Option<SlotId>,
+        release_tx: impl FnMut(SlotId),
     ) -> Option<bool> {
-        let mut existing = None;
-        let mut oldest = None;
-        for i in 0..ENTRIES {
-            let id = SlotId::from_index(i);
-            let Some(row) = self.entry_ref(id) else {
-                continue;
+        let id = match self.prepare_app_slot(key, release_tx) {
+            Ok(Some(id)) => id,
+            Ok(None) => return Some(false),
+            Err(stored) => return Some(stored),
+        };
+        self.note_due(due_ms);
+        self.entries[id.index()].write_app(key, due_ms, replay, tx_pin);
+        self.has_payload[id.index()] = true;
+        Some(true)
+    }
+
+    fn try_store_app_from_tx<Tx: super::pool::DatagramBytes + SlotPool>(
+        &mut self,
+        key: DedupKey,
+        due_ms: u64,
+        inline: bool,
+        tx_slot: SlotId,
+        tx: &mut Tx,
+    ) -> Option<(bool, bool)> {
+        let id = match self.prepare_app_slot(key, |pin| {
+            if pin != tx_slot {
+                let _ = tx.release(pin);
+            }
+        }) {
+            Ok(Some(id)) => id,
+            Ok(None) => return Some((false, false)),
+            Err(stored) => return Some((stored, false)),
+        };
+        let replay = if inline {
+            let Some(bytes) = tx.payload(tx_slot) else {
+                let _ = self.release(id);
+                return Some((false, false));
             };
-            if row.key() == entry.key() {
-                existing = Some(id);
+            Some(bytes)
+        } else {
+            None
+        };
+        let tx_pin = (!inline).then_some(tx_slot);
+        self.note_due(due_ms);
+        self.entries[id.index()].write_app(key, due_ms, replay, tx_pin);
+        self.has_payload[id.index()] = true;
+        Some((true, !inline))
+    }
+
+    fn try_expire(&mut self, now_ms: u64, mut release_tx: impl FnMut(SlotId)) -> bool {
+        if !self.may_expire(now_ms) {
+            return true;
+        }
+        if self.manual_set {
+            return false;
+        }
+        let mut remaining = self.occ.occupied_count();
+        let mut next_due = 0u64;
+        for i in 0..ENTRIES {
+            if remaining == 0 {
                 break;
             }
-            if row.due_ms() != 0 && oldest.is_none_or(|(_, due)| row.due_ms() < due) {
-                oldest = Some((id, row.due_ms()));
+            let id = SlotId::from_index(i);
+            if !self.occ.is_occupied(id) {
+                continue;
             }
-        }
-        if let Some(id) = existing {
-            let old = self.entry_ref(id).copied().expect("selected occupied row");
-            if let Some(pin) = old.tx_pin() {
-                release_tx(pin);
+            remaining -= 1;
+            if !self.has_payload[i] {
+                continue;
             }
-            let _ = self.remove(old.key());
-            // set_entry permits duplicate keys. Preserve the second matching
-            // row and the original insertion cursor rather than overwriting.
-            return Some(self.insert(entry).is_some());
-        }
-        let id = match self.occ.acquire() {
-            Some(id) => id,
-            None => {
-                let Some((victim, _)) = oldest else {
-                    return Some(false);
-                };
-                let old = self
-                    .entry_ref(victim)
-                    .copied()
-                    .expect("selected occupied row");
-                if let Some(pin) = old.tx_pin() {
+            let due = self.entries[i].due_ms();
+            if due != 0 && now_ms >= due {
+                if let Some(pin) = self.entries[i].tx_pin() {
                     release_tx(pin);
                 }
-                // Removal by key can select an earlier duplicate of the
-                // victim. Keep that ordering, including its pin semantics.
-                let _ = self.remove(old.key());
-                let Some(id) = self.occ.acquire() else {
-                    return Some(false);
-                };
-                id
+                if self.occ.release(id).is_ok() {
+                    self.has_payload[i] = false;
+                    continue;
+                }
             }
-        };
-        self.entries[id.index()] = Some(entry);
-        Some(true)
+            if due != 0 && (next_due == 0 || due < next_due) {
+                next_due = due;
+            }
+        }
+        self.next_due_ms = next_due;
+        true
+    }
+
+    fn expiry_check(&self, now_ms: u64) -> super::DedupExpiry {
+        if self.may_expire(now_ms) {
+            super::DedupExpiry::Refresh
+        } else {
+            super::DedupExpiry::Skip
+        }
+    }
+
+    fn finish_expiry(&mut self, lower_bound_ms: u64) {
+        self.next_due_ms = lower_bound_ms;
     }
 
     fn insert(&mut self, entry: DedupEntry) -> Option<SlotId> {
@@ -1190,13 +1490,26 @@ impl<const ENTRIES: usize, T: OwnedToken> ObserveTable<ENTRIES, T> {
     /// Scans the configured capacity (O(n)).
     #[must_use]
     pub fn lookup(&self, key: ObserveKey<T>) -> Option<SlotId> {
-        (0..ENTRIES).find_map(|i| {
+        let mut remaining = self.occ.occupied_count();
+        if remaining == 0 {
+            return None;
+        }
+        for i in 0..ENTRIES {
             let id = SlotId::from_index(i);
-            match self.entry_ref(id) {
-                Some(interest) if interest.key() == key => Some(id),
-                _ => None,
+            if !self.occ.is_occupied(id) {
+                continue;
             }
-        })
+            if let Some(interest) = self.entries[i].as_ref()
+                && interest.key() == key
+            {
+                return Some(id);
+            }
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+        None
     }
 
     /// Release the slot matching `key`, if occupied.
@@ -1341,6 +1654,7 @@ pub(crate) fn replace_owned_observe_body<S>(
     previous: Option<SlotId>,
     transfer: super::BlockTransfer<S::Token>,
     payload: &[u8],
+    static_payload: Option<&'static [u8]>,
 ) -> Result<(), super::PendingReplaceError>
 where
     S: super::Storage + super::PendingCons + super::ObserveSlots + super::BodySlots,
@@ -1351,6 +1665,7 @@ where
         || transfer.endpoint() != original.endpoint()
         || transfer.key().token() != original.token()
         || transfer.filled() != payload.len()
+        || static_payload.is_some_and(|body| body != payload)
     {
         return Err(E::InvalidMessage);
     }
@@ -1373,11 +1688,24 @@ where
         {
             return Err(E::Stale);
         }
-        let guard = storage.access_tx_body_mut(id).map_err(E::Slot)?;
-        if payload.len() > guard.capacity() {
-            return Err(E::Slot(SlotError::LengthExceedsSlot));
+        if storage.tx_body().is_some_and(|pool| pool.is_pinned(id)) {
+            return Err(E::Slot(SlotError::Pinned));
+        }
+        if static_payload.is_some() {
+            if payload.len() > storage.capacities().tx_body_bytes.unwrap_or(0) {
+                return Err(E::Slot(SlotError::LengthExceedsSlot));
+            }
+        } else {
+            let guard = storage.access_tx_body_mut(id).map_err(E::Slot)?;
+            if payload.len() > guard.capacity() {
+                return Err(E::Slot(SlotError::LengthExceedsSlot));
+            }
         }
         id
+    } else if let Some(body) = static_payload {
+        storage
+            .start_static_block2(transfer.key(), body, transfer.szx())
+            .map_err(E::Body)?
     } else {
         storage
             .start_block2(transfer.key(), payload, transfer.szx())
@@ -1394,13 +1722,25 @@ where
         return Err(error);
     }
     if previous.is_some() {
-        let mut guard = storage
-            .access_tx_body_mut(id)
-            .expect("preflighted owned body");
-        guard.bytes_mut()[..payload.len()].copy_from_slice(payload);
-        guard
-            .set_len(payload.len())
-            .expect("preflighted body capacity");
+        if let Some(body) = static_payload {
+            if storage.restage_tx_static_body(id, body).is_err() {
+                let mut guard = storage
+                    .access_tx_body_mut(id)
+                    .expect("preflighted owned body");
+                guard.bytes_mut()[..payload.len()].copy_from_slice(payload);
+                guard
+                    .set_len(payload.len())
+                    .expect("preflighted body capacity");
+            }
+        } else {
+            let mut guard = storage
+                .access_tx_body_mut(id)
+                .expect("preflighted owned body");
+            guard.bytes_mut()[..payload.len()].copy_from_slice(payload);
+            guard
+                .set_len(payload.len())
+                .expect("preflighted body capacity");
+        }
     }
     storage
         .set_tx_body_transfer(id, transfer)

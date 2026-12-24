@@ -956,6 +956,22 @@ fn observe_nstart_blocks_same_endpoint_until_hold_elapses() {
         engine.record_observe_notify(b_key, later, MessageId::new(3), false),
         Some(b)
     );
+    assert!(engine.remove_observe(b_key));
+    assert_eq!(engine.ack_observe_con(MessageId::new(1), ep), None);
+    assert_eq!(engine.give_up_observe_con(MessageId::new(1), ep), None);
+    assert_eq!(
+        engine.mark_observe_unacked_due(MessageId::new(1), ep, later),
+        None
+    );
+    assert_eq!(engine.reject_observe_notify(MessageId::new(3), ep), None);
+    assert_eq!(engine.signal_observe(a_key), Some(a));
+    assert_eq!(engine.progress(2 * later - 1).observe_notify(), None);
+    assert_eq!(engine.progress(2 * later).observe_notify(), Some(a));
+    assert!(
+        engine
+            .reject_observe_notify(MessageId::new(1), ep)
+            .is_some()
+    );
 }
 
 #[test]
@@ -3257,6 +3273,17 @@ fn block2_observe_tx_writes_observe() {
     let body: [u8; 20] = core::array::from_fn(|i| i as u8);
     let id = engine.start_block2(key, &body, 0).expect("start");
     let tx = engine.acquire_tx().expect("tx");
+    assert_eq!(
+        engine.encode_block2_observe_tx(
+            id,
+            tx,
+            Type::Confirmable,
+            Code::NOT_FOUND,
+            MessageId::new(10),
+            3
+        ),
+        Err(BlockTransferError::ObserveResponseCode)
+    );
     let issued = engine
         .encode_block2_observe_tx(
             id,
@@ -3272,6 +3299,25 @@ fn block2_observe_tx_writes_observe() {
     assert_eq!(parsed.observe().expect("Observe").expect("seq"), 3);
     assert_eq!(parsed.block2().expect("Block2").expect("val").num(), 0);
     assert_eq!(parsed.payload(), &body[..16]);
+    // RFC 7959 §2.6. The next range is a response to a separate GET.
+    let next_mid = MessageId::new(12);
+    assert_eq!(
+        engine.encode_block2_observe_tx(id, tx, Type::Confirmable, Code::CONTENT, next_mid, 4),
+        Err(BlockTransferError::ObserveContinuation)
+    );
+    assert_eq!(
+        engine.decode_tx(tx).expect("unchanged").message_id(),
+        MessageId::new(11)
+    );
+    assert_eq!(
+        engine.decode_tx(tx).expect("unchanged").payload(),
+        &body[..16]
+    );
+    let next = engine.next_block2(id).expect("retry as ordinary response");
+    assert_eq!(next.block().num(), 1);
+    assert_eq!(next.offset(), 16);
+    assert_eq!(next.len(), 4);
+    assert_eq!(engine.tx_body_payload(id), Some(body.as_slice()));
     engine.release_tx(tx).expect("release");
 }
 
@@ -6355,5 +6401,39 @@ fn allocated_static_body_engine_admission_keeps_copy_accounting_exact() {
     assert_eq!(
         absent.start_static_q_block2(key, b"body", 0),
         Err(BlockTransferError::NoBodyPools)
+    );
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn allocated_static_tx_keeps_wait_metadata_and_refuses_copy_starts() {
+    static BODY: [u8; 48] = [0x41; 48];
+    let caps = Capacities::from_profile::<profiles::Constrained>()
+        .with_block_wise::<profiles::Constrained>();
+    let key = BlockKey::new(Token::EMPTY, Endpoint::v4([192, 0, 2, 7], 5683));
+    let mut engine = Engine::from_storage(
+        super::AllocMemory::<Token>::try_new_static_tx(caps, usize::MAX).unwrap(),
+    );
+    let q = engine.start_static_q_block2(key, &BODY, 0).unwrap();
+    assert_eq!(engine.tx_body_payload(q).unwrap().as_ptr(), BODY.as_ptr());
+    let mut transfer = engine.tx_body_transfer(q).unwrap();
+    transfer.remember_q_observe(3, 500);
+    engine
+        .storage_mut()
+        .set_tx_body_transfer(q, transfer)
+        .unwrap();
+    assert_eq!(engine.tx_body_payload(q).unwrap().as_ptr(), BODY.as_ptr());
+    assert_eq!(
+        engine.tx_body_transfer(q).unwrap().q_observe_sequence(),
+        Some(3)
+    );
+    engine.release_tx_body(q).unwrap();
+    assert_eq!(
+        engine.start_block2(key, &BODY, 0),
+        Err(BlockTransferError::Overflow)
+    );
+    assert_eq!(
+        engine.start_q_block2(key, &BODY, 0),
+        Err(BlockTransferError::Overflow)
     );
 }

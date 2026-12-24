@@ -355,6 +355,10 @@ pub enum BlockTransferError {
     MissingIdentity,
     /// Transfer already completed (M=0 accepted or last Block2 issued).
     AlreadyComplete,
+    /// An Observe notification can start a Block2 representation only at NUM=0.
+    ObserveContinuation,
+    /// Terminal notifications must omit Observe (RFC 7641 §4.2).
+    ObserveResponseCode,
     /// Payload length is not valid for this NUM / M / SZX.
     PayloadLength,
     /// Option-value decode failed (illegal SZX, NUM overflow, …).
@@ -390,6 +394,8 @@ impl core::fmt::Display for BlockTransferError {
             Self::MissingIdentity => f.write_str("Q-Block requires a body identity"),
             Self::MissingSize => f.write_str("Q-Block payload requires Size1/Size2"),
             Self::AlreadyComplete => f.write_str("block transfer is already complete"),
+            Self::ObserveContinuation => f.write_str("Observe requires the first Block2 block"),
+            Self::ObserveResponseCode => f.write_str("Observe requires a successful response"),
             Self::PayloadLength => f.write_str("block payload length is not valid for NUM/M/SZX"),
             Self::Value(e) => write!(f, "{e}"),
             Self::Parse(e) => write!(f, "{e}"),

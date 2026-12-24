@@ -318,9 +318,32 @@ pub trait PendingCons {
     /// Clear pending and RTO for the matching TX slot. The slot stays occupied.
     fn take_pending_con(&mut self, message_id: MessageId, endpoint: Endpoint) -> Option<SlotId>;
 
+    /// Clear pending and RTO at `id` when it matches `message_id` and `endpoint`
+    /// and has started RTO. Falls back to [`Self::take_pending_con`] otherwise.
+    fn take_pending_con_at(
+        &mut self,
+        id: SlotId,
+        message_id: MessageId,
+        endpoint: Endpoint,
+    ) -> Option<SlotId> {
+        let _ = id;
+        self.take_pending_con(message_id, endpoint)
+    }
+
     /// Reserved or transmitted CON view at TX `id`, if marked.
     /// Inspect [`PendingRto::is_started`] before using its timer deadline.
     fn pending_con(&self, id: SlotId) -> Option<PendingCon>;
+
+    /// Conservative check for whether any TX slot currently holds a pending CON.
+    /// Built-in backends return `false` in O(1) when zero CONs are pending.
+    fn has_pending_cons(&self) -> bool {
+        true
+    }
+
+    /// Number of TX slots currently holding a pending CON, when tracked O(1).
+    fn pending_con_count(&self) -> Option<usize> {
+        None
+    }
 
     /// Select a due pending CON without changing its RTO or selection cursor.
     ///

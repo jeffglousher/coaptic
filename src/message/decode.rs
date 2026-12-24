@@ -19,7 +19,6 @@ pub struct ParsedMessage<'a, T: OwnedToken = Token> {
 /// Offsets and owned metadata from a fully validated datagram. App may use this
 /// to borrow the identical retained RX bytes after releasing its scratch borrow.
 /// This is not a validator for another packet, even one of the same length.
-#[cfg(feature = "oscore")]
 #[derive(Clone, Copy)]
 pub(crate) struct MessageLayout<T: OwnedToken> {
     header: Header,
@@ -29,7 +28,6 @@ pub(crate) struct MessageLayout<T: OwnedToken> {
     payload_len: usize,
 }
 
-#[cfg(feature = "oscore")]
 impl<T: OwnedToken> MessageLayout<T> {
     /// Reborrow the exact bytes validated when this layout was obtained.
     /// The caller must preserve their contents; length checks only bound ranges.
@@ -51,7 +49,6 @@ impl<T: OwnedToken> MessageLayout<T> {
 
 impl<'a, T: OwnedToken> ParsedMessage<'a, T> {
     /// Detach ranges from the original, fully validated wire of `wire_len` bytes.
-    #[cfg(feature = "oscore")]
     pub(crate) fn layout(self, wire_len: usize) -> MessageLayout<T> {
         MessageLayout {
             header: self.header,
@@ -59,6 +56,22 @@ impl<'a, T: OwnedToken> ParsedMessage<'a, T> {
             wire_len,
             options_len: self.options.len(),
             payload_len: self.payload.len(),
+        }
+    }
+
+    /// Construct from parts already validated by the crate's own decoder.
+    #[cfg(feature = "oscore")]
+    pub(crate) const fn from_validated_parts(
+        header: Header,
+        token: T,
+        options: &'a [u8],
+        payload: &'a [u8],
+    ) -> Self {
+        Self {
+            header,
+            token,
+            options,
+            payload,
         }
     }
 
@@ -343,6 +356,27 @@ fn decode_prefix(buf: &[u8], extended: bool) -> Result<(Header, &[u8], usize), P
 pub(crate) fn decode_options_payload(bytes: &[u8]) -> Result<(Options<'_>, &[u8]), ParseError> {
     let (options, payload) = split_options_and_payload(bytes, 0)?;
     Ok((Options::new(options), payload))
+}
+
+#[cfg(feature = "oscore")]
+pub(crate) fn decode_options_payload_counted(
+    bytes: &[u8],
+) -> Result<(&[u8], &[u8], usize), ParseError> {
+    let mut remaining = bytes;
+    let mut previous = 0;
+    let mut count = 0usize;
+    while let Some((&head, mut rest)) = remaining.split_first() {
+        if head == 0xff {
+            if rest.is_empty() {
+                return Err(ParseError::PayloadMarkerWithoutPayload);
+            }
+            return Ok((&bytes[..bytes.len() - remaining.len()], rest, count));
+        }
+        read_option(head, &mut rest, &mut previous)?;
+        count += 1;
+        remaining = rest;
+    }
+    Ok((bytes, &[], count))
 }
 
 fn split_options_and_payload(bytes: &[u8], start: usize) -> Result<(&[u8], &[u8]), ParseError> {

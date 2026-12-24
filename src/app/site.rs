@@ -340,7 +340,10 @@ impl<const N: usize, T: OwnedToken> Site<N, T> {
     /// configured [`LinkFormatScratch`] budget is unchanged.
     /// Links encode decoded path segments as URI references without changing
     /// their boundaries (RFC 6690 section 2 and RFC 7252 section 6.5).
-    /// Unsupported unicast discovery query filters are ignored.
+    /// Discovery `Uri-Query` options filter links per RFC 6690 section 4.1
+    /// (`name=value` exact match, `name=prefix*` prefix match and `name=*`
+    /// existence match across `href`, `rt`, `if`, `ct`, `sz`, `obs`, `rel` and
+    /// extension attributes). Invalid UTF-8 query options return 4.00.
     #[must_use]
     pub fn dispatch<'a>(&self, request: Request<'_, T>, catalog: &'a mut [u8]) -> Response<'a, T> {
         self.dispatch_with_catalog(request, || catalog)
@@ -363,7 +366,12 @@ impl<const N: usize, T: OwnedToken> Site<N, T> {
         }
         if self.well_known && path_is_well_known(request.path()) {
             return match request.method() {
-                Some(Method::Get) => link_format(self, catalog()),
+                Some(Method::Get) => {
+                    if request.uri_query().any(|query| query.is_err()) {
+                        return Response::titled_problem(Code::BAD_REQUEST, "Bad Request");
+                    }
+                    link_format(self, request.uri_query(), catalog())
+                }
                 _ => Response::titled_problem(Code::METHOD_NOT_ALLOWED, "Method Not Allowed"),
             };
         }
@@ -412,6 +420,7 @@ fn path_is_well_known(path: &[&str]) -> bool {
 
 fn link_format<'a, const N: usize, T: OwnedToken>(
     site: &Site<N, T>,
+    queries: crate::message::StringOptions<'_>,
     storage: &'a mut [u8],
 ) -> Response<'a, T> {
     let cap = RESPONSE_BODY.min(storage.len());
@@ -419,6 +428,12 @@ fn link_format<'a, const N: usize, T: OwnedToken>(
     let mut n = 0usize;
     let mut first = true;
     for entry in site.entries.iter().flatten() {
+        if !queries
+            .clone()
+            .all(|query| query.is_ok_and(|filter| matches_query_filter(entry, filter)))
+        {
+            continue;
+        }
         if !first {
             if n >= buf.len() {
                 return Response::internal_error();
@@ -441,6 +456,184 @@ fn link_format<'a, const N: usize, T: OwnedToken>(
         .payload_copy_full(&buf[..n])
         .content_format(ContentFormat::LINK_FORMAT)
         .etag(&catalog_etag(&buf[..n]))
+}
+
+fn matches_query_filter<T: OwnedToken>(entry: &Entry<T>, query: &str) -> bool {
+    let Some((name, raw_value)) = query.split_once('=') else {
+        return false;
+    };
+    if name.is_empty() {
+        return false;
+    }
+    let (value, is_prefix) = match raw_value.strip_suffix('*') {
+        Some(prefix) => (prefix, true),
+        None => (raw_value, false),
+    };
+    if name.eq_ignore_ascii_case("href") {
+        return matches_href(entry.path.segments(), value, is_prefix);
+    }
+    if name.eq_ignore_ascii_case("rt") {
+        return entry
+            .metadata
+            .and_then(|metadata| metadata.resource_types)
+            .is_some_and(|rt| matches_word_list(rt, value, is_prefix));
+    }
+    if name.eq_ignore_ascii_case("if") {
+        return entry
+            .metadata
+            .and_then(|metadata| metadata.interfaces)
+            .is_some_and(|iface| matches_word_list(iface, value, is_prefix));
+    }
+    if name.eq_ignore_ascii_case("ct") {
+        return entry.metadata.is_some_and(|metadata| {
+            let mut buf = [0u8; 20];
+            metadata
+                .content_formats
+                .iter()
+                .any(|&cf| matches_value(format_u64(u64::from(cf), &mut buf), value, is_prefix))
+        });
+    }
+    if name.eq_ignore_ascii_case("sz") {
+        return entry
+            .metadata
+            .and_then(|metadata| metadata.size_estimate)
+            .is_some_and(|sz| {
+                let mut buf = [0u8; 20];
+                matches_value(format_u64(sz, &mut buf), value, is_prefix)
+            });
+    }
+    if name.eq_ignore_ascii_case("obs") {
+        return entry.metadata.is_some_and(|metadata| metadata.observable)
+            && is_prefix
+            && value.is_empty();
+    }
+    matches_extension_filter(entry.metadata, name, value, is_prefix)
+}
+
+fn matches_extension_filter(
+    metadata: Option<&Metadata<'_>>,
+    name: &str,
+    value: &str,
+    is_prefix: bool,
+) -> bool {
+    let is_relation = name.eq_ignore_ascii_case("rel") || name.eq_ignore_ascii_case("rev");
+    let mut explicit_rel = false;
+    if let Some(metadata) = metadata {
+        for ext in metadata.extensions {
+            if !ext.name.eq_ignore_ascii_case(name) {
+                continue;
+            }
+            if name.eq_ignore_ascii_case("rel") {
+                explicit_rel = true;
+            }
+            let matched = match ext.value {
+                Some(text) if is_relation => matches_word_list(text, value, is_prefix),
+                Some(text) => matches_value(text, value, is_prefix),
+                None => is_prefix && value.is_empty(),
+            };
+            if matched {
+                return true;
+            }
+        }
+    }
+    // RFC 6690 section 2.2: "hosts" is assumed when no explicit rel parameter is present.
+    if name.eq_ignore_ascii_case("rel") && !explicit_rel {
+        return matches_value("hosts", value, is_prefix);
+    }
+    false
+}
+
+fn matches_value(candidate: &str, value: &str, is_prefix: bool) -> bool {
+    if is_prefix {
+        candidate.starts_with(value)
+    } else {
+        candidate == value
+    }
+}
+
+fn matches_word_list(words: &str, value: &str, is_prefix: bool) -> bool {
+    let mut any = false;
+    for word in words.split(' ').filter(|word| !word.is_empty()) {
+        any = true;
+        if matches_value(word, value, is_prefix) {
+            return true;
+        }
+    }
+    !any && matches_value(words, value, is_prefix)
+}
+
+fn format_u64(mut n: u64, buf: &mut [u8; 20]) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    core::str::from_utf8(&buf[i..]).unwrap_or("")
+}
+
+struct HrefMatcher<'a> {
+    expected: &'a [u8],
+    pos: usize,
+    is_prefix: bool,
+}
+
+impl HrefMatcher<'_> {
+    fn feed(&mut self, byte: u8) -> Option<bool> {
+        if self.pos == self.expected.len() {
+            return Some(self.is_prefix);
+        }
+        if self.expected[self.pos] != byte {
+            return Some(false);
+        }
+        self.pos += 1;
+        None
+    }
+
+    fn finish(self) -> bool {
+        self.pos == self.expected.len()
+    }
+}
+
+fn matches_href(segments: &[&str], value: &str, is_prefix: bool) -> bool {
+    let mut matcher = HrefMatcher {
+        expected: value.as_bytes(),
+        pos: 0,
+        is_prefix,
+    };
+    if segments.is_empty() {
+        if let Some(done) = matcher.feed(b'/') {
+            return done;
+        }
+    } else {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        for segment in segments {
+            if let Some(done) = matcher.feed(b'/') {
+                return done;
+            }
+            for &byte in segment.as_bytes() {
+                if uri_path_byte_is_literal(byte) {
+                    if let Some(done) = matcher.feed(byte) {
+                        return done;
+                    }
+                } else {
+                    for encoded in [
+                        b'%',
+                        HEX[usize::from(byte >> 4)],
+                        HEX[usize::from(byte & 15)],
+                    ] {
+                        if let Some(done) = matcher.feed(encoded) {
+                            return done;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    matcher.finish()
 }
 
 #[cfg(test)]

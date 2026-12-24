@@ -96,7 +96,7 @@ where
 {
     let call = matched
         .filter(|response| response.owns_continuation())
-        .map(|_| Call::new(parsed.token(), peer));
+        .map(|_| lives.owner(parsed.token(), peer));
     let mut owner = Continuation {
         engine,
         inbox,

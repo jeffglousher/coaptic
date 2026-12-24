@@ -290,7 +290,7 @@ fn cancelled_partial_deferred_q_keeps_immutable_snapshot() {
         );
     }
     assert_eq!(accepted.get(), before + 1);
-    let (body, _) = app.deferred.rows[0]
+    let super::response::DeferredSnapshot(body, _) = app.deferred.rows[0]
         .as_ref()
         .unwrap()
         .snapshot
@@ -409,7 +409,8 @@ fn cancelled_deferred_q_followup_keeps_snapshot_for_recovery() {
     }
     let row = app.deferred.rows[0].as_ref().unwrap();
     assert!(row.completed);
-    let (body, retained) = row.snapshot.expect("completed Q snapshot");
+    let super::response::DeferredSnapshot(body, retained) =
+        row.snapshot.expect("completed Q snapshot");
     assert_eq!(app.engine.tx_body_payload(body), Some(payload.as_slice()));
     let before = accepted.get();
     let q = BlockValue::new(2, false, 0).unwrap().encode();
@@ -442,7 +443,7 @@ fn cancelled_deferred_q_followup_keeps_snapshot_for_recovery() {
     let row = app.deferred.rows[0].as_ref().unwrap();
     assert_eq!(row.handle, handle);
     assert!(row.completed);
-    let (retained_body, metadata) = row.snapshot.unwrap();
+    let super::response::DeferredSnapshot(retained_body, metadata) = row.snapshot.unwrap();
     assert_eq!(retained_body, body);
     assert!(metadata.same_header(&retained));
     assert_eq!(app.engine.tx_body_payload(body), Some(payload.as_slice()));
@@ -490,7 +491,7 @@ fn cancelled_deferred_q_followup_keeps_snapshot_for_recovery() {
     let row = app.deferred.rows[0].as_ref().unwrap();
     assert_eq!(row.handle, handle);
     assert!(row.completed);
-    let (retained_body, metadata) = row.snapshot.unwrap();
+    let super::response::DeferredSnapshot(retained_body, metadata) = row.snapshot.unwrap();
     assert_eq!(retained_body, body);
     assert!(metadata.same_header(&retained));
     assert_eq!(app.engine.tx_body_payload(body), Some(payload.as_slice()));

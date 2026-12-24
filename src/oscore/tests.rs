@@ -5959,15 +5959,23 @@ fn protected_client_reregistration_rebinds_and_reports_send_failure() {
                     client.take_response(call).unwrap().unwrap().payload(),
                     b"initial"
                 );
+                // Rebinding the request does not return the peer's NON credit.
+                let due = now + 2 + u64::from(crate::message::ObserveTransmission::NON_TIMEOUT_MS);
                 assert_eq!(
                     server
-                        .notify(now + 7, &["obs"], Response::content(b"new"))
+                        .notify(due - 1, &["obs"], Response::content(b"new"))
+                        .unwrap(),
+                    0
+                );
+                assert_eq!(
+                    server
+                        .notify(due, &["obs"], Response::content(b"new"))
                         .unwrap(),
                     1
                 );
                 client.transport_mut().inbox =
                     Some((server_ep, server.transport_mut().sent.remove(0)));
-                client.poll(now + 8).unwrap();
+                client.poll(due + 1).unwrap();
                 assert_eq!(
                     client.take_response(call).unwrap().unwrap().payload(),
                     b"new"
@@ -6154,6 +6162,9 @@ fn protected_observe_download_retains_registration_binding_across_followups() {
         "body follow-up must not re-register the observation"
     );
     assert_eq!(request.block2().unwrap().unwrap().num(), 1);
+    assert_ne!(request.token(), call.token());
+    let next_token = request.token();
+    assert!(client.oscore().unwrap().lookup(next_token).is_some());
     let last = BlockValue::from_size(1, false, 16).unwrap().encode();
     let options = [
         Opt::etag(b"a"),
@@ -6161,7 +6172,7 @@ fn protected_observe_download_retains_registration_binding_across_followups() {
         Opt::block2(&last),
     ];
     let response = Message::new(Type::Acknowledgement, Code::CONTENT, request.message_id())
-        .with_token(call.token())
+        .with_token(request.token())
         .with_options(&options)
         .with_payload(b"qrstuvwxyzABCDEF");
     let n = server
@@ -6169,6 +6180,8 @@ fn protected_observe_download_retains_registration_binding_across_followups() {
         .unwrap();
     client.transport_mut().inbox = Some((peer, wire[..n].to_vec()));
     client.poll(2).unwrap();
+    assert!(client.oscore().unwrap().lookup(next_token).is_none());
+    assert!(client.oscore().unwrap().lookup(call.token()).is_some());
     assert_eq!(
         client.take_response(call).unwrap().unwrap().body(),
         Some(&b"abcdefghijklmnopqrstuvwxyzABCDEF"[..])

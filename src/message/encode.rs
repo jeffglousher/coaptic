@@ -154,6 +154,37 @@ pub fn encode<T: OwnedToken>(msg: &Message<'_, T>, buf: &mut [u8]) -> Result<usi
     )
 }
 
+#[cfg(feature = "oscore")]
+pub(crate) fn header_prefix_len<T: OwnedToken>(token: T) -> Result<usize, EncodeError> {
+    let (_, _, extension_len) = super::extended::encode_length(token.len())?;
+    Ok(4 + extension_len + token.len())
+}
+
+#[cfg(feature = "oscore")]
+pub(crate) fn write_header_prefix<T: OwnedToken>(
+    buf: &mut [u8],
+    ty: Type,
+    code: Code,
+    id: MessageId,
+    token: T,
+) -> Result<(super::Header, usize), EncodeError> {
+    let token_bytes = token.as_bytes();
+    let (tkl, extension, extension_len) = super::extended::encode_length(token_bytes.len())?;
+    let token_start = 4 + extension_len;
+    let header_end = token_start + token_bytes.len();
+    if buf.len() < header_end {
+        return Err(EncodeError::BufferTooSmall);
+    }
+    buf[0] = (1 << 6) | (ty.to_bits() << 4) | tkl;
+    buf[1] = code.as_raw();
+    let mid = id.get().to_be_bytes();
+    buf[2] = mid[0];
+    buf[3] = mid[1];
+    buf[4..token_start].copy_from_slice(&extension[..extension_len]);
+    buf[token_start..header_end].copy_from_slice(token_bytes);
+    Ok((super::Header::new(1, ty, tkl, code, id), header_end))
+}
+
 pub(crate) fn encode_iter<'a, T: OwnedToken>(
     buf: &mut [u8],
     ty: Type,

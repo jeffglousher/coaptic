@@ -786,6 +786,9 @@ impl<'a> CoapProvisioner<'a> {
 
     /// Processes one complete datagram routed to bootstrap by the caller.
     /// Unrelated endpoints or invalid CoAP metadata leave the handshake intact.
+    /// A matching 2.04 ACK without Content-Format stops retransmission but
+    /// cannot advance EDHOC or extend the original response deadline. An
+    /// Empty ACK still requests the normal separate-response wait.
     /// A matching wire-valid malformed successful EDHOC message consumes its state.
     /// Recognized error responses drop handshake state and return Progress;
     /// call flush to drain any transport ACK and receive [`PollError::PeerAbort`].
@@ -1206,6 +1209,19 @@ impl Client {
             return Ok(true);
         }
         if !response_metadata(parsed) {
+            // A correlated ACK confirms delivery (RFC 7252 §§4.2, 4.4).
+            // This profile still needs an explicit format to process EDHOC.
+            // Check raw options because profile_options hides invalid lengths.
+            if parsed.ty() == Type::Acknowledgement
+                && parsed.code() == Code::CHANGED
+                && self.retry.first_sent.is_some()
+                && !parsed.payload().is_empty()
+                && !parsed
+                    .options()
+                    .any(|option| option.number() == OptionNumber::CONTENT_FORMAT)
+            {
+                return Ok(self.retry.next_retry.take().is_some());
+            }
             return Ok(false);
         }
         let until = now

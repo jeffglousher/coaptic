@@ -2522,6 +2522,117 @@ fn separate_confirmable_replies_are_acknowledged_only_after_authentication() {
     assert_eq!(decode(&client_io.last()).unwrap().message_id().get(), 901);
 }
 
+fn check_changed_ack_without_format(
+    client: &mut CoapProvisioner<'_>,
+    io: &mut Io,
+    reply: &[u8],
+) -> u64 {
+    let p = decode(reply).unwrap();
+    assert_eq!(p.ty(), Type::Acknowledgement);
+    assert_eq!(p.code(), Code::CHANGED);
+    let mid = p.message_id();
+    let token = p.token();
+    let ack = recode(reply, p.ty(), mid, token, &[], p.payload());
+    let other_mid = recode(reply, p.ty(), mid.wrapping_add(1), token, &[], p.payload());
+    let wrong = Token::from_checked(b"wrong");
+    let other_token = recode(reply, p.ty(), mid, wrong, &[], p.payload());
+    let malformed = [Opt::new(OptionNumber::CONTENT_FORMAT, &[0, 0, 64])];
+    let invalid = recode(reply, p.ty(), mid, token, &malformed, p.payload());
+    let retry_at = client.next_deadline().unwrap();
+    let timeout = match &client.role {
+        Role::Client(c) => c.retry.wait_until.unwrap(),
+        _ => unreachable!(),
+    };
+    for (bytes, peer) in [
+        (&ack, OTHER),
+        (&other_mid, SERVER),
+        (&other_token, SERVER),
+        (&invalid, SERVER),
+    ] {
+        assert_eq!(
+            client.ingest(bytes, peer, 1, no_entropy, no_authorization),
+            Ok(Status::Ignored)
+        );
+        assert_eq!(client.next_deadline(), Some(retry_at));
+    }
+    let sends = io.attempts.len();
+    client
+        .ingest(&ack, SERVER, 2, no_entropy, no_authorization)
+        .unwrap();
+    assert!(client.take_session().is_none());
+    assert_eq!(
+        client.ingest(&ack, SERVER, 3, no_entropy, no_authorization),
+        Ok(Status::Ignored)
+    );
+    client.flush(io, retry_at).unwrap();
+    assert_eq!(io.attempts.len(), sends, "acknowledged CON retransmitted");
+    assert_eq!(client.next_deadline(), Some(timeout));
+    timeout
+}
+
+#[test]
+fn changed_ack_without_format_stops_m1_retry_and_keeps_original_timeout() {
+    let a = identity(1, 0);
+    let b = identity(2, 1);
+    let mut client = CoapProvisioner::start(&a, b.peer(), SERVER, 0, entropy(3)).unwrap();
+    let mut server = CoapProvisioner::listen(&b, a.peer(), CLIENT, 0);
+    let mut ci = Io::default();
+    let mut si = Io::default();
+    client.flush(&mut ci, 0).unwrap();
+    server
+        .ingest(&ci.last(), CLIENT, 0, entropy(4), no_authorization)
+        .unwrap();
+    server.flush(&mut si, 0).unwrap();
+    let timeout = check_changed_ack_without_format(&mut client, &mut ci, &si.last());
+    assert_eq!(client.flush(&mut ci, timeout), Err(PollError::Timeout));
+    assert!(client.take_session().is_none());
+}
+
+#[test]
+fn changed_ack_without_format_stops_m3_retry_and_allows_separate_m4() {
+    let a = identity(1, 0);
+    let b = identity(2, 1);
+    let mut client = CoapProvisioner::start(&a, b.peer(), SERVER, 0, entropy(3)).unwrap();
+    let mut server = CoapProvisioner::listen(&b, a.peer(), CLIENT, 0);
+    let mut ci = Io::default();
+    let mut si = Io::default();
+    client.flush(&mut ci, 0).unwrap();
+    server
+        .ingest(&ci.last(), CLIENT, 0, entropy(4), no_authorization)
+        .unwrap();
+    server.flush(&mut si, 0).unwrap();
+    client
+        .ingest(&si.last(), SERVER, 0, no_entropy, |_| true)
+        .unwrap();
+    client.flush(&mut ci, 0).unwrap();
+    server
+        .ingest(&ci.last(), CLIENT, 0, no_entropy, |_| true)
+        .unwrap();
+    server.flush(&mut si, 0).unwrap();
+    let m4 = si.last();
+    let timeout = check_changed_ack_without_format(&mut client, &mut ci, &m4);
+    let p = decode(&m4).unwrap();
+    let options: Vec<_> = p.options().collect();
+    let separate = recode(
+        &m4,
+        Type::Confirmable,
+        MessageId::new(901),
+        p.token(),
+        &options,
+        p.payload(),
+    );
+    client
+        .ingest(&separate, SERVER, timeout - 1, no_entropy, |_| true)
+        .unwrap();
+    assert!(client.take_session().is_none());
+    client.flush(&mut ci, timeout - 1).unwrap();
+    let ack = ci.last();
+    let ack = decode(&ack).unwrap();
+    assert!(ack.is_empty_ack());
+    assert_eq!(ack.message_id().get(), 901);
+    assert!(client.take_session().is_some());
+}
+
 #[test]
 fn empty_ack_stops_retransmission_while_wrong_mid_ack_is_ignored() {
     let a = identity(1, 0);

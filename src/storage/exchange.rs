@@ -203,6 +203,7 @@ pub(crate) trait ExchangeStore<T: OwnedToken = Token> {
     fn lookup(&self, key: ExchangeKey<T>) -> Option<SlotId>;
     fn take(&mut self, key: ExchangeKey<T>) -> Option<ExchangeEntry<T>>;
     fn entry(&self, id: SlotId) -> Option<ExchangeEntry<T>>;
+    fn exchange_count(&self) -> usize;
 }
 
 /// Compact outstanding-request table, keyed by Token and remote [`Endpoint`].
@@ -246,13 +247,26 @@ impl<const ENTRIES: usize, T: OwnedToken> ExchangeTable<ENTRIES, T> {
     /// Scans the configured capacity (O(n)).
     #[must_use]
     pub fn lookup(&self, key: ExchangeKey<T>) -> Option<SlotId> {
-        (0..ENTRIES).find_map(|i| {
+        let mut remaining = self.occ.occupied_count();
+        if remaining == 0 {
+            return None;
+        }
+        for i in 0..ENTRIES {
             let id = SlotId::from_index(i);
-            match self.entry(id) {
-                Some(entry) if entry.key() == key => Some(id),
-                _ => None,
+            if !self.occ.is_occupied(id) {
+                continue;
             }
-        })
+            if let Some(entry) = self.entries[i].as_ref()
+                && entry.key() == key
+            {
+                return Some(id);
+            }
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+        None
     }
 
     /// Remove and return the occupied payload matching `key`, if any.
@@ -302,6 +316,10 @@ impl<const ENTRIES: usize, T: OwnedToken> ExchangeStore<T> for ExchangeTable<ENT
 
     fn entry(&self, id: SlotId) -> Option<ExchangeEntry<T>> {
         ExchangeTable::entry(self, id)
+    }
+
+    fn exchange_count(&self) -> usize {
+        self.occ.occupied_count()
     }
 }
 
@@ -361,4 +379,9 @@ pub trait Exchanges: super::Storage {
 
     /// Occupied payload at `id`.
     fn exchange_entry(&self, id: SlotId) -> Option<ExchangeEntry<Self::Token>>;
+
+    /// Current occupied exchange count when available without `&mut self`.
+    fn exchange_occupied_count(&self) -> Option<usize> {
+        None
+    }
 }

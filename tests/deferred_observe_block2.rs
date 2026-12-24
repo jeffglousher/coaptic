@@ -844,17 +844,26 @@ fn deferred_observe_block2_wrong_selection_and_range_preserve_snapshot() {
         let f = p.open(s.transport_mut().take().unwrap());
         assert_eq!(decode(&f.bytes[..f.len]).unwrap().code(), Code::BAD_REQUEST);
         static FOREIGN: [u8; 700] = [b'z'; 700];
-        for (i, (token, endpoint)) in [
-            (key().token(), Endpoint::v4([192, 0, 2, 3], 5683)),
-            (Token::new(b"foreign").unwrap(), PEER),
+        // A new token alone is required for a Block2 Observe continuation
+        // (RFC 7959 §3.4). A different peer or query selects its own body.
+        for (i, (token, endpoint, different_query)) in [
+            (key().token(), Endpoint::v4([192, 0, 2, 3], 5683), false),
+            (Token::new(b"foreign").unwrap(), PEER, true),
+            (Token::new(b"next").unwrap(), PEER, false),
         ]
         .into_iter()
         .enumerate()
         {
+            let mut options = coaptic::message::OptionsBuilder::<3>::new();
+            options.push(Opt::uri_path("obs")).unwrap();
+            if different_query {
+                options.push(Opt::uri_query("view=other")).unwrap();
+            }
+            options.push(Opt::block2(&block)).unwrap();
             let mut request = p.encode(
                 &Message::new(Type::Confirmable, Code::GET, MessageId::new(23 + i as u16))
                     .with_token(token)
-                    .with_options(&[Opt::uri_path("obs"), Opt::block2(&block)]),
+                    .with_options(options.as_slice()),
             );
             request.peer = endpoint;
             s.transport_mut().incoming = Some(request);
@@ -866,11 +875,23 @@ fn deferred_observe_block2_wrong_selection_and_range_preserve_snapshot() {
                 })
             })
             .unwrap();
-            assert_eq!(dispatched, 1, "foreign owner performs its own request");
+            let independent = endpoint != PEER || different_query;
+            assert_eq!(dispatched, usize::from(independent));
             let f = p.open(s.transport_mut().take().unwrap());
             let parsed = decode(&f.bytes[..f.len]).unwrap();
             assert_eq!(parsed.code(), Code::CONTENT);
-            assert!(parsed.payload().iter().all(|byte| *byte == b'z'));
+            assert_eq!(parsed.token(), token);
+            if independent {
+                assert!(parsed.payload().iter().all(|byte| *byte == b'z'));
+            } else {
+                let bytes = 1usize << (b.szx() + 4);
+                assert_eq!(
+                    parsed.payload(),
+                    &LARGE[bytes..(2 * bytes).min(LARGE.len())]
+                );
+                assert_eq!(parsed.etag().next(), Some(&b"v1"[..]));
+                assert!(parsed.observe().is_none());
+            }
             assert!(!parsed.payload().is_empty());
             assert_eq!(body(&mut s), Some(id));
             assert_eq!(s.engine_mut().tx_body_payload(id), Some(&LARGE[..]));
@@ -878,6 +899,124 @@ fn deferred_observe_block2_wrong_selection_and_range_preserve_snapshot() {
         finish(&mut s, &mut p, b.szx(), 10);
     }
 }
+
+#[test]
+fn ambiguous_observe_block2_refuses_without_redispatch_then_recovers() {
+    static NEWER: [u8; 700] = [b'y'; 700];
+    let mut server = App::with_resources(
+        Resources::<Buffers>::new()
+            .observe_entries::<2>()
+            .routes::<1>()
+            .block_wise::<true>()
+            .deferred::<2>(),
+    )
+    .allow_unprotected()
+    .deterministic_for_tests()
+    .route("obs", coaptic::get(handler).observe(source))
+    .bind(Io::default())
+    .unwrap();
+    let mut peer = Peer::new(&mut server, false);
+    let first = Token::new(b"first").unwrap();
+    let second = Token::new(b"second").unwrap();
+    let first_key = coaptic::storage::ObserveKey::new(first, PEER);
+    let second_key = coaptic::storage::ObserveKey::new(second, PEER);
+    let mut szx = None;
+    for (now, token, data, tag) in [(0, first, &LARGE, b"v1"), (4, second, &NEWER, b"v2")] {
+        let mid = MessageId::new(10 + now as u16);
+        server.transport_mut().incoming = Some(
+            peer.encode(
+                &Message::con(Code::GET, mid, token)
+                    .with_options(&[Opt::observe_register(), Opt::uri_path("obs")]),
+            ),
+        );
+        let mut handle = None;
+        server
+            .poll_with(now, |_, candidate| {
+                handle = candidate;
+                Response::deferred()
+            })
+            .unwrap();
+        let ack = server.transport_mut().take().unwrap();
+        let ack = decode(&ack.bytes[..ack.len]).unwrap();
+        assert!(ack.is_empty_ack());
+        assert_eq!(ack.message_id(), mid);
+        server
+            .complete(handle.unwrap(), response(data).etag(tag), now + 1)
+            .unwrap();
+        let frame = server.transport_mut().take().unwrap();
+        let reply = decode(&frame.bytes[..frame.len]).unwrap();
+        assert_eq!(reply.token(), token);
+        assert_eq!(reply.etag().next(), Some(tag.as_slice()));
+        assert!(reply.observe().is_some());
+        let block = reply.block2().unwrap().unwrap();
+        assert!(block.more());
+        assert_eq!(block.num(), 0);
+        assert_eq!(*szx.get_or_insert(block.szx()), block.szx());
+        server.transport_mut().incoming = Some(control(reply.message_id(), Type::Acknowledgement));
+        server.poll(now + 2).unwrap();
+        assert!(server.transport_mut().take().is_none());
+    }
+
+    let block = BlockValue::new(1, false, szx.unwrap()).unwrap();
+    let selector = block.encode();
+    let bytes = usize::from(block.size());
+    let followup = [Opt::uri_path("obs"), Opt::block2(&selector)];
+    for (mid, token, expected) in [
+        (20, Token::new(b"ambig").unwrap(), None),
+        (21, second, Some((&NEWER[bytes..2 * bytes], &b"v2"[..]))),
+    ] {
+        server.transport_mut().incoming =
+            Some(peer.encode(
+                &Message::con(Code::GET, MessageId::new(mid), token).with_options(&followup),
+            ));
+        without_allocating(|| {
+            server.poll_with(u64::from(mid), |_, _| {
+                panic!("a retained Observe selection must not redispatch")
+            })
+        })
+        .unwrap();
+        let frame = server.transport_mut().take().unwrap();
+        let reply = decode(&frame.bytes[..frame.len]).unwrap();
+        assert_eq!(reply.ty(), Type::Acknowledgement);
+        assert_eq!(reply.message_id(), MessageId::new(mid));
+        assert_eq!(reply.token(), token);
+        assert!(reply.observe().is_none());
+        if let Some((data, tag)) = expected {
+            assert_eq!(reply.code(), Code::CONTENT);
+            assert_eq!(reply.payload(), data);
+            assert_eq!(reply.etag().next(), Some(tag));
+        } else {
+            assert_eq!(reply.code(), Code::BAD_REQUEST);
+            assert!(reply.block2().is_none());
+        }
+        assert!(server.engine_mut().lookup_observe(first_key).is_some());
+        assert!(server.engine_mut().lookup_observe(second_key).is_some());
+    }
+
+    server.transport_mut().incoming = Some(
+        peer.encode(
+            &Message::con(Code::GET, MessageId::new(22), second)
+                .with_options(&[Opt::observe_deregister(), Opt::uri_path("obs")]),
+        ),
+    );
+    server.poll(22).unwrap();
+    let _ = server.transport_mut().take().unwrap();
+    assert!(server.engine_mut().lookup_observe(second_key).is_none());
+    let token = Token::new(b"next").unwrap();
+    server.transport_mut().incoming = Some(
+        peer.encode(&Message::con(Code::GET, MessageId::new(23), token).with_options(&followup)),
+    );
+    without_allocating(|| server.poll_with(23, |_, _| panic!("must use the surviving snapshot")))
+        .unwrap();
+    let frame = server.transport_mut().take().unwrap();
+    let reply = decode(&frame.bytes[..frame.len]).unwrap();
+    assert_eq!(reply.code(), Code::CONTENT);
+    assert_eq!(reply.token(), token);
+    assert_eq!(reply.etag().next(), Some(&b"v1"[..]));
+    assert_eq!(reply.payload(), &LARGE[bytes..2 * bytes]);
+    assert!(server.engine_mut().lookup_observe(first_key).is_some());
+}
+
 #[test]
 fn deferred_observe_block2_completed_expiry_unblocks_live_relation() {
     let mut s = fixed_lifetime(100);

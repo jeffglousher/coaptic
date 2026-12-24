@@ -30,8 +30,10 @@
 //! requests borrow those values from their retained request encoding for later
 //! blocks. Other requests keep the query values and their lengths in the same
 //! inline storage. Assembled bodies use a separate pool.
-//! Unknown critical response options reject the response (RST for CON);
-//! unknown elective options are retained in `Response::received_options`.
+//! Unknown critical options reject the response. Unsupported reserved Location
+//! options also reject responses carrying Location-Path or Location-Query.
+//! Rejected CON responses receive an Empty Reset. Other unknown elective
+//! options are retained in `Response::received_options`.
 //! New Observe representations retain their initial Content-Format, including
 //! absence. A fresh changed/malformed format terminates the Call with
 //! `CallFailure::ObserveFormatMismatch` (RST for CON); stale representations do
@@ -295,6 +297,10 @@ impl ReplyHeader {
         self.with_payload(&[], 0)
     }
 
+    pub(super) fn encoded(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+
     fn with_payload<'a, K: OwnedToken>(
         &'a self,
         payload: &'a [u8],
@@ -303,8 +309,14 @@ impl ReplyHeader {
         // The stored header was produced by the encoder and is immutable.
         let parsed = ParsedMessage::<K>::from_retained_header(&self.bytes[..usize::from(self.len)])
             .expect("encoded response header");
-        let mut response =
-            Response::from_client(parsed, self, payload).with_payload_src_len(src_len);
+        let response = Response::from_client(parsed, self, payload).with_payload_src_len(src_len);
+        Self::apply_options(response, parsed)
+    }
+
+    pub(super) fn apply_options<'a, K: OwnedToken>(
+        mut response: Response<'a, K>,
+        parsed: ParsedMessage<'a, K>,
+    ) -> Response<'a, K> {
         use crate::message::OptionNumber as N;
         // Wire options are ordered. Singleton accessors use the first value,
         // including an invalid first value; Location options preserve repeats.
@@ -379,7 +391,7 @@ impl ReplyMeta {
 // still belongs to the consumer (e.g. a stale notification ignores its format).
 #[derive(Default)]
 struct ResponseOptions<'a> {
-    unknown_critical: bool,
+    reject_options: bool,
     metadata_overflow: bool,
     observe: Option<u32>,
     format: Option<Result<ContentFormat, crate::error::ValueError>>,
@@ -401,6 +413,7 @@ impl<'a> ResponseOptions<'a> {
         let mut facts = Self::default();
         let mut previous = None;
         let mut locations = [0; 2];
+        let mut unsupported_location = false;
         for (i, option) in parsed.options().enumerate() {
             let number = option.number();
             let first = previous.replace(number) != Some(number);
@@ -436,9 +449,15 @@ impl<'a> ResponseOptions<'a> {
                         facts.q_block2 = Some(block);
                     }
                 }
-                _ => facts.unknown_critical |= number.is_critical() && !number.is_known(),
+                number if matches!(number.get(), 128 | 132 | 136 | 140) => {
+                    unsupported_location |= !number.is_known();
+                }
+                _ => facts.reject_options |= number.is_critical() && !number.is_known(),
             }
         }
+        // RFC 7252 §5.10.7, verified erratum 4949. Reserved extensions are
+        // significant when the response contains Location-Path or Location-Query.
+        facts.reject_options |= unsupported_location && locations != [0; 2];
         facts
     }
 }
@@ -572,70 +591,110 @@ type ReplyResult = Result<ReplyMeta, CallFailure>;
 /// A collected response borrows metadata in place after its owner is removed.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ClientInbox<const CALLS: usize, K: OwnedToken = Token> {
+    present: [bool; CALLS],
     rows: [Option<InboxRow<K>>; CALLS],
-    replies: [Option<ReplyResult>; CALLS],
+    replies: [ReplyResult; CALLS],
 }
 
 struct InboxSlot<'a, K: OwnedToken> {
+    present: &'a mut bool,
     row: &'a mut Option<InboxRow<K>>,
-    reply: &'a mut Option<ReplyResult>,
+    reply: &'a mut ReplyResult,
 }
 
 impl<const CALLS: usize, K: OwnedToken> ClientInbox<CALLS, K> {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        CALLS == 0 || !self.present.iter().any(|&used| used)
+    }
+
     pub(super) fn usage(&self) -> (usize, usize) {
-        self.rows
-            .iter()
-            .flatten()
-            .fold((0, 0), |(used, complete), row| {
-                (used + 1, complete + usize::from(row.storage.complete()))
-            })
+        if self.is_empty() {
+            return (0, 0);
+        }
+        let mut used = 0;
+        let mut complete = 0;
+        for index in 0..CALLS {
+            if self.present[index]
+                && let Some(row) = self.rows[index].as_ref()
+            {
+                used += 1;
+                complete += usize::from(row.storage.complete());
+            }
+        }
+        (used, complete)
     }
 
     pub(super) fn has_protocol_state(&self) -> bool {
-        self.rows.iter().any(Option::is_some)
+        !self.is_empty()
     }
 
     pub(crate) const fn new() -> Self {
         Self {
+            present: [false; CALLS],
             rows: [None; CALLS],
-            replies: [None; CALLS],
+            replies: [Err(CallFailure::Cancelled); CALLS],
         }
     }
 
     fn slot_for(&mut self, call: Call<K>) -> Option<InboxSlot<'_, K>> {
+        if CALLS == 0 {
+            return None;
+        }
         // A later matching Call takes precedence over an earlier vacancy.
         let mut free = None;
-        for (index, row) in self.rows.iter().enumerate() {
-            match row {
-                Some(owner) if owner.call == call => {
+        if self.is_empty() {
+            free = Some(0);
+        } else {
+            for index in 0..CALLS {
+                if !self.present[index] {
+                    if free.is_none() {
+                        free = Some(index);
+                    }
+                } else if let Some(owner) = self.rows[index].as_ref()
+                    && owner.call == call
+                {
                     free = Some(index);
                     break;
                 }
-                None if free.is_none() => free = Some(index),
-                _ => {}
             }
         }
         free.map(|index| InboxSlot {
+            present: &mut self.present[index],
             row: &mut self.rows[index],
             reply: &mut self.replies[index],
         })
     }
 
     fn reply_at(&self, index: usize) -> &ReplyResult {
-        self.replies[index].as_ref().expect("occupied reply")
+        &self.replies[index]
     }
 
     pub(super) fn holds_datagram(&self, rx: SlotId) -> bool {
-        self.rows
-            .iter()
-            .flatten()
-            .any(|row| row.storage.datagram() == Some(rx))
+        if self.is_empty() {
+            return false;
+        }
+        for index in 0..CALLS {
+            if self.present[index]
+                && self.rows[index]
+                    .as_ref()
+                    .is_some_and(|row| row.storage.datagram() == Some(rx))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn completed_index(&self, call: Call<K>) -> Option<usize> {
-        self.rows.iter().position(|slot| {
-            slot.as_ref()
-                .is_some_and(|row| row.storage.complete() && row.call == call)
+        if self.is_empty() {
+            return None;
+        }
+        (0..CALLS).find(|&index| {
+            self.present[index]
+                && self.rows[index]
+                    .as_ref()
+                    .is_some_and(|row| row.storage.complete() && row.call == call)
         })
     }
 
@@ -653,6 +712,7 @@ impl<const CALLS: usize, K: OwnedToken> ClientInbox<CALLS, K> {
         Option<SlotId>,
     ) {
         let row = self.rows[index].take().expect("completed reply");
+        self.present[index] = false;
         let response = self
             .reply_at(index)
             .as_ref()
@@ -842,9 +902,14 @@ impl<'a> RequestUri<'a> {
     }
 }
 
+const NO_OBSERVED_SEQ: u32 = u32::MAX;
+
 #[derive(Clone, Copy, Debug)]
 struct LiveCall<K: OwnedToken = Token> {
     call: Call<K>,
+    // RFC 7959 §3.4. A GET for a later block is a separate exchange.
+    // The original Call still owns Observe, the assembly and the inbox.
+    block2_token: Option<K>,
     request: RetainedRequest,
     accept: Option<ContentFormat>,
     request_tag: BodyTag,
@@ -856,11 +921,14 @@ struct LiveCall<K: OwnedToken = Token> {
     content_format: Option<ContentFormat>,
     no_response: Option<crate::message::NoResponse>,
     observe: OutgoingObserve,
-    observed: Option<(u32, u64)>,
+    /// Last accepted 24-bit Observe sequence (`NO_OBSERVED_SEQ` when none).
+    observed_seq: u32,
+    observed_ms: u64,
     observed_format: Option<Option<ContentFormat>>,
     /// When the outstanding request may be forgotten (`0` = never).
     due_ms: u64,
-    deadline_ms: Option<u64>,
+    deadline_ms: u64,
+    has_deadline: bool,
     /// Next NON Q1 set may start at this instant; zero means disarmed.
     q_pace_ms: u64,
     /// Cooldown retains this row's request identity, without a second buffer.
@@ -869,33 +937,156 @@ struct LiveCall<K: OwnedToken = Token> {
     retired: bool,
 }
 
+impl<K: OwnedToken> LiveCall<K> {
+    #[inline]
+    const fn observed(&self) -> Option<(u32, u64)> {
+        if self.observed_seq == NO_OBSERVED_SEQ {
+            None
+        } else {
+            Some((self.observed_seq, self.observed_ms))
+        }
+    }
+
+    #[inline]
+    const fn deadline(&self) -> Option<u64> {
+        if self.has_deadline {
+            Some(self.deadline_ms)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn set_deadline(&mut self, value: Option<u64>) {
+        match value {
+            Some(ms) => {
+                self.deadline_ms = ms;
+                self.has_deadline = true;
+            }
+            None => {
+                self.deadline_ms = 0;
+                self.has_deadline = false;
+            }
+        }
+    }
+    fn release_download<const REQUESTS: usize>(
+        &mut self,
+        oscore: &mut super::oscore::Field<REQUESTS, K>,
+    ) {
+        if let Some(token) = self.block2_token.take() {
+            super::oscore::cancel(oscore, self.call.peer, token);
+        }
+    }
+
+    fn arm_lifetime(&mut self, now_ms: u64) {
+        let duration = if self.ty == Type::NonConfirmable {
+            Transmission::NON_LIFETIME_MS
+        } else {
+            Transmission::EXCHANGE_LIFETIME_MS
+        };
+        self.due_ms = now_ms.saturating_add(u64::from(duration));
+    }
+}
+
 /// Path / type for an outstanding client request (Block1 / Block2 Continue).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ClientLives<const CALLS: usize, K: OwnedToken = Token> {
+    present: [bool; CALLS],
     rows: [Option<LiveCall<K>>; CALLS],
 }
 
 impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        CALLS == 0 || !self.present.iter().any(|&used| used)
+    }
+
+    fn set_row(&mut self, index: usize, value: Option<LiveCall<K>>) {
+        self.present[index] = value.is_some();
+        self.rows[index] = value;
+    }
+
+    fn owner(&self, token: K, peer: Endpoint) -> Call<K> {
+        if self.is_empty() {
+            return Call::new(token, peer);
+        }
+        for index in 0..CALLS {
+            if self.present[index]
+                && let Some(row) = self.rows[index].as_ref()
+                && row.call.peer == peer
+                && row.block2_token == Some(token)
+            {
+                return row.call;
+            }
+        }
+        Call::new(token, peer)
+    }
+
+    fn fresh_token<E>(
+        &self,
+        ids: &mut AppIds,
+        mut random: impl FnMut(&mut [u8]) -> bool,
+    ) -> Result<K, Error<E>> {
+        if self.is_empty() {
+            return ids.token(&mut random).map_err(Error::Identity);
+        }
+        for _ in 0..8 {
+            let token = ids.token(&mut random).map_err(Error::Identity)?;
+            let mut clash = false;
+            for index in 0..CALLS {
+                if self.present[index]
+                    && let Some(live) = self.rows[index].as_ref()
+                    && (live.call.token() == token || live.block2_token == Some(token))
+                {
+                    clash = true;
+                    break;
+                }
+            }
+            if !clash {
+                return Ok(token);
+            }
+        }
+        Err(Error::Identity(super::IdentityError::TokenExhausted))
+    }
+
     /// Take the oldest due upload opportunity. Ingress has already had a chance
     /// to disarm or rearm it. A late poll spends at most one opportunity.
     pub(super) fn take_paced_upload(&mut self, now_ms: u64) -> Option<BlockKey<K>> {
-        let live = self
-            .rows
-            .iter_mut()
-            .flatten()
-            .filter(|live| live.q_pace_ms != 0 && live.q_pace_ms <= now_ms)
-            .min_by_key(|live| live.q_pace_ms)?;
+        if self.is_empty() {
+            return None;
+        }
+        let mut best: Option<(usize, u64)> = None;
+        for index in 0..CALLS {
+            if self.present[index]
+                && let Some(live) = self.rows[index].as_ref()
+                && live.q_pace_ms != 0
+                && live.q_pace_ms <= now_ms
+                && best.is_none_or(|(_, time)| live.q_pace_ms < time)
+            {
+                best = Some((index, live.q_pace_ms));
+            }
+        }
+        let (index, _) = best?;
+        let live = self.rows[index].as_mut().expect("paced live call");
         live.q_pace_ms = 0;
         Some(BlockKey::new(live.call.token, live.call.peer).with_identity(live.request_tag))
     }
 
     pub(super) fn usage(&self) -> (usize, usize) {
-        self.rows
-            .iter()
-            .flatten()
-            .fold((0, 0), |(used, retired), row| {
-                (used + 1, retired + usize::from(row.retired))
-            })
+        if self.is_empty() {
+            return (0, 0);
+        }
+        let mut used = 0;
+        let mut retired = 0;
+        for index in 0..CALLS {
+            if self.present[index]
+                && let Some(row) = self.rows[index].as_ref()
+            {
+                used += 1;
+                retired += usize::from(row.retired);
+            }
+        }
+        (used, retired)
     }
 
     pub(super) fn next_timeout_after<Mem: Storage<Token = K> + Exchanges + ObserveSlots>(
@@ -904,9 +1095,18 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
         inbox: &ClientInbox<CALLS, K>,
         after: Option<u64>,
     ) -> Option<u64> {
+        if self.is_empty() {
+            return None;
+        }
         let mut next: Option<u64> = None;
         let eligible = |time| after.is_none_or(|floor| time > floor);
-        for live in self.rows.iter().flatten() {
+        for index in 0..CALLS {
+            if !self.present[index] {
+                continue;
+            }
+            let Some(live) = self.rows[index].as_ref() else {
+                continue;
+            };
             for time in [
                 live.backoff_until_ms,
                 if live.retired { 0 } else { live.q_pace_ms },
@@ -921,7 +1121,7 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
             // These timers depend on Call ownership. A timer outside the
             // requested interval or beyond the current minimum cannot win.
             let earlier = |time: &u64| eligible(*time) && next.is_none_or(|old| *time < old);
-            let deadline = live.deadline_ms.filter(earlier);
+            let deadline = live.deadline().filter(earlier);
             let lifetime = Some(live.due_ms).filter(|time| {
                 *time != 0 && earlier(time) && deadline.is_none_or(|end| *time < end)
             });
@@ -933,7 +1133,10 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
             next = deadline.or(next);
             if let Some(time) = lifetime
                 && engine
-                    .lookup_exchange(ExchangeKey::new(live.call.token(), live.call.peer))
+                    .lookup_exchange(ExchangeKey::new(
+                        live.block2_token.unwrap_or(live.call.token()),
+                        live.call.peer,
+                    ))
                     .is_some()
             {
                 next = Some(time);
@@ -969,32 +1172,48 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
     }
 
     pub(super) fn has_protocol_state(&self) -> bool {
-        self.rows.iter().flatten().any(|row| !row.retired)
+        if self.is_empty() {
+            return false;
+        }
+        for index in 0..CALLS {
+            if self.present[index] && self.rows[index].as_ref().is_some_and(|row| !row.retired) {
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) const fn new() -> Self {
         Self {
+            present: [false; CALLS],
             rows: [None; CALLS],
         }
     }
 
     fn expire_backoffs(&mut self, now_ms: u64) {
-        for slot in &mut self.rows {
-            Self::expire_backoff(slot, now_ms);
+        if self.is_empty() {
+            return;
+        }
+        for index in 0..CALLS {
+            if self.present[index] && Self::expire_backoff(&mut self.rows[index], now_ms) {
+                self.present[index] = false;
+            }
         }
     }
 
-    fn expire_backoff(slot: &mut Option<LiveCall<K>>, now_ms: u64) {
+    fn expire_backoff(slot: &mut Option<LiveCall<K>>, now_ms: u64) -> bool {
         if let Some(row) = slot
             && row.backoff_until_ms != 0
             && row.backoff_until_ms <= now_ms
         {
             if row.retired {
                 *slot = None;
+                return true;
             } else {
                 row.backoff_until_ms = 0;
             }
         }
+        false
     }
 
     fn backoff_until(
@@ -1004,6 +1223,9 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
         path: &Path<'_>,
         queries: &RetainedQueries,
     ) -> Option<u64> {
+        if self.is_empty() {
+            return None;
+        }
         self.rows
             .iter()
             .flatten()
@@ -1047,17 +1269,37 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
     }
 
     fn get(&self, call: Call<K>) -> Option<&LiveCall<K>> {
-        self.rows
-            .iter()
-            .flatten()
-            .find(|row| !row.retired && row.call == call)
+        if self.is_empty() {
+            return None;
+        }
+        for index in 0..CALLS {
+            if self.present[index]
+                && let Some(row) = self.rows[index].as_ref()
+                && !row.retired
+                && row.call == call
+            {
+                return Some(row);
+            }
+        }
+        None
     }
 
     fn get_mut(&mut self, call: Call<K>) -> Option<&mut LiveCall<K>> {
-        self.rows
-            .iter_mut()
-            .flatten()
-            .find(|row| !row.retired && row.call == call)
+        if self.is_empty() {
+            return None;
+        }
+        let mut matched = None;
+        for index in 0..CALLS {
+            if self.present[index]
+                && self.rows[index]
+                    .as_ref()
+                    .is_some_and(|row| !row.retired && row.call == call)
+            {
+                matched = Some(index);
+                break;
+            }
+        }
+        matched.and_then(|index| self.rows[index].as_mut())
     }
 
     fn classify_observation(
@@ -1068,7 +1310,7 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
         now_ms: u64,
         protected: bool,
     ) -> Result<ResponseObservation, CallFailure> {
-        if options.unknown_critical {
+        if options.reject_options {
             return Ok(ResponseObservation::Ordinary);
         }
         let Some(sequence) = options
@@ -1078,7 +1320,7 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
             return Ok(ResponseObservation::Ordinary);
         };
         let live = self.get(call);
-        if !protected && let Some((previous, received)) = live.and_then(|row| row.observed) {
+        if !protected && let Some((previous, received)) = live.and_then(LiveCall::observed) {
             let delta = sequence.wrapping_sub(previous) & 0x00ff_ffff;
             if (delta == 0 || delta >= 0x0080_0000) && now_ms.saturating_sub(received) <= 128_000 {
                 return Ok(ResponseObservation::Stale);
@@ -1112,7 +1354,8 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
                 .flatten()
                 .find(|live| live.call == call)
         {
-            live.observed = Some((sequence, now_ms));
+            live.observed_seq = sequence;
+            live.observed_ms = now_ms;
             if live.observed_format.is_none() {
                 live.observed_format = format;
             }
@@ -1120,6 +1363,9 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
     }
 
     fn remove(&mut self, call: Call<K>) {
+        if self.is_empty() {
+            return;
+        }
         let Some(index) = self.rows.iter().position(|row| {
             row.as_ref()
                 .is_some_and(|row| !row.retired && row.call == call)
@@ -1128,7 +1374,7 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
         };
         let row = self.rows[index].as_ref().expect("matched row");
         if row.backoff_until_ms == 0 {
-            self.rows[index] = None;
+            self.set_row(index, None);
             return;
         }
         // Concurrent requests may receive overload before either response is
@@ -1149,12 +1395,12 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
             let until = row.backoff_until_ms;
             let entry = self.rows[other].as_mut().expect("matched cooldown");
             entry.backoff_until_ms = entry.backoff_until_ms.max(until);
-            self.rows[index] = None;
+            self.set_row(index, None);
         } else {
             let row = self.rows[index].as_mut().expect("matched row");
             row.retired = true;
             row.due_ms = 0;
-            row.deadline_ms = None;
+            row.set_deadline(None);
             row.q_pace_ms = 0;
             row.observe = OutgoingObserve::Off;
         }
@@ -1566,6 +1812,7 @@ where
             Err(failure) => Err(*failure),
         };
         self.inbox.rows[index] = None;
+        self.inbox.present[index] = false;
         self.release_complete_reply(call, storage);
         Ok(Some(result))
     }
@@ -2262,7 +2509,7 @@ where
             (
                 index,
                 live.call.token(),
-                refreshing.then_some((live.deadline_ms, live.observed, live.observed_format)),
+                refreshing.then_some((live.deadline(), live.observed(), live.observed_format)),
             )
         } else {
             let index = self
@@ -2341,6 +2588,7 @@ where
         let call = Call::new(token, dest);
         let live = LiveCall {
             call,
+            block2_token: None,
             request: match request_identity {
                 Some(request) => RetainedRequest::Identity {
                     request,
@@ -2364,9 +2612,11 @@ where
             content_format: self.content_format,
             no_response: self.no_response,
             observe,
-            observed,
+            observed_seq: observed.map_or(NO_OBSERVED_SEQ, |(seq, _)| seq),
+            observed_ms: observed.map_or(0, |(_, ms)| ms),
             observed_format,
-            deadline_ms,
+            deadline_ms: deadline_ms.unwrap_or(0),
+            has_deadline: deadline_ms.is_some(),
             q_pace_ms: 0,
             backoff_until_ms: 0,
             retired: false,
@@ -2415,22 +2665,8 @@ impl<
 > App<P, T, N, BLOCK_WISE, S, DEFERRED, CALLS, REQUESTS, ASSOCIATIONS>
 {
     fn next_token<E>(&mut self) -> Result<S::Token, Error<E>> {
-        for _ in 0..8 {
-            let token = self
-                .ids
-                .token(&mut |bytes| self.io.fill_random(bytes))
-                .map_err(Error::Identity)?;
-            if !self
-                .lives
-                .rows
-                .iter()
-                .flatten()
-                .any(|live| live.call.token() == token)
-            {
-                return Ok(token);
-            }
-        }
-        Err(Error::Identity(super::IdentityError::TokenExhausted))
+        self.lives
+            .fresh_token(&mut self.ids, |bytes| self.io.fill_random(bytes))
     }
 }
 
@@ -2955,7 +3191,7 @@ mod async_request_tests {
             }
         };
         let live = app.lives.get(call).unwrap();
-        assert_eq!(live.deadline_ms, None);
+        assert_eq!(live.deadline(), None);
         assert!(live.due_ms > 50);
         {
             let mut send = pin!(app.get("second").to(PEER).non().send_until_async(
@@ -3583,7 +3819,7 @@ mod async_request_tests {
         drop(prepared);
 
         live.backoff_until_ms = 1_000;
-        app.lives.rows[0] = Some(live);
+        app.lives.set_row(0, Some(live));
         let same = RetainedQueries::new(&queries).unwrap();
         let reordered = RetainedQueries::new(&["", "x=1", "x=2", "x=1"]).unwrap();
         assert_eq!(
@@ -3594,7 +3830,7 @@ mod async_request_tests {
             app.lives.backoff_until(PEER, Code::GET, &path, &reordered),
             None
         );
-        app.lives.rows[0] = None;
+        app.lives.set_row(0, None);
 
         macro_rules! segment {
             () => {
@@ -3730,7 +3966,8 @@ mod async_request_tests {
         plain.backoff_until_ms = 500;
         plain.retired = true;
         let mut lives = ClientLives::<2>::new();
-        lives.rows = [Some(canonical), Some(plain)];
+        lives.set_row(0, Some(canonical));
+        lives.set_row(1, Some(plain));
         lives.remove(canonical.call);
         assert!(lives.rows[0].is_none());
         let retained = lives.rows[1].expect("merged cooldown");
@@ -3859,10 +4096,22 @@ impl<S: super::AppStorage, T: crate::storage::DatagramTransport, const C: usize,
 {
     fn admit(&mut self) -> Result<(), Error<T::Error>> {
         let staged = self.staged.as_ref().expect("prepared datagram");
-        self.engine
-            .record_request(staged.tx, self.call.peer)?
-            .ok_or(Error::Saturated)?;
         let (_, live) = self.live.as_ref().expect("prepared call");
+        let echo = if super::oscore::is_active(self.oscore) {
+            None
+        } else {
+            crate::message::Echo::from_option(live.request.echo())
+        };
+        self.engine
+            .record_request_parts(
+                staged.tx,
+                self.call.peer,
+                self.call.token(),
+                staged.mid,
+                live.ty,
+                echo,
+            )?
+            .ok_or(Error::Saturated)?;
         if live.ty == Type::Confirmable {
             self.pending = Some(
                 self.engine
@@ -3880,16 +4129,10 @@ impl<S: super::AppStorage, T: crate::storage::DatagramTransport, const C: usize,
             {
                 replace_reply(self.engine, slot, None);
             }
-            live.due_ms =
-                self.now_ms
-                    .saturating_add(u64::from(if live.ty == Type::NonConfirmable {
-                        Transmission::NON_LIFETIME_MS
-                    } else {
-                        Transmission::EXCHANGE_LIFETIME_MS
-                    }));
+            live.arm_lifetime(self.now_ms);
             arm_q_pacing(self.engine, &mut live, body, self.ids, self.now_ms);
             // Preparation exclusively borrows the App through transport acceptance.
-            self.lives.rows[index] = Some(live);
+            self.lives.set_row(index, Some(live));
         }
         self.owned = false;
         self.call
@@ -3977,7 +4220,7 @@ impl<S: super::AppStorage, T: crate::storage::DatagramTransport, const C: usize,
         T: crate::storage::AsyncDatagramIo,
     {
         let completed = core::cell::Cell::new(None);
-        let own_deadline = self.live.as_ref().and_then(|(_, live)| live.deadline_ms);
+        let own_deadline = self.live.as_ref().and_then(|(_, live)| live.deadline());
         let other_deadline = self
             .lives
             .next_timeout_after(self.engine, self.inbox, None)
@@ -4053,7 +4296,7 @@ impl<S: super::AppStorage, T: crate::storage::DatagramTransport, const C: usize,
         if self
             .live
             .as_ref()
-            .and_then(|(_, live)| live.deadline_ms)
+            .and_then(|(_, live)| live.deadline())
             .is_some_and(|deadline| self.now_ms >= deadline)
         {
             return Err(AsyncCallError::Request(Error::DeadlineElapsed));
@@ -4077,6 +4320,11 @@ where
     Mem: Storage + DatagramSlots + PendingCons + Exchanges + BodySlots,
     T: DatagramIo,
 {
+    let echo = if super::oscore::is_active(oscore) {
+        None
+    } else {
+        crate::message::Echo::from_option(spec.echo)
+    };
     let mut sent = finish_client_send(
         engine,
         io,
@@ -4084,8 +4332,10 @@ where
         spec.dest,
         spec.ty,
         now_ms,
+        spec.token,
         staged.mid,
         staged.jitter,
+        echo,
     );
     if sent.is_ok() && staged.continue_q {
         sent = issue_q_block1_window(
@@ -4459,8 +4709,7 @@ impl<'a> MatchedResponse<'a> {
     }
 
     fn owns_continuation(&self) -> bool {
-        !self.options.unknown_critical
-            && !matches!(self.observation, Ok(ResponseObservation::Stale))
+        !self.options.reject_options && !matches!(self.observation, Ok(ResponseObservation::Stale))
     }
 }
 
@@ -4504,7 +4753,7 @@ where
         let retain = full_responses
             && matched.is_some_and(|matched| {
                 let facts = &matched.options;
-                !facts.unknown_critical
+                !facts.reject_options
                     && (overloaded || (facts.block2.is_none() && facts.q_block2.is_none()))
             });
         super::admit_plaintext_rx(engine, rx, wire, peer, received_len, retain)?;
@@ -4527,9 +4776,9 @@ where
         ResponseTarget::Exchange(mid) => Some(mid),
         ResponseTarget::Observe => None,
     };
-    // RFC 7252 sections 5.4.1 and 4.2: reject the response, not an
-    // otherwise matching ACK. No inbox/body/Observe state may accept it.
-    if options.unknown_critical {
+    // A matching ACK still retires the retransmission. The rejected payload
+    // and options must never advance the inbox, body or Observe state.
+    if options.reject_options {
         if parsed.ty() == Type::Acknowledgement
             && let Some(mid) = exchange_mid
             && let Some(tx) = engine.take_pending_con(mid, peer)
@@ -4544,7 +4793,7 @@ where
         let _ = engine.release_rx(rx);
         return outcome;
     }
-    let call = Call::new(parsed.token(), peer);
+    let call = lives.owner(parsed.token(), peer);
     let observation = match *observation {
         Ok(observation) => observation,
         Err(failure) => {
@@ -4582,13 +4831,37 @@ where
         let _ = engine.release_rx(rx);
         return Ok(());
     }
-    if exchange_mid != Some(parsed.message_id())
-        && let Some(tx) = engine.take_pending_con(parsed.message_id(), peer)
+    // A classic continuation must match its own exchange. The registered
+    // observation only delivers block zero, even while assembly is pending.
+    if matches!(target, ResponseTarget::Observe)
+        && options
+            .block2
+            .is_some_and(|block| block.is_ok_and(|b| b.num() != 0))
     {
-        let _ = engine.release_tx(tx);
+        let _ = engine.release_rx(rx);
+        return Ok(());
     }
+    // Only a fresh, accepted notification may supersede a pending GET.
+    if parsed.token() == call.token()
+        && let Some(token) = lives.get_mut(call).and_then(|row| row.block2_token.take())
+    {
+        abandon_send(engine, oscore, token, peer);
+        // Release only this superseded assembly before admitting another
+        // block zero. A constrained profile may have a single body slot.
+        if let Some(slot) = inbox.slot_for(call)
+            && slot
+                .row
+                .as_ref()
+                .is_some_and(|row| matches!(row.storage, ReplyStorage::Partial { .. }))
+        {
+            replace_reply(engine, slot, None);
+        }
+    }
+    // The peer picks a separate response's MID independently. Only the
+    // matched exchange MID above can acknowledge an outbound request.
 
-    if let Some(body) = retain_upload_for_continuation(engine, lives, call, parsed.code(), options)
+    if let Some(body) =
+        retain_upload_for_continuation(engine, lives, call, parsed.token(), parsed.code(), options)
     {
         let outcome = if parsed.code() != Code::CONTINUE {
             reissue_qblock1_missing(engine, io, lives, ids, oscore, now_ms, parsed, peer, body)
@@ -4600,7 +4873,7 @@ where
                 ids,
                 oscore,
                 now_ms,
-                call.token(),
+                parsed.token(),
                 options.block1.and_then(Result::ok),
                 options.q_block1.and_then(Result::ok),
                 peer,
@@ -4608,7 +4881,7 @@ where
             )
         };
         if outcome.is_err() {
-            abandon_send(engine, oscore, call.token(), peer);
+            abandon_send(engine, oscore, parsed.token(), peer);
             fail_call(
                 engine,
                 inbox,
@@ -4626,15 +4899,7 @@ where
     let metadata = match ReplyCapture::checked(parsed, peer, now_ms, options) {
         Ok(metadata) => metadata,
         Err(error) => {
-            fail_call(
-                engine,
-                inbox,
-                lives,
-                oscore,
-                Call::new(parsed.token(), peer),
-                error,
-                true,
-            );
+            fail_call(engine, inbox, lives, oscore, call, error, true);
             let _ = engine.release_rx(rx);
             return Ok(());
         }
@@ -4672,6 +4937,11 @@ where
             }
             Ok(progress) => {
                 lives.record_observation(call, observation, now_ms);
+                // Registration takes effect on block zero. New notifications
+                // can arrive on that token before the body is complete.
+                if metadata.observe_age.is_some() {
+                    accept_client_observe(engine, lives, call, metadata.observe_age, now_ms);
+                }
                 if store_block_reply(
                     engine,
                     inbox.slot_for(call),
@@ -4693,18 +4963,21 @@ where
                     ids,
                     oscore,
                     now_ms,
-                    parsed,
-                    peer,
+                    call,
                     progress.id(),
                 );
                 if outcome.is_err() {
-                    abandon_send(engine, oscore, parsed.token(), peer);
+                    let sent = lives
+                        .get(call)
+                        .and_then(|row| row.block2_token)
+                        .unwrap_or(call.token());
+                    abandon_send(engine, oscore, sent, peer);
                     fail_call(
                         engine,
                         inbox,
                         lives,
                         oscore,
-                        Call::new(parsed.token(), peer),
+                        call,
                         CallFailure::ContinuationFailed,
                         true,
                     );
@@ -4722,7 +4995,7 @@ where
                     inbox,
                     lives,
                     oscore,
-                    Call::new(parsed.token(), peer),
+                    call,
                     CallFailure::BlockTransfer(e),
                     true,
                 );
@@ -4851,6 +5124,9 @@ where
     }
 
     lives.record_observation(call, observation, now_ms);
+    if let Some(live) = lives.get_mut(call) {
+        live.release_download(oscore);
+    }
     accept_client_observe(engine, lives, call, metadata.observe_age, now_ms);
     take_exchange(engine, parsed, peer);
     if let Some(slot) = slot {
@@ -4892,7 +5168,7 @@ fn finish_assembled<Mem, const CALLS: usize, const REQUESTS: usize>(
 ) where
     Mem: Storage + DatagramSlots + PendingCons + Exchanges + BodySlots + ObserveSlots,
 {
-    let call = Call::new(parsed.token(), peer);
+    let call = lives.owner(parsed.token(), peer);
     if !full_responses
         && engine
             .rx_body_payload(body)
@@ -4914,6 +5190,9 @@ fn finish_assembled<Mem, const CALLS: usize, const REQUESTS: usize>(
     let (age, received_at_ms) =
         store_block_reply(engine, inbox.slot_for(call), call, body, metadata, true)
             .unwrap_or(incoming);
+    if let Some(live) = lives.get_mut(call) {
+        live.release_download(oscore);
+    }
     accept_client_observe(engine, lives, call, age, received_at_ms);
     take_exchange(engine, parsed, peer);
     let _ = engine.release_rx(rx);
@@ -4936,7 +5215,17 @@ fn replace_reply<Mem: Storage + BodySlots + DatagramSlots>(
             let _ = engine.release_rx_body(body);
         }
     }
-    (*slot.row, *slot.reply) = next.unzip();
+    *slot.present = next.is_some();
+    match next {
+        Some((row, reply)) => {
+            *slot.row = Some(row);
+            *slot.reply = reply;
+        }
+        None => {
+            *slot.row = None;
+            *slot.reply = Err(CallFailure::Cancelled);
+        }
+    }
 }
 
 fn store_block_reply<Mem: Storage + BodySlots + DatagramSlots>(
@@ -4964,8 +5253,6 @@ fn store_block_reply<Mem: Storage + BodySlots + DatagramSlots>(
         return Some((
             observe_age,
             slot.reply
-                .as_ref()
-                .expect("occupied reply")
                 .as_ref()
                 .expect("partial reply metadata")
                 .header
@@ -4999,32 +5286,42 @@ pub(super) fn response_target<Mem: Storage + Exchanges + ObserveSlots + PendingC
     parsed: &ParsedMessage<'_, Mem::Token>,
     peer: Endpoint,
 ) -> Option<ResponseTarget> {
-    if let Some(exchange) = matching_exchange(engine, parsed, peer) {
-        return Some(ResponseTarget::Exchange(exchange.message_id()));
+    response_target_parts(
+        engine,
+        parsed.token(),
+        parsed.ty(),
+        parsed.code(),
+        parsed.message_id(),
+        peer,
+    )
+}
+
+pub(super) fn response_target_parts<Mem: Storage + Exchanges + ObserveSlots + PendingCons>(
+    engine: &Engine<Mem>,
+    token: Mem::Token,
+    ty: Type,
+    code: Code,
+    mid: MessageId,
+    peer: Endpoint,
+) -> Option<ResponseTarget> {
+    if !code.is_response() {
+        return None;
     }
-    matching_observe(engine, parsed, peer).then_some(ResponseTarget::Observe)
-}
-
-fn matching_observe<Mem: Storage + ObserveSlots>(
-    engine: &Engine<Mem>,
-    parsed: &ParsedMessage<'_, Mem::Token>,
-    peer: Endpoint,
-) -> bool {
-    parsed.code().is_response()
-        && matches!(parsed.ty(), Type::Confirmable | Type::NonConfirmable)
+    if matches!(
+        ty,
+        Type::Confirmable | Type::NonConfirmable | Type::Acknowledgement
+    ) && let Some(id) = engine.lookup_exchange(ExchangeKey::new(token, peer))
+        && let Some(entry) = engine.exchange_entry(id)
+        && (ty != Type::Acknowledgement || mid == entry.message_id())
+        && !exchange_is_unsent(engine, entry)
+    {
+        return Some(ResponseTarget::Exchange(entry.message_id()));
+    }
+    (matches!(ty, Type::Confirmable | Type::NonConfirmable)
         && engine
-            .lookup_observe(ObserveKey::new_client(parsed.token(), peer))
-            .is_some()
-}
-
-fn matching_exchange<Mem: Storage + Exchanges + PendingCons>(
-    engine: &Engine<Mem>,
-    parsed: &ParsedMessage<'_, Mem::Token>,
-    peer: Endpoint,
-) -> Option<crate::storage::ExchangeEntry<Mem::Token>> {
-    let id = engine.lookup_exchange(ExchangeKey::new(parsed.token(), peer))?;
-    let entry = engine.exchange_entry(id)?;
-    (entry.matches_response(parsed) && !exchange_is_unsent(engine, entry)).then_some(entry)
+            .lookup_observe(ObserveKey::new_client(token, peer))
+            .is_some())
+    .then_some(ResponseTarget::Observe)
 }
 
 // A reserved initial CON owns admission and bytes, but grants no response
@@ -5060,16 +5357,15 @@ fn needs_q_continue<Mem: Storage + BodySlots>(engine: &Engine<Mem>, id: SlotId) 
 }
 
 #[allow(clippy::too_many_arguments)]
-#[coaptic_io::dual_io(send_block2_continue_async, bound(crate::app::async_server::ProtocolIo), calls(send_followup => send_followup_async))]
+#[coaptic_io::dual_io(send_block2_continue_async, bound(crate::app::async_server::ProtocolIo), calls(send_followup => send_followup_async, super::completion_time => super::async_server::completion_time_async))]
 fn send_block2_continue<Mem, T, const CALLS: usize, const REQUESTS: usize>(
     engine: &mut Engine<Mem>,
     io: &mut T,
-    lives: &ClientLives<CALLS, Mem::Token>,
+    lives: &mut ClientLives<CALLS, Mem::Token>,
     ids: &mut AppIds,
     oscore: &mut super::oscore::Field<REQUESTS, Mem::Token>,
     now_ms: u64,
-    parsed: &ParsedMessage<'_, Mem::Token>,
-    peer: Endpoint,
+    call: Call<Mem::Token>,
     body: SlotId,
 ) -> Result<(), Error<T::Error>>
 where
@@ -5082,19 +5378,36 @@ where
     let Ok(block) = BlockValue::new(transfer.next_num(), false, transfer.szx()) else {
         return Ok(());
     };
+    let token = if lives.get(call).is_some_and(|row| row.observed().is_some()) {
+        let token = lives.fresh_token(ids, |bytes| io.fill_random(bytes))?;
+        let live = lives.get_mut(call).expect("live observation");
+        // The previous block was authenticated and accepted before this GET.
+        // Retire its binding alone, keeping the observation for future updates.
+        live.release_download(oscore);
+        live.block2_token = Some(token);
+        token
+    } else {
+        call.token()
+    };
     send_followup(
         engine,
         io,
-        lives.get(Call::new(parsed.token(), peer)),
+        lives.get(call),
         ids,
         oscore,
         now_ms,
-        parsed.token(),
-        peer,
+        token,
+        call.peer,
         Some(block),
         &[],
         None,
-    )
+    )?;
+    if token != call.token()
+        && let Some(live) = lives.get_mut(call)
+    {
+        live.arm_lifetime(super::completion_time(io, now_ms));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5373,7 +5686,12 @@ where
             return Err(error);
         }
     }
-    match engine.record_request(tx, peer) {
+    let echo = if super::oscore::is_active(oscore) {
+        None
+    } else {
+        crate::message::Echo::from_option(live.and_then(|live| live.request.echo()))
+    };
+    match engine.record_request_parts(tx, peer, token, mid, ty, echo) {
         Ok(Some(_)) => {}
         Ok(None) => {
             let _ = engine.release_tx(tx);
@@ -5645,7 +5963,7 @@ where
     if transfer.is_complete() {
         return Ok(());
     }
-    let row = lives.get_mut(Call::new(token, peer));
+    let row = lives.get_mut(lives.owner(token, peer));
     let live = row.as_deref();
     let ty = live.map(|live| live.ty).unwrap_or(Type::Confirmable);
     let code = live.map(|live| live.code).unwrap_or(Code::PUT);
@@ -5910,6 +6228,11 @@ where
         q_block1,
         tx,
     )?;
+    let recorded_echo = if super::oscore::is_active(oscore) {
+        None
+    } else {
+        crate::message::Echo::from_option(echo)
+    };
     finish_client_send(
         engine,
         io,
@@ -5917,8 +6240,10 @@ where
         dest,
         ty,
         now_ms,
+        token,
         staged.mid,
         staged.jitter,
+        recorded_echo,
     )
 }
 
@@ -6125,14 +6450,16 @@ fn finish_client_send<Mem, T>(
     dest: Endpoint,
     ty: Type,
     now_ms: u64,
+    token: Mem::Token,
     mid: MessageId,
     jitter: u32,
+    echo: Option<crate::message::Echo>,
 ) -> Result<(), Error<T::Error>>
 where
     Mem: Storage + DatagramSlots + PendingCons + Exchanges,
     T: DatagramIo,
 {
-    let exchange = match engine.record_request(tx, dest) {
+    let exchange = match engine.record_request_parts(tx, dest, token, mid, ty, echo) {
         Ok(Some(entry)) => entry.key(),
         Ok(None) => {
             let _ = engine.release_tx(tx);
@@ -6263,13 +6590,14 @@ fn retain_upload_for_continuation<Mem: Storage + BodySlots, const CALLS: usize>(
     engine: &mut Engine<Mem>,
     lives: &mut ClientLives<CALLS, Mem::Token>,
     call: Call<Mem::Token>,
+    wire_token: Mem::Token,
     code: Code,
     options: &ResponseOptions<'_>,
 ) -> Option<SlotId> {
     let mut upload = None;
     let (body, transfer) = upload_body(engine, || {
         upload = lives.get_mut(call);
-        BlockKey::new(call.token, call.peer).with_identity(
+        BlockKey::new(wire_token, call.peer).with_identity(
             upload
                 .as_ref()
                 .map_or(BodyTag::ABSENT, |live| live.request_tag),
@@ -6345,7 +6673,7 @@ pub(crate) fn fail_pending_client<Mem, const CALLS: usize, const REQUESTS: usize
             inbox,
             lives,
             oscore,
-            Call::new(entry.token(), entry.endpoint()),
+            lives.owner(entry.token(), entry.endpoint()),
             failure,
             false,
         );
@@ -6417,12 +6745,15 @@ fn fail_call_row<Mem, const CALLS: usize, const REQUESTS: usize>(
     inbox: &mut ClientInbox<CALLS, Mem::Token>,
     oscore: &mut super::oscore::Field<REQUESTS, Mem::Token>,
     call: Call<Mem::Token>,
-    live: Option<&mut LiveCall<Mem::Token>>,
+    mut live: Option<&mut LiveCall<Mem::Token>>,
     failure: CallFailure,
     release_pending: bool,
 ) where
     Mem: Storage + DatagramSlots + PendingCons + Exchanges + BodySlots + ObserveSlots,
 {
+    if let Some(token) = live.as_mut().and_then(|row| row.block2_token.take()) {
+        abandon_send(engine, oscore, token, call.peer);
+    }
     let key = ExchangeKey::new(call.token(), call.peer);
     if let Some(entry) = engine.take_exchange(key) {
         // NON/empty ACK may have released and reused the old TX slot. Only
@@ -6482,7 +6813,7 @@ fn fail_call_row<Mem, const CALLS: usize, const REQUESTS: usize>(
     // Untaken failures occupy the same bounded completion budget as replies.
     if let Some(live) = live {
         live.due_ms = 0;
-        live.deadline_ms = None;
+        live.set_deadline(None);
         live.q_pace_ms = 0;
     }
 }
@@ -6506,7 +6837,7 @@ pub(crate) fn complete_client_rst<Mem, const CALLS: usize, const REQUESTS: usize
             inbox,
             lives,
             oscore,
-            Call::new(entry.token(), entry.endpoint()),
+            lives.owner(entry.token(), entry.endpoint()),
             CallFailure::Reset,
             false,
         );
@@ -6599,7 +6930,7 @@ mod reservation_tests {
             .find(|row| row.call == second)
             .unwrap();
         second_live.q_pace_ms = 9;
-        second_live.deadline_ms = Some(0);
+        second_live.set_deadline(Some(0));
         let next = |floor| app.lives.next_timeout_after(&app.engine, &app.inbox, floor);
         assert_eq!(next(None), Some(0));
         assert_eq!(next(Some(0)), Some(9));
@@ -6694,8 +7025,10 @@ mod reservation_tests {
             peer,
             Type::Confirmable,
             1,
+            token,
             mid,
             0,
+            None,
         );
         assert!(matches!(sent, Err(Error::Io(_))));
         assert!(engine.lookup_exchange(first.key()).is_some());
@@ -6826,17 +7159,26 @@ pub(crate) fn expire_client_exchanges<Mem, const CALLS: usize, const REQUESTS: u
 ) where
     Mem: Storage + DatagramSlots + PendingCons + Exchanges + BodySlots + ObserveSlots,
 {
+    if lives.is_empty() {
+        return;
+    }
     // A failure only clears this Call's owners. The live table keeps stable
     // slots, so unrelated Calls can be examined and expired in the same pass.
-    for slot in &mut lives.rows {
-        ClientLives::<CALLS, _>::expire_backoff(slot, now_ms);
+    for index in 0..CALLS {
+        if !lives.present[index] {
+            continue;
+        }
+        let slot = &mut lives.rows[index];
+        if ClientLives::<CALLS, _>::expire_backoff(slot, now_ms) {
+            lives.present[index] = false;
+        }
         let Some(live) = slot.as_mut() else {
             continue;
         };
         // Most polls precede both timers. Inspect only this row's metadata until
         // expiry is possible; completed replies and Observe still decide whether
         // a due timer may terminate the Call.
-        let deadline_reached = live.deadline_ms.is_some_and(|deadline| now_ms >= deadline);
+        let deadline_reached = live.deadline().is_some_and(|deadline| now_ms >= deadline);
         let lifetime_reached = live.due_ms != 0 && now_ms >= live.due_ms;
         if live.retired || (!deadline_reached && !lifetime_reached) {
             continue;
@@ -6848,7 +7190,10 @@ pub(crate) fn expire_client_exchanges<Mem, const CALLS: usize, const REQUESTS: u
             Some(CallFailure::DeadlineExceeded)
         } else if lifetime_reached
             && engine
-                .lookup_exchange(ExchangeKey::new(live.call.token(), live.call.peer))
+                .lookup_exchange(ExchangeKey::new(
+                    live.block2_token.unwrap_or(live.call.token()),
+                    live.call.peer,
+                ))
                 .is_some()
         {
             Some(CallFailure::TimedOut)
@@ -6869,13 +7214,21 @@ pub(super) fn revoke_association<S: super::AppStorage, const C: usize, const R: 
     oscore: &mut super::oscore::Field<R, S::Token>,
     peer: Endpoint,
 ) {
-    for slot in &mut lives.rows {
+    if lives.is_empty() {
+        return;
+    }
+    for index in 0..C {
+        if !lives.present[index] {
+            continue;
+        }
+        let slot = &mut lives.rows[index];
         let Some(live) = slot.as_mut().filter(|live| live.call.peer == peer) else {
             continue;
         };
         if live.retired {
             // Only a cooldown remained after collection.
             *slot = None;
+            lives.present[index] = false;
         } else {
             // Keep the Call's completion credit until the application takes
             // its failure. The removed association no longer needs a cooldown.
