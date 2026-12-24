@@ -328,22 +328,13 @@ struct DeferredRow<
 }
 
 impl<K: OwnedToken, Snap: response::DeferredSnapshotSlot> DeferredRow<K, Snap> {
-    fn plain_q_stream(&self) -> bool {
-        self.observe.is_none()
-            && self.meta.ty == Type::NonConfirmable
-            && self.meta.request == Code::GET
-            && self.meta.block1.is_none()
-            && self.meta.q_block2.is_some_and(|q| q.num() == 0 && q.more())
-            && self.q_selectors.len == 1
-    }
-
     fn matches_followup(
         &self,
         parsed: &ParsedMessage<'_, K>,
         payload: &[u8],
         meta: &SendResponse<'_, K>,
     ) -> bool {
-        let plain = self.plain_q_stream();
+        let plain = self.q_selectors.plain_stream;
         if plain && meta.q_request.is_none_or(|r| r.plain_get.is_none()) {
             return false;
         }
@@ -378,12 +369,15 @@ struct DeferredObserve {
 struct DeferredQSelectors {
     values: [u32; crate::storage::BlockTransfer::MAX_PAYLOADS as usize],
     len: u8,
+    // Only a complete selection may identify an ordinary stream across tokens.
+    plain_stream: bool,
 }
 impl DeferredQSelectors {
     fn from_request(request: Option<&QBlock2Request<'_>>) -> Option<Self> {
         let mut result = Self {
             values: [0; crate::storage::BlockTransfer::MAX_PAYLOADS as usize],
             len: 0,
+            plain_stream: false,
         };
         for value in request.into_iter().flat_map(QBlock2Request::values) {
             let idx = usize::from(result.len);
@@ -4761,7 +4755,7 @@ where
             } else if meta.q_block2.is_some() {
                 let response = retained.response();
                 let row = deferred.rows[index].as_ref().expect("matched snapshot");
-                let meta = if row.plain_q_stream() && meta.q_continue() {
+                let meta = if row.q_selectors.plain_stream && meta.q_continue() {
                     SendResponse {
                         token: row.meta.token,
                         oscore: row.meta.oscore,
@@ -4972,29 +4966,23 @@ where
         && dispatch.is_some()
         && deferred_lifetime_ms != 0
         && (options.observe.is_none() || deferred_observe.is_some());
-    if can_defer
-        && meta.ty == Type::NonConfirmable
-        && let Some(request) = meta.q_request
-        && request.first.num() == 0
-        && request.first.more()
-        && !request.repeated()
-        && let Some(options) = request.plain_get.clone()
-    {
-        selection.encoded = Some(DeferredSelection::encode_selection(
-            Code::GET,
-            meta.token,
-            options,
-            &[],
-            DeferredSelection::plain_q_option,
-        ));
-    }
+    let plain_stream = if can_defer && let Some(full) = meta.plain_q_selection() {
+        selection.encoded = Some(Ok(full));
+        true
+    } else {
+        false
+    };
     let selection_supported = can_defer
         && selection
             .get_or_encode(engine, &parsed, assembled)
             .is_some();
     let q_selectors = selection_supported
         .then(|| DeferredQSelectors::from_request(meta.q_request))
-        .flatten();
+        .flatten()
+        .map(|mut selectors| {
+            selectors.plain_stream = plain_stream;
+            selectors
+        });
     let deferred_candidate = if selection_supported && q_selectors.is_some() {
         match deferred.candidate(ids, io) {
             Ok(handle) => handle,
@@ -6836,7 +6824,7 @@ fn retained_snapshot<
         } else {
             deferred.rows.iter().flatten().any(|row| {
                 row.completed
-                    && (row.observe.is_some() || row.plain_q_stream())
+                    && (row.observe.is_some() || row.q_selectors.plain_stream)
                     && row.meta.dest == peer
                     && row.meta.token == transfer.token()
                     && row.snapshot.as_ref().is_some_and(|snap| snap.0 == id)
@@ -7027,12 +7015,7 @@ where
     if continuation && transfer.q_observe_sequence().is_none() && q.num() >= transfer.window_base()
     {
         if q.num() > transfer.window_base() {
-            let mut advanced = transfer;
-            advanced.ack_q_window(q.num()).map_err(Error::Block)?;
-            advanced.expire_plain_q_at(
-                now_ms.saturating_add(u64::from(Transmission::EXCHANGE_LIFETIME_MS)),
-            );
-            engine.storage_mut().set_tx_body_transfer(body, advanced)?;
+            advance_q_response(engine, body, transfer, q.num(), now_ms)?;
         } else if transfer.window_mask().count_ones()
             == u32::from(crate::storage::BlockTransfer::MAX_PAYLOADS)
         {
@@ -7211,7 +7194,7 @@ where
     if !selective
         && meta.ty == Type::NonConfirmable
         && let Some(request) = meta.q_request
-        && let Some(options) = request.plain_get.clone()
+        && request.plain_get.is_some()
         && response.payload().len()
             > usize::from(request.first.size())
                 * usize::from(crate::storage::BlockTransfer::MAX_PAYLOADS)
@@ -7222,24 +7205,27 @@ where
         transfer.expire_plain_q_at(
             now_ms.saturating_add(u64::from(Transmission::EXCHANGE_LIFETIME_MS)),
         );
-        let mut selection = DeferredSelection::encode_selection(
-            Code::GET,
-            meta.token,
-            options,
-            &[],
-            DeferredSelection::plain_q_option,
-        )
-        .map_err(|error| Error::Message(SlotMessageError::Encode(error)))?;
-        if response.has_locations() || response.echo_option().is_some() {
-            let header =
-                deferred_reply_metadata(response, meta, now_ms).map_err(Error::Response)?;
-            selection.retain_header(&header).map_err(Error::Response)?;
-        }
-        transfer.remember_notification(response.code(), response.format(), response.max_age_secs());
-        transfer.retain_observe_selection(Some(selection.stored()));
-        #[cfg(feature = "oscore")]
-        {
-            transfer.oscore_request = meta.oscore.map(|request| (meta.token, request));
+        // A full selection is optional for same-token transfers. If either
+        // component exceeds the shared bound, keep the original handler and
+        // body-identity check. Never publish a partial key or response.
+        let selection = meta.plain_q_selection().and_then(|mut selection| {
+            if response.has_locations() || response.echo_option().is_some() {
+                let header = deferred_reply_metadata(response, meta, now_ms).ok()?;
+                selection.retain_header(&header).ok()?;
+            }
+            Some(selection)
+        });
+        if let Some(selection) = selection {
+            transfer.remember_notification(
+                response.code(),
+                response.format(),
+                response.max_age_secs(),
+            );
+            transfer.retain_observe_selection(Some(selection.stored()));
+            #[cfg(feature = "oscore")]
+            {
+                transfer.oscore_request = meta.oscore.map(|request| (meta.token, request));
+            }
         }
         engine.storage_mut().set_tx_body_transfer(id, transfer)?;
     }
@@ -7487,6 +7473,25 @@ fn retained_body_matches<S: Storage + BodySlots>(
     matches
 }
 
+fn advance_q_response<S: Storage + BodySlots, E>(
+    engine: &mut Engine<S>,
+    id: SlotId,
+    mut transfer: crate::storage::BlockTransfer<S::Token>,
+    num: u32,
+    now_ms: u64,
+) -> Result<(), Error<E>> {
+    if transfer.plain_q_snapshot() {
+        transfer.ack_q_window(num).map_err(Error::Block)?;
+        transfer.expire_plain_q_at(
+            now_ms.saturating_add(u64::from(Transmission::EXCHANGE_LIFETIME_MS)),
+        );
+        engine.storage_mut().set_tx_body_transfer(id, transfer)?;
+    } else {
+        engine.ack_q_block2(id, num).map_err(Error::Block)?;
+    }
+    Ok(())
+}
+
 /// Keep only these fields from the selected body slot across a transport await.
 struct ResponseContinuation {
     id: SlotId,
@@ -7569,7 +7574,10 @@ where
                     )
                 }
                 Some(q) => {
-                    engine.ack_q_block2(id, q.num()).map_err(Error::Block)?;
+                    let transfer = engine
+                        .tx_body_transfer(id)
+                        .ok_or(Error::Block(BlockTransferError::NoTransfer))?;
+                    advance_q_response(engine, id, transfer, q.num(), now_ms)?;
                     issue_q_window(
                         engine,
                         io,
@@ -9299,6 +9307,25 @@ struct SendResponse<'a, K: OwnedToken = crate::message::Token> {
 }
 
 impl<K: OwnedToken> SendResponse<'_, K> {
+    fn plain_q_selection(&self) -> Option<DeferredSelection> {
+        let request = self.q_request?;
+        if self.ty != Type::NonConfirmable
+            || request.first.num() != 0
+            || !request.first.more()
+            || request.repeated()
+        {
+            return None;
+        }
+        DeferredSelection::encode_selection(
+            Code::GET,
+            self.token,
+            request.plain_get.clone()?,
+            &[],
+            DeferredSelection::plain_q_option,
+        )
+        .ok()
+    }
+
     fn q_continue(&self) -> bool {
         self.q_block2.is_some_and(|q| {
             q.more()

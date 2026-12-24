@@ -379,6 +379,49 @@ fn campaign<S: AppStorage<Token = coaptic::message::Token>>(
     });
 }
 #[test]
+fn plain_q_large_selection_keeps_original_token_download() {
+    for (queries, width) in [(25, 1), (3, 200), (2, 242)] {
+        let mut server = fixed();
+        let mut peer = Peer::new(&mut server, false);
+        let owner = Token::new(b"original").unwrap();
+        let field = "q".repeat(width);
+        for (mid, start, count) in [(1u16, 0, 10), (2, 10, 1)] {
+            let q = BlockValue::from_size(start, true, 1024).unwrap().encode();
+            let mut opts = coaptic::message::OptionsBuilder::<32>::new();
+            opts.push(Opt::uri_path("object")).unwrap();
+            for _ in 0..queries {
+                opts.push(Opt::uri_query(&field)).unwrap();
+            }
+            opts.push(Opt::q_block2(&q)).unwrap();
+            let request = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(mid))
+                .with_token(owner)
+                .with_options(opts.as_slice());
+            server.transport_mut().incoming = Some(peer.encode(&request));
+            without_allocating(|| {
+                server
+                    .poll_with(u64::from(mid), |_, _| {
+                        Response::content(&BODY)
+                            .etag(b"v1")
+                            .location_path("retained")
+                    })
+                    .unwrap();
+            });
+            for num in start..start + count {
+                let frame = server
+                    .transport_mut()
+                    .take()
+                    .expect("original token response");
+                let msg = decode(&frame.bytes[..frame.len]).unwrap();
+                assert_eq!(msg.token(), owner);
+                assert_eq!(msg.location_path().next(), Some(Ok("retained")));
+                assert_eq!(msg.q_block2().next().unwrap().unwrap().num(), num);
+            }
+            assert!(server.transport_mut().take().is_none());
+        }
+    }
+}
+
+#[test]
 fn plain_q_continue_keeps_immediate_response_options() {
     plain_q_followups(false);
 }

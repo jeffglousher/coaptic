@@ -34,7 +34,10 @@ unchanged.
 
 The current batch addresses ordinary NON GET Q-Block2 continuations. A
 fresh-token Continue can resume a unique retained response with one TX
-slot. A repair uses its own token. Acknowledging a new window extends an
+slot. A repair uses its own token. Cross-token matching requires a complete
+selection and retained reply metadata. If they exceed the fixed bounds,
+the original token can still use the handler and body identity check.
+Acknowledging a new window extends an
 ordinary stream's inactivity deadline. Deferred replies keep their configured
 deadline. The local controls cover one and two owners, ambiguity, static and
 borrowed bodies, deferred completion, option retention, OSCORE, repair,
