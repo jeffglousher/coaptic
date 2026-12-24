@@ -64,14 +64,38 @@ impl<T: OwnedToken> AllocMemory<T> {
     pub fn required_heap_bytes(c: Capacities) -> Result<usize, BuildError> {
         c.validate_for_build(c.has_body_pools())?;
         let mut bytes = HeapSize(0);
-        bytes.pool::<AllocSlot>(c.rx_datagram_slots, c.rx_datagram_bytes)?;
-        bytes.pool::<AllocSlot>(c.tx_datagram_slots, c.tx_datagram_bytes)?;
-        bytes.table::<Option<DedupEntry>>(c.dedup_entries)?;
+        bytes.datagram_pool(c.rx_datagram_slots, c.rx_datagram_bytes, false)?;
+        bytes.datagram_pool(c.tx_datagram_slots, c.tx_datagram_bytes, true)?;
+        bytes.dedup_table(c.dedup_entries)?;
         bytes.table::<Option<ObserveInterest<T>>>(c.observe_entries)?;
         bytes.table::<Option<ExchangeEntry<T>>>(c.tx_datagram_slots)?;
-        if let Some((rx_slots, rx_bytes, tx_slots, tx_bytes)) = c.body_dims() {
-            bytes.pool::<AllocBodySlot<T>>(rx_slots, rx_bytes)?;
-            bytes.pool::<AllocBodySlot<T>>(tx_slots, tx_bytes)?;
+        if let Some((rx_slots, rx_bytes)) = c.rx_body_dims() {
+            bytes.body_pool::<T>(rx_slots, rx_bytes)?;
+        }
+        if let Some((tx_slots, tx_bytes)) = c.tx_body_dims() {
+            bytes.body_pool::<T>(tx_slots, tx_bytes)?;
+        }
+        Ok(bytes.0)
+    }
+
+    /// Exact requested heap bytes for [`Self::try_new_static_tx`].
+    ///
+    /// When `tx_body_slots` and `tx_body_bytes` are enabled, the outgoing body
+    /// pool reserves metadata and occupancy only (zero mutable payload bytes)
+    /// for `&'static [u8]` Block2/Q-Block2 responses up to `tx_body_bytes`.
+    pub fn required_heap_bytes_static_tx(c: Capacities) -> Result<usize, BuildError> {
+        c.validate_for_build(c.has_body_pools())?;
+        let mut bytes = HeapSize(0);
+        bytes.datagram_pool(c.rx_datagram_slots, c.rx_datagram_bytes, false)?;
+        bytes.datagram_pool(c.tx_datagram_slots, c.tx_datagram_bytes, true)?;
+        bytes.dedup_table(c.dedup_entries)?;
+        bytes.table::<Option<ObserveInterest<T>>>(c.observe_entries)?;
+        bytes.table::<Option<ExchangeEntry<T>>>(c.tx_datagram_slots)?;
+        if let Some((rx_slots, rx_bytes)) = c.rx_body_dims() {
+            bytes.body_pool::<T>(rx_slots, rx_bytes)?;
+        }
+        if let Some((tx_slots, _)) = c.tx_body_dims() {
+            bytes.static_body_pool::<T>(tx_slots)?;
         }
         Ok(bytes.0)
     }
@@ -89,7 +113,8 @@ impl<T: OwnedToken> AllocMemory<T> {
     /// slot metadata, protocol tables and occupancy flags. It excludes inline App
     /// state, stack/scratch, allocator bookkeeping/rounding, transport and application
     /// memory. Allocator refusal returns an error and drops all partial storage.
-    /// No pool grows after construction. Body pools are selected by `capacities`.
+    /// No pool grows after construction. Body pools are selected by `capacities`;
+    /// incoming and outgoing body pools may be enabled independently.
     ///
     /// ```
     /// use coaptic::{profiles, storage::{AllocMemory, Capacities}};
@@ -99,29 +124,61 @@ impl<T: OwnedToken> AllocMemory<T> {
     /// # Ok::<(), coaptic::BuildError>(())
     /// ```
     pub fn try_new(capacities: Capacities, heap_limit: usize) -> Result<Self, BuildError> {
-        let required = Self::required_heap_bytes(capacities)?;
+        Self::try_new_inner(capacities, heap_limit, false)
+    }
+
+    /// Allocate fixed-length pools with a static-only outgoing body pool.
+    ///
+    /// Identical to [`Self::try_new`], except an enabled TX body pool reserves
+    /// zero bytes of mutable payload storage and serves only `&'static [u8]`
+    /// outgoing Block2/Q-Block2 bodies up to `tx_body_bytes`. Copying outgoing
+    /// transfers refuse explicitly without allocating.
+    pub fn try_new_static_tx(
+        capacities: Capacities,
+        heap_limit: usize,
+    ) -> Result<Self, BuildError> {
+        Self::try_new_inner(capacities, heap_limit, true)
+    }
+
+    fn try_new_inner(
+        capacities: Capacities,
+        heap_limit: usize,
+        static_tx: bool,
+    ) -> Result<Self, BuildError> {
+        let required = if static_tx {
+            Self::required_heap_bytes_static_tx(capacities)?
+        } else {
+            Self::required_heap_bytes(capacities)?
+        };
         if required > heap_limit {
             return Err(BuildError::HeapBudgetExceeded {
                 required,
                 limit: heap_limit,
             });
         }
-        let block_wise = capacities.has_body_pools();
-        let (rx_body, tx_body) = if block_wise {
-            let Some((rx_slots, rx_bytes, tx_slots, tx_bytes)) = capacities.body_dims() else {
-                return Err(BuildError::MissingBodyPools);
-            };
-            (
-                Some(AllocBodyPool::new(rx_slots, rx_bytes)?),
-                Some(AllocBodyPool::new(tx_slots, tx_bytes)?),
-            )
-        } else {
-            (None, None)
+        let rx_body = match capacities.rx_body_dims() {
+            Some((rx_slots, rx_bytes)) => Some(AllocBodyPool::new(rx_slots, rx_bytes)?),
+            None => None,
+        };
+        let tx_body = match capacities.tx_body_dims() {
+            Some((tx_slots, tx_bytes)) if static_tx => {
+                Some(AllocBodyPool::new_static_only(tx_slots, tx_bytes)?)
+            }
+            Some((tx_slots, tx_bytes)) => Some(AllocBodyPool::new(tx_slots, tx_bytes)?),
+            None => None,
         };
         Ok(Self {
             retransmit_cursor: 0,
-            rx: AllocDatagramPool::new(capacities.rx_datagram_slots, capacities.rx_datagram_bytes)?,
-            tx: AllocDatagramPool::new(capacities.tx_datagram_slots, capacities.tx_datagram_bytes)?,
+            rx: AllocDatagramPool::new(
+                capacities.rx_datagram_slots,
+                capacities.rx_datagram_bytes,
+                false,
+            )?,
+            tx: AllocDatagramPool::new(
+                capacities.tx_datagram_slots,
+                capacities.tx_datagram_bytes,
+                true,
+            )?,
             dedup: AllocDedupTable::new(capacities.dedup_entries)?,
             observe: AllocObserveTable::new(capacities.observe_entries)?,
             exchange: AllocExchangeTable::new(capacities.tx_datagram_slots)?,
@@ -169,10 +226,41 @@ impl HeapSize {
         self.array::<bool>(count, 1)
     }
 
-    fn pool<T>(&mut self, count: usize, bytes: usize) -> Result<(), BuildError> {
-        self.array::<T>(count, 1)?;
-        self.array::<bool>(count, 2)?;
-        self.array::<u8>(bytes, count)
+    fn dedup_table(&mut self, count: usize) -> Result<(), BuildError> {
+        self.array::<DedupEntry>(count, 1)?;
+        self.array::<DedupScan>(count, 1)?;
+        self.array::<bool>(count, 1)
+    }
+
+    fn datagram_pool(
+        &mut self,
+        count: usize,
+        bytes: usize,
+        with_pending: bool,
+    ) -> Result<(), BuildError> {
+        let total_bytes = count
+            .checked_mul(bytes)
+            .ok_or(BuildError::CapacityOverflow)?;
+        self.array::<u8>(total_bytes, 1)?;
+        if with_pending {
+            self.array::<AllocTxMeta>(count, 1)?;
+        } else {
+            self.array::<AllocRxMeta>(count, 1)?;
+        }
+        self.array::<bool>(count, 2)
+    }
+
+    fn body_pool<T: OwnedToken>(&mut self, count: usize, bytes: usize) -> Result<(), BuildError> {
+        let total_bytes = count
+            .checked_mul(bytes)
+            .ok_or(BuildError::CapacityOverflow)?;
+        self.array::<u8>(total_bytes, 1)?;
+        self.static_body_pool::<T>(count)
+    }
+
+    fn static_body_pool<T: OwnedToken>(&mut self, count: usize) -> Result<(), BuildError> {
+        self.array::<AllocBodyMeta<T>>(count, 1)?;
+        self.array::<bool>(count, 2)
     }
 }
 
@@ -240,41 +328,140 @@ impl<T: OwnedToken> Storage for AllocMemory<T> {
     }
 }
 
-struct AllocSlot {
-    buf: Vec<u8>,
+struct AllocRxMeta {
+    len: usize,
+    endpoint: Option<Endpoint>,
+}
+
+struct AllocTxMeta {
     len: usize,
     endpoint: Option<Endpoint>,
     pending: Option<PendingMark>,
 }
 
+enum AllocDatagramMeta {
+    Rx(Vec<AllocRxMeta>),
+    Tx(Vec<AllocTxMeta>),
+}
+
+impl AllocDatagramMeta {
+    fn len_at(&self, idx: usize) -> Option<usize> {
+        match self {
+            Self::Rx(v) => v.get(idx).map(|m| m.len),
+            Self::Tx(v) => v.get(idx).map(|m| m.len),
+        }
+    }
+
+    fn len_mut(&mut self, idx: usize) -> Option<&mut usize> {
+        match self {
+            Self::Rx(v) => v.get_mut(idx).map(|m| &mut m.len),
+            Self::Tx(v) => v.get_mut(idx).map(|m| &mut m.len),
+        }
+    }
+
+    fn endpoint_at(&self, idx: usize) -> Option<Endpoint> {
+        match self {
+            Self::Rx(v) => v.get(idx)?.endpoint,
+            Self::Tx(v) => v.get(idx)?.endpoint,
+        }
+    }
+
+    fn set_endpoint(&mut self, idx: usize, endpoint: Endpoint) {
+        match self {
+            Self::Rx(v) => v[idx].endpoint = Some(endpoint),
+            Self::Tx(v) => v[idx].endpoint = Some(endpoint),
+        }
+    }
+
+    fn pending_at(&self, idx: usize) -> Option<PendingMark> {
+        match self {
+            Self::Rx(_) => None,
+            Self::Tx(v) => v.get(idx)?.pending,
+        }
+    }
+
+    fn pending_mut(&mut self, idx: usize) -> Option<&mut Option<PendingMark>> {
+        match self {
+            Self::Rx(_) => None,
+            Self::Tx(v) => v.get_mut(idx).map(|m| &mut m.pending),
+        }
+    }
+
+    fn reset(&mut self, idx: usize) -> bool {
+        match self {
+            Self::Rx(v) => {
+                if let Some(m) = v.get_mut(idx) {
+                    m.len = 0;
+                    m.endpoint = None;
+                }
+                false
+            }
+            Self::Tx(v) => {
+                if let Some(m) = v.get_mut(idx) {
+                    m.len = 0;
+                    m.endpoint = None;
+                    return m.pending.take().is_some();
+                }
+                false
+            }
+        }
+    }
+}
+
 struct AllocDatagramPool {
-    slots: Vec<AllocSlot>,
+    bytes: Vec<u8>,
+    meta: AllocDatagramMeta,
+    pending_count: usize,
     slot_bytes: usize,
     occ: HeapOccupancy,
 }
 
 impl AllocDatagramPool {
-    fn new(slots: usize, bytes: usize) -> Result<Self, BuildError> {
-        let slots_storage = try_array(slots, || {
-            Ok(AllocSlot {
-                buf: zeroed_bytes(bytes)?,
-                len: 0,
-                endpoint: None,
-                pending: None,
-            })
-        })?;
+    fn new(slots: usize, bytes: usize, with_pending: bool) -> Result<Self, BuildError> {
+        let total_bytes = slots
+            .checked_mul(bytes)
+            .ok_or(BuildError::CapacityOverflow)?;
+        let meta = if with_pending {
+            AllocDatagramMeta::Tx(try_array(slots, || {
+                Ok(AllocTxMeta {
+                    len: 0,
+                    endpoint: None,
+                    pending: None,
+                })
+            })?)
+        } else {
+            AllocDatagramMeta::Rx(try_array(slots, || {
+                Ok(AllocRxMeta {
+                    len: 0,
+                    endpoint: None,
+                })
+            })?)
+        };
         Ok(Self {
-            slots: slots_storage,
+            bytes: zeroed_bytes(total_bytes)?,
+            meta,
+            pending_count: 0,
             slot_bytes: bytes,
             occ: HeapOccupancy::new(slots)?,
         })
     }
 
+    fn has_pending(&self) -> bool {
+        self.pending_count != 0
+    }
+
+    fn pending_count(&self) -> usize {
+        self.pending_count
+    }
+
+    fn slot_range(&self, idx: usize) -> core::ops::Range<usize> {
+        let start = idx * self.slot_bytes;
+        start..start + self.slot_bytes
+    }
+
     fn reset(&mut self, id: SlotId) {
-        if let Some(slot) = self.slots.get_mut(id.index()) {
-            slot.len = 0;
-            slot.endpoint = None;
-            slot.pending = None;
+        if self.meta.reset(id.index()) {
+            self.pending_count -= 1;
         }
     }
 
@@ -282,15 +469,18 @@ impl AllocDatagramPool {
         if !self.occ.is_occupied(id) {
             return None;
         }
-        let slot = self.slots.get(id.index())?;
-        Some(&slot.buf[..slot.len])
+        let idx = id.index();
+        let len = self.meta.len_at(idx)?;
+        let start = idx * self.slot_bytes;
+        Some(&self.bytes[start..start + len])
     }
 
     fn payload_mut(&mut self, id: SlotId) -> Option<&mut [u8]> {
         if !self.occ.is_occupied(id) {
             return None;
         }
-        Some(self.slots.get_mut(id.index())?.buf.as_mut())
+        let range = self.slot_range(id.index());
+        self.bytes.get_mut(range)
     }
 
     fn set_len(&mut self, id: SlotId, len: usize) -> Result<(), SlotError> {
@@ -304,7 +494,10 @@ impl AllocDatagramPool {
         if len > self.slot_bytes {
             return Err(SlotError::LengthExceedsSlot);
         }
-        self.slots[id.index()].len = len;
+        *self
+            .meta
+            .len_mut(id.index())
+            .ok_or(SlotError::InvalidSlot)? = len;
         Ok(())
     }
 
@@ -312,7 +505,7 @@ impl AllocDatagramPool {
         if !self.occ.is_occupied(id) {
             return None;
         }
-        self.slots.get(id.index())?.endpoint
+        self.meta.endpoint_at(id.index())
     }
 
     fn set_endpoint(&mut self, id: SlotId, endpoint: Endpoint) -> Result<(), SlotError> {
@@ -323,7 +516,7 @@ impl AllocDatagramPool {
                 SlotError::InvalidSlot
             });
         }
-        self.slots[id.index()].endpoint = Some(endpoint);
+        self.meta.set_endpoint(id.index(), endpoint);
         Ok(())
     }
 
@@ -336,10 +529,10 @@ impl AllocDatagramPool {
     }
 
     fn pending_mark(&self, id: SlotId) -> Option<PendingMark> {
-        if !self.occ.is_occupied(id) {
+        if self.pending_count == 0 || !self.occ.is_occupied(id) {
             return None;
         }
-        self.slots.get(id.index())?.pending
+        self.meta.pending_at(id.index())
     }
 
     fn set_pending_mid(&mut self, id: SlotId, message_id: MessageId) -> Result<(), SlotError> {
@@ -359,7 +552,14 @@ impl AllocDatagramPool {
                 SlotError::InvalidSlot
             });
         }
-        self.slots[id.index()].pending = Some(PendingMark::new(message_id, rto));
+        let slot = self
+            .meta
+            .pending_mut(id.index())
+            .ok_or(SlotError::InvalidSlot)?;
+        if slot.is_none() {
+            self.pending_count += 1;
+        }
+        *slot = Some(PendingMark::new(message_id, rto));
         Ok(())
     }
 
@@ -371,39 +571,56 @@ impl AllocDatagramPool {
                 SlotError::InvalidSlot
             });
         }
-        self.slots[id.index()].pending = None;
+        if let Some(slot) = self.meta.pending_mut(id.index())
+            && slot.take().is_some()
+        {
+            self.pending_count -= 1;
+        }
         Ok(())
     }
 
     fn lookup_pending(&self, message_id: MessageId, endpoint: Endpoint) -> Option<SlotId> {
-        (0..self.occ.slot_count()).find_map(|i| {
+        let mut remaining = self.pending_count;
+        if remaining == 0 {
+            return None;
+        }
+        for i in 0..self.occ.slot_count() {
             let id = SlotId::from_index(i);
-            if self.pending_mid(id) == Some(message_id)
+            let Some(mark) = self.pending_mark(id) else {
+                continue;
+            };
+            if mark.message_id == message_id
                 && self.endpoint(id) == Some(endpoint)
-                && self.pending_rto(id).is_some_and(PendingRto::is_started)
+                && mark.rto.is_started()
             {
-                Some(id)
-            } else {
-                None
+                return Some(id);
             }
-        })
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+        None
     }
 
     fn access(&mut self, id: SlotId) -> Result<Access<'_>, SlotError> {
         self.occ.try_pin(id)?;
         let idx = id.index();
+        let len = self.meta.len_at(idx).ok_or(SlotError::InvalidSlot)?;
         let pin = self.occ.pin_flag_mut(id).ok_or(SlotError::InvalidSlot)?;
-        let slot = self.slots.get(idx).ok_or(SlotError::InvalidSlot)?;
-        let bytes = &slot.buf[..slot.len];
+        let start = idx * self.slot_bytes;
+        let bytes = &self.bytes[start..start + len];
         Ok(Access::new(id, bytes, pin))
     }
 
     fn access_mut(&mut self, id: SlotId) -> Result<AccessMut<'_>, SlotError> {
         self.occ.try_pin(id)?;
         let idx = id.index();
+        let range = self.slot_range(idx);
         let pin = self.occ.pin_flag_mut(id).ok_or(SlotError::InvalidSlot)?;
-        let slot = self.slots.get_mut(idx).ok_or(SlotError::InvalidSlot)?;
-        Ok(AccessMut::new(id, slot.buf.as_mut(), &mut slot.len, pin))
+        let bytes = self.bytes.get_mut(range).ok_or(SlotError::InvalidSlot)?;
+        let len = self.meta.len_mut(idx).ok_or(SlotError::InvalidSlot)?;
+        Ok(AccessMut::new(id, bytes, len, pin))
     }
 }
 
@@ -540,13 +757,16 @@ impl<T: OwnedToken> PendingCons for AllocMemory<T> {
             self.tx.occ.is_pinned(id),
         )?;
         // Validation proves this slot exists and all lengths fit; commit cannot fail.
-        let slot = &mut self.tx.slots[id.index()];
-        slot.buf[..bytes.len()].copy_from_slice(bytes);
-        slot.len = bytes.len();
-        slot.pending = Some(PendingMark::new(
-            replacement.message_id(),
-            replacement.rto(),
-        ));
+        let idx = id.index();
+        let start = idx * self.tx.slot_bytes;
+        self.tx.bytes[start..start + bytes.len()].copy_from_slice(bytes);
+        if let AllocDatagramMeta::Tx(meta) = &mut self.tx.meta {
+            meta[idx].len = bytes.len();
+            meta[idx].pending = Some(PendingMark::new(
+                replacement.message_id(),
+                replacement.rto(),
+            ));
+        }
         Ok(replacement)
     }
 
@@ -565,9 +785,11 @@ impl<T: OwnedToken> PendingCons for AllocMemory<T> {
                 && current.endpoint() == endpoint)
                 .then_some(current);
         }
-        if peer_at_nstart(self.tx.slot_count(), endpoint, |sid| {
-            self.pending_con(sid).map(PendingCon::endpoint)
-        }) {
+        if self.tx.has_pending()
+            && peer_at_nstart(self.tx.slot_count(), endpoint, |sid| {
+                self.pending_con(sid).map(PendingCon::endpoint)
+            })
+        {
             return None;
         }
         self.tx.set_endpoint(id, endpoint).ok()?;
@@ -619,9 +841,10 @@ impl<T: OwnedToken> PendingCons for AllocMemory<T> {
             return None;
         }
         if !record_admission(existing, message_id, endpoint, || {
-            peer_at_nstart(self.tx.slot_count(), endpoint, |sid| {
-                self.pending_con(sid).map(PendingCon::endpoint)
-            })
+            self.tx.has_pending()
+                && peer_at_nstart(self.tx.slot_count(), endpoint, |sid| {
+                    self.pending_con(sid).map(PendingCon::endpoint)
+                })
         })? {
             return Some(id);
         }
@@ -642,6 +865,21 @@ impl<T: OwnedToken> PendingCons for AllocMemory<T> {
         Some(id)
     }
 
+    fn take_pending_con_at(
+        &mut self,
+        id: SlotId,
+        message_id: MessageId,
+        endpoint: Endpoint,
+    ) -> Option<SlotId> {
+        if self.pending_con(id).is_some_and(|p| {
+            p.message_id() == message_id && p.endpoint() == endpoint && p.rto().is_started()
+        }) && self.tx.clear_pending_mid(id).is_ok()
+        {
+            return Some(id);
+        }
+        self.take_pending_con(message_id, endpoint)
+    }
+
     fn pending_con(&self, id: SlotId) -> Option<PendingCon> {
         let message_id = self.tx.pending_mid(id)?;
         let endpoint = self.tx.endpoint(id)?;
@@ -649,7 +887,18 @@ impl<T: OwnedToken> PendingCons for AllocMemory<T> {
         Some(PendingCon::new(message_id, endpoint, id).with_rto(rto))
     }
 
+    fn has_pending_cons(&self) -> bool {
+        self.tx.has_pending()
+    }
+
+    fn pending_con_count(&self) -> Option<usize> {
+        Some(self.tx.pending_count())
+    }
+
     fn peek_retransmit(&self, now_ms: u64) -> Option<PendingCon> {
+        if !self.tx.has_pending() {
+            return None;
+        }
         let due = next_due_slot(self.tx.slot_count(), self.retransmit_cursor, now_ms, |id| {
             self.pending_con(id)
         })?;
@@ -697,58 +946,156 @@ impl<T: OwnedToken> Exchanges for AllocMemory<T> {
     fn exchange_entry(&self, id: SlotId) -> Option<ExchangeEntry<T>> {
         self.exchange.entry(id)
     }
+
+    fn exchange_occupied_count(&self) -> Option<usize> {
+        Some(self.exchange.exchange_count())
+    }
 }
 
-impl<T: OwnedToken> DedupSlots for AllocMemory<T> {
-    fn try_store_app_dedup(&mut self, entry: DedupEntry) -> Option<bool> {
-        // The private table guarantees unique keys. One walk can therefore
-        // establish absence and select the same first oldest eviction victim.
+impl<T: OwnedToken> AllocMemory<T> {
+    fn prepare_app_dedup_slot(
+        &mut self,
+        key: DedupKey,
+        skip_tx: Option<SlotId>,
+    ) -> Result<Option<SlotId>, bool> {
+        // The private table guarantees unique keys. One walk over the compact
+        // 16-byte scan metadata establishes absence and selects the first
+        // oldest eviction victim without touching 288-byte replay buffers.
+        let mut remaining = self.dedup.occ.occupied_count();
+        if remaining == 0 {
+            return Ok(self.dedup.occ.acquire());
+        }
+        let target_mid = key.message_id().get();
         let mut existing = None;
         let mut oldest = None;
         let mut oldest_due = u64::MAX;
-        for i in 0..self.dedup.occ.slot_count() {
+        for (i, scan) in self.dedup.scan.iter().enumerate() {
             let id = SlotId::from_index(i);
-            let Some(row) = self.dedup.entry_ref(id) else {
+            if !self.dedup.occ.is_occupied(id) {
                 continue;
-            };
-            if row.key() == entry.key() {
-                existing = Some(id);
-                break;
             }
-            let due = row.due_ms();
-            if due != 0 && (oldest.is_none() || due < oldest_due) {
-                oldest = Some(id);
-                oldest_due = due;
+            remaining -= 1;
+            if scan.has_payload {
+                if scan.mid == target_mid && self.dedup.entries[i].key() == key {
+                    existing = Some(id);
+                    break;
+                }
+                let due = scan.due_ms;
+                if due != 0 && (oldest.is_none() || due < oldest_due) {
+                    oldest = Some(id);
+                    oldest_due = due;
+                }
+            }
+            if remaining == 0 {
+                break;
             }
         }
         if let Some(id) = existing {
-            if let Some(pin) = self.dedup.entry_ref(id).and_then(|row| row.tx_pin()) {
+            if let Some(pin) = self.dedup.entries[id.index()].tx_pin()
+                && Some(pin) != skip_tx
+            {
                 let _ = self.tx.release(pin);
             }
             if self.dedup.release(id).is_err() {
                 // Ordinary insertion would rediscover the surviving unique row.
-                return Some(true);
+                return Err(true);
             }
         }
-        let id = match self.dedup.occ.acquire() {
-            Some(id) => id,
-            None => {
-                let Some(victim) = oldest else {
-                    return Some(false);
-                };
-                if let Some(pin) = self.dedup.entry_ref(victim).and_then(|row| row.tx_pin()) {
-                    let _ = self.tx.release(pin);
-                }
-                let _ = self.dedup.release(victim);
-                let Some(id) = self.dedup.occ.acquire() else {
-                    return Some(false);
-                };
-                id
-            }
+        if let Some(id) = self.dedup.occ.acquire() {
+            return Ok(Some(id));
+        }
+        let Some(victim) = oldest else {
+            return Err(false);
+        };
+        if let Some(pin) = self.dedup.entries[victim.index()].tx_pin()
+            && Some(pin) != skip_tx
+        {
+            let _ = self.tx.release(pin);
+        }
+        let _ = self.dedup.release(victim);
+        Ok(self.dedup.occ.acquire())
+    }
+}
+
+impl<T: OwnedToken> DedupSlots for AllocMemory<T> {
+    fn try_store_app_dedup(&mut self, entry: DedupEntry) -> Option<bool> {
+        let id = match self.prepare_app_dedup_slot(entry.key(), entry.tx_pin()) {
+            Ok(Some(id)) => id,
+            Ok(None) => return Some(false),
+            Err(stored) => return Some(stored),
         };
         self.dedup.expiry.note(&entry);
-        self.dedup.entries[id.index()] = Some(entry);
+        let idx = id.index();
+        self.dedup.scan[idx] = DedupScan {
+            due_ms: entry.due_ms(),
+            mid: entry.key().message_id().get(),
+            has_payload: true,
+        };
+        self.dedup.entries[idx] = entry;
         Some(true)
+    }
+
+    fn try_store_app_dedup_reply(
+        &mut self,
+        key: DedupKey,
+        due_ms: u64,
+        replay: Option<&[u8]>,
+        tx_pin: Option<SlotId>,
+    ) -> Option<bool> {
+        let id = match self.prepare_app_dedup_slot(key, tx_pin) {
+            Ok(Some(id)) => id,
+            Ok(None) => return Some(false),
+            Err(stored) => return Some(stored),
+        };
+        self.dedup.expiry.note_due(due_ms);
+        let idx = id.index();
+        self.dedup.entries[idx].write_app(key, due_ms, replay, tx_pin);
+        self.dedup.scan[idx] = DedupScan {
+            due_ms,
+            mid: key.message_id().get(),
+            has_payload: true,
+        };
+        Some(true)
+    }
+
+    fn try_store_app_dedup_tx(
+        &mut self,
+        tx_slot: SlotId,
+        key: DedupKey,
+        due_ms: u64,
+    ) -> Option<(bool, bool)> {
+        if !self.tx.is_occupied(tx_slot) || self.tx.is_pinned(tx_slot) {
+            return None;
+        }
+        let len = self.tx.payload(tx_slot)?.len();
+        if len == 0 {
+            return Some((false, false));
+        }
+        let inline = len <= DedupEntry::REPLAY_MAX;
+        let id = match self.prepare_app_dedup_slot(key, Some(tx_slot)) {
+            Ok(Some(id)) => id,
+            Ok(None) => return Some((false, false)),
+            Err(stored) => return Some((stored, false)),
+        };
+        let replay = if inline {
+            let Some(bytes) = self.tx.payload(tx_slot) else {
+                let _ = self.dedup.release(id);
+                return Some((false, false));
+            };
+            Some(bytes)
+        } else {
+            None
+        };
+        let tx_pin = (!inline).then_some(tx_slot);
+        self.dedup.expiry.note_due(due_ms);
+        let idx = id.index();
+        self.dedup.entries[idx].write_app(key, due_ms, replay, tx_pin);
+        self.dedup.scan[idx] = DedupScan {
+            due_ms,
+            mid: key.message_id().get(),
+            has_payload: true,
+        };
+        Some((true, !inline))
     }
 
     fn try_expire_dedup(&mut self, now_ms: u64) -> bool {
@@ -759,12 +1106,13 @@ impl<T: OwnedToken> DedupSlots for AllocMemory<T> {
         // This private table's sole insertion path enforces unique keys.
         let AllocDedupTable {
             entries,
+            scan,
             occ,
             expiry,
         } = &mut self.dedup;
         let mut remaining = occ.occupied_count();
         let mut next_due = 0;
-        for (i, payload) in entries.iter_mut().enumerate() {
+        for (i, meta) in scan.iter_mut().enumerate() {
             if remaining == 0 {
                 break;
             }
@@ -773,16 +1121,16 @@ impl<T: OwnedToken> DedupSlots for AllocMemory<T> {
                 continue;
             }
             remaining -= 1; // Includes acquired slots with no payload.
-            let Some(row) = payload.as_ref() else {
+            if !meta.has_payload {
                 continue;
-            };
-            let due = row.due_ms();
+            }
+            let due = meta.due_ms;
             if due != 0 && now_ms >= due {
-                if let Some(pin) = row.tx_pin() {
+                if let Some(pin) = entries[i].tx_pin() {
                     let _ = self.tx.release(pin);
                 }
                 if occ.release(id).is_ok() {
-                    *payload = None;
+                    meta.has_payload = false;
                     continue;
                 }
             }
@@ -823,6 +1171,10 @@ impl<T: OwnedToken> DedupSlots for AllocMemory<T> {
     fn dedup_entry_ref(&self, id: SlotId) -> Option<&DedupEntry> {
         self.dedup.entry_ref(id)
     }
+
+    fn dedup_occupied_count(&self) -> Option<usize> {
+        Some(self.dedup.occupied_count())
+    }
 }
 
 impl<T: OwnedToken> BodySlots for AllocMemory<T> {
@@ -836,6 +1188,7 @@ impl<T: OwnedToken> BodySlots for AllocMemory<T> {
         previous: Option<SlotId>,
         transfer: BlockTransfer<Self::Token>,
         payload: &[u8],
+        static_payload: Option<&'static [u8]>,
     ) -> Result<(), super::PendingReplaceError>
     where
         Self: Storage + PendingCons + ObserveSlots,
@@ -849,7 +1202,15 @@ impl<T: OwnedToken> BodySlots for AllocMemory<T> {
             previous,
             transfer,
             payload,
+            static_payload,
         )
+    }
+
+    fn restage_tx_static_body(&mut self, id: SlotId, body: &'static [u8]) -> Result<(), SlotError> {
+        self.tx_body
+            .as_mut()
+            .ok_or(SlotError::InvalidSlot)?
+            .restage_static(id, body)
     }
 
     fn rx_body_payload(&self, id: SlotId) -> Option<&[u8]> {
@@ -885,6 +1246,37 @@ impl<T: OwnedToken> BodySlots for AllocMemory<T> {
 
     fn tx_body_transfer(&self, id: SlotId) -> Option<BlockTransfer<T>> {
         self.tx_body.as_ref()?.transfer(id)
+    }
+
+    fn with_tx_body_transfer<R>(
+        &self,
+        id: SlotId,
+        read: impl FnOnce(&BlockTransfer<T>) -> R,
+    ) -> Option<R> {
+        self.tx_body.as_ref()?.transfer_ref(id).map(read)
+    }
+
+    fn rx_body_occupied_count(&self) -> Option<usize> {
+        Some(self.rx_body.as_ref().map_or(0, SlotPool::occupied_count))
+    }
+
+    fn tx_body_occupied_count(&self) -> Option<usize> {
+        Some(self.tx_body.as_ref().map_or(0, SlotPool::occupied_count))
+    }
+
+    fn with_tx_body_slice_and_tx_buf<R>(
+        &mut self,
+        body: SlotId,
+        range: core::ops::Range<usize>,
+        tx: SlotId,
+        f: impl FnOnce(&[u8], &mut [u8]) -> R,
+    ) -> Option<R>
+    where
+        Self: DatagramSlots,
+    {
+        let slice = self.tx_body.as_ref()?.payload(body)?.get(range)?;
+        let buf = self.tx.payload_mut(tx)?;
+        Some(f(slice, buf))
     }
 
     fn set_tx_body_transfer(
@@ -1257,6 +1649,10 @@ impl<T: OwnedToken> ObserveSlots for AllocMemory<T> {
         self.observe.lookup(key)
     }
 
+    fn observe_occupied_count(&self) -> Option<usize> {
+        Some(self.observe.occupied_count())
+    }
+
     fn remove_observe(&mut self, key: ObserveKey<T>) -> bool {
         self.observe.remove(key)
     }
@@ -1300,58 +1696,80 @@ impl<T: OwnedToken> ObserveSlots for AllocMemory<T> {
     }
 }
 
-struct AllocBodySlot<T: OwnedToken = Token> {
-    buf: Vec<u8>,
+// Immutable `'static` backing is pool state, independent of the protocol
+// sidecar. Keeping it here lets Q-Observe and terminal waits share the
+// transfer's retention field without displacing the borrowed body.
+struct AllocBodyMeta<T: OwnedToken = Token> {
     len: usize,
+    static_body: Option<&'static [u8]>,
     transfer: Option<BlockTransfer<T>>,
 }
 
-impl<T: OwnedToken> AllocBodySlot<T> {
-    fn payload(&self) -> &[u8] {
-        let bytes = match self.transfer.as_ref().and_then(BlockTransfer::static_body) {
-            Some(body) => body,
-            None => &self.buf,
-        };
-        &bytes[..self.len]
-    }
-
-    fn materialize(&mut self) {
-        if let Some(body) = self.transfer.as_ref().and_then(BlockTransfer::static_body) {
-            self.buf[..body.len()].copy_from_slice(body);
-            self.transfer
-                .as_mut()
-                .expect("static body owner")
-                .clear_static_body();
-        }
-    }
-}
-
 struct AllocBodyPool<T: OwnedToken = Token> {
-    slots: Vec<AllocBodySlot<T>>,
+    bytes: Vec<u8>,
+    meta: Vec<AllocBodyMeta<T>>,
     slot_bytes: usize,
     occ: HeapOccupancy,
 }
 
 impl<T: OwnedToken> AllocBodyPool<T> {
     fn new(slots: usize, bytes: usize) -> Result<Self, BuildError> {
-        let slots_storage = try_array(slots, || {
-            Ok(AllocBodySlot {
-                buf: zeroed_bytes(bytes)?,
-                len: 0,
-                transfer: None,
-            })
-        })?;
+        let total_bytes = slots
+            .checked_mul(bytes)
+            .ok_or(BuildError::CapacityOverflow)?;
         Ok(Self {
-            slots: slots_storage,
+            bytes: zeroed_bytes(total_bytes)?,
+            meta: try_array(slots, || {
+                Ok(AllocBodyMeta {
+                    len: 0,
+                    static_body: None,
+                    transfer: None,
+                })
+            })?,
             slot_bytes: bytes,
             occ: HeapOccupancy::new(slots)?,
         })
     }
 
+    fn new_static_only(slots: usize, max_bytes: usize) -> Result<Self, BuildError> {
+        Ok(Self {
+            bytes: Vec::new(),
+            meta: try_array(slots, || {
+                Ok(AllocBodyMeta {
+                    len: 0,
+                    static_body: None,
+                    transfer: None,
+                })
+            })?,
+            slot_bytes: max_bytes,
+            occ: HeapOccupancy::new(slots)?,
+        })
+    }
+
+    fn is_static_only(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    fn slot_range(&self, idx: usize) -> core::ops::Range<usize> {
+        let start = idx * self.slot_bytes;
+        start..start + self.slot_bytes
+    }
+
+    fn materialize(&mut self, idx: usize) {
+        if self.is_static_only() {
+            return;
+        }
+        if let Some(body) = self.meta[idx].static_body.take() {
+            let start = idx * self.slot_bytes;
+            self.bytes[start..start + body.len()].copy_from_slice(body);
+        }
+    }
+
     fn reset(&mut self, id: SlotId) {
-        if let Some(slot) = self.slots.get_mut(id.index()) {
-            slot.len = 0;
-            slot.transfer = None;
+        if let Some(meta) = self.meta.get_mut(id.index()) {
+            meta.len = 0;
+            meta.static_body = None;
+            meta.transfer = None;
         }
     }
 
@@ -1359,26 +1777,58 @@ impl<T: OwnedToken> AllocBodyPool<T> {
         if !self.occ.is_occupied(id) {
             return None;
         }
-        let slot = self.slots.get(id.index())?;
-        Some(slot.payload())
+        let idx = id.index();
+        let meta = self.meta.get(idx)?;
+        let bytes = match meta.static_body {
+            Some(body) => body,
+            None => {
+                if self.is_static_only() {
+                    return None;
+                }
+                &self.bytes[self.slot_range(idx)]
+            }
+        };
+        Some(&bytes[..meta.len])
     }
 
     fn access(&mut self, id: SlotId) -> Result<Access<'_>, SlotError> {
-        self.occ.try_pin(id)?;
         let idx = id.index();
+        if self.is_static_only() && self.meta.get(idx).and_then(|m| m.static_body).is_none() {
+            return Err(if self.occ.is_occupied(id) {
+                SlotError::InvalidSlot
+            } else if idx < self.occ.slot_count() {
+                SlotError::NotOccupied
+            } else {
+                SlotError::InvalidSlot
+            });
+        }
+        self.occ.try_pin(id)?;
+        let range = if self.is_static_only() {
+            0..0
+        } else {
+            self.slot_range(idx)
+        };
         let pin = self.occ.pin_flag_mut(id).ok_or(SlotError::InvalidSlot)?;
-        let slot = self.slots.get(idx).ok_or(SlotError::InvalidSlot)?;
-        let bytes = slot.payload();
-        Ok(Access::new(id, bytes, pin))
+        let meta = self.meta.get(idx).ok_or(SlotError::InvalidSlot)?;
+        let bytes = match meta.static_body {
+            Some(body) => body,
+            None => &self.bytes[range],
+        };
+        Ok(Access::new(id, &bytes[..meta.len], pin))
     }
 
     fn access_mut(&mut self, id: SlotId) -> Result<AccessMut<'_>, SlotError> {
+        if self.is_static_only() {
+            return Err(SlotError::InvalidSlot);
+        }
         self.occ.try_pin(id)?;
         let idx = id.index();
+        self.materialize(idx);
+        let range = self.slot_range(idx);
         let pin = self.occ.pin_flag_mut(id).ok_or(SlotError::InvalidSlot)?;
-        let slot = self.slots.get_mut(idx).ok_or(SlotError::InvalidSlot)?;
-        slot.materialize();
-        Ok(AccessMut::new(id, slot.buf.as_mut(), &mut slot.len, pin))
+        let bytes = self.bytes.get_mut(range).ok_or(SlotError::InvalidSlot)?;
+        let len = &mut self.meta.get_mut(idx).ok_or(SlotError::InvalidSlot)?.len;
+        Ok(AccessMut::new(id, bytes, len, pin))
     }
 
     fn transfer(&self, id: SlotId) -> Option<BlockTransfer<T>> {
@@ -1391,7 +1841,7 @@ impl<T: OwnedToken> AllocBodyPool<T> {
         if !self.occ.is_occupied(id) {
             return None;
         }
-        self.slots.get(id.index())?.transfer.as_ref()
+        self.meta.get(id.index())?.transfer.as_ref()
     }
 
     fn set_transfer(&mut self, id: SlotId, transfer: BlockTransfer<T>) -> Result<(), SlotError> {
@@ -1402,47 +1852,101 @@ impl<T: OwnedToken> AllocBodyPool<T> {
                 SlotError::InvalidSlot
             });
         }
-        let slot = self
-            .slots
-            .get_mut(id.index())
-            .ok_or(SlotError::InvalidSlot)?;
-        slot.materialize();
-        slot.transfer = Some(transfer.without_static_body());
+        let idx = id.index();
+        if idx >= self.meta.len() {
+            return Err(SlotError::InvalidSlot);
+        }
+        // Outgoing restage may change ETag/key while keeping `'static` backing.
+        // Incoming replacement still materializes or refuses.
+        let keeps_static = matches!(
+            transfer.role(),
+            BlockRole::OutgoingBlock2 | BlockRole::OutgoingQBlock2
+        ) && self.meta[idx]
+            .static_body
+            .is_some_and(|body| transfer.filled() == body.len());
+        if !keeps_static {
+            if self.is_static_only() {
+                return Err(SlotError::InvalidSlot);
+            }
+            self.materialize(idx);
+        }
+        self.meta[idx].transfer = Some(transfer.without_static_body());
         Ok(())
     }
 
     fn lookup(&self, key: BlockKey<T>) -> Option<SlotId> {
-        (0..self.occ.slot_count()).find_map(|i| {
+        let mut remaining = self.occ.occupied_count();
+        if remaining == 0 {
+            return None;
+        }
+        for i in 0..self.occ.slot_count() {
             let id = SlotId::from_index(i);
-            match self.transfer_ref(id) {
-                Some(t) if t.key() == key => Some(id),
-                _ => None,
+            if !self.occ.is_occupied(id) {
+                continue;
             }
-        })
+            if let Some(t) = self.meta[i].transfer.as_ref()
+                && t.key() == key
+            {
+                return Some(id);
+            }
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+        None
     }
 
     /// Occupied body with the exact key and transfer role.
     #[must_use]
     fn lookup_role(&self, key: BlockKey<T>, role: BlockRole) -> Option<SlotId> {
-        (0..self.occ.slot_count()).find_map(|i| {
+        let mut remaining = self.occ.occupied_count();
+        if remaining == 0 {
+            return None;
+        }
+        for i in 0..self.occ.slot_count() {
             let id = SlotId::from_index(i);
-            self.transfer_ref(id)
-                .filter(|transfer| transfer.key() == key && transfer.role() == role)
-                .map(|_| id)
-        })
+            if !self.occ.is_occupied(id) {
+                continue;
+            }
+            if let Some(transfer) = self.meta[i].transfer.as_ref()
+                && transfer.key() == key
+                && transfer.role() == role
+            {
+                return Some(id);
+            }
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+        None
     }
 
     fn lookup_identity(&self, key: BlockKey<T>, role: BlockRole) -> Option<SlotId> {
         if key.identity().is_absent() {
             return None;
         }
-        (0..self.occ.slot_count()).find_map(|i| {
+        let mut remaining = self.occ.occupied_count();
+        if remaining == 0 {
+            return None;
+        }
+        for i in 0..self.occ.slot_count() {
             let id = SlotId::from_index(i);
-            match self.transfer_ref(id) {
-                Some(t) if same_body_identity(t, key, role) => Some(id),
-                _ => None,
+            if !self.occ.is_occupied(id) {
+                continue;
             }
-        })
+            if let Some(t) = self.meta[i].transfer.as_ref()
+                && same_body_identity(t, key, role)
+            {
+                return Some(id);
+            }
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+        None
     }
 
     fn admit_incoming(
@@ -1453,6 +1957,9 @@ impl<T: OwnedToken> AllocBodyPool<T> {
         payload: &[u8],
         expected_len: Option<u32>,
     ) -> Result<SlotId, BlockTransferError> {
+        if self.is_static_only() {
+            return Err(BlockTransferError::Overflow);
+        }
         let transfer = start_incoming(
             key,
             role,
@@ -1468,15 +1975,21 @@ impl<T: OwnedToken> AllocBodyPool<T> {
             0
         };
         let contiguous = role.is_q_block().then_some(transfer.filled());
-        let write_err = {
-            let slot = &mut self.slots[id.index()];
-            store_incoming(&mut slot.buf, &mut slot.len, offset, payload, contiguous).err()
-        };
+        let idx = id.index();
+        let range = self.slot_range(idx);
+        let write_err = store_incoming(
+            &mut self.bytes[range],
+            &mut self.meta[idx].len,
+            offset,
+            payload,
+            contiguous,
+        )
+        .err();
         if let Some(e) = write_err {
             let _ = self.release(id);
             return Err(e);
         }
-        self.slots[id.index()].transfer = Some(transfer);
+        self.meta[idx].transfer = Some(transfer);
         Ok(id)
     }
 
@@ -1487,6 +2000,9 @@ impl<T: OwnedToken> AllocBodyPool<T> {
         block: BlockValue,
         payload: &[u8],
     ) -> Result<BlockProgress, BlockTransferError> {
+        if self.is_static_only() {
+            return Err(BlockTransferError::Overflow);
+        }
         if !self.occ.is_occupied(id) {
             return Err(if id.index() < self.occ.slot_count() {
                 SlotError::NotOccupied.into()
@@ -1494,8 +2010,8 @@ impl<T: OwnedToken> AllocBodyPool<T> {
                 SlotError::InvalidSlot.into()
             });
         }
-        let slot = &mut self.slots[id.index()];
-        let transfer = slot
+        let idx = id.index();
+        let transfer = self.meta[idx]
             .transfer
             .as_mut()
             .ok_or(BlockTransferError::NoTransfer)?;
@@ -1504,12 +2020,17 @@ impl<T: OwnedToken> AllocBodyPool<T> {
         }
         let offset = accept_incoming_role(transfer, block, payload.len(), self.slot_bytes)?;
         let contiguous = role.is_q_block().then_some(transfer.filled());
-        store_incoming(&mut slot.buf, &mut slot.len, offset, payload, contiguous)?;
-        Ok(BlockProgress::new(
-            id,
-            transfer.filled(),
-            transfer.is_complete(),
-        ))
+        let filled = transfer.filled();
+        let complete = transfer.is_complete();
+        let range = self.slot_range(idx);
+        store_incoming(
+            &mut self.bytes[range],
+            &mut self.meta[idx].len,
+            offset,
+            payload,
+            contiguous,
+        )?;
+        Ok(BlockProgress::new(id, filled, complete))
     }
 
     fn apply_incoming(
@@ -1550,22 +2071,44 @@ impl<T: OwnedToken> AllocBodyPool<T> {
         body: &[u8],
         szx: u8,
     ) -> Result<SlotId, BlockTransferError> {
+        if self.is_static_only() {
+            return Err(BlockTransferError::Overflow);
+        }
         let transfer = if role.is_q_block() {
             BlockTransfer::outgoing_q(key, role, body.len(), szx, self.slot_bytes)?
         } else {
             BlockTransfer::outgoing(key, role, body.len(), szx, self.slot_bytes)?
         };
         let id = self.acquire().ok_or(BlockTransferError::Saturated)?;
-        let write_err = {
-            let slot = &mut self.slots[id.index()];
-            write_range(&mut slot.buf, &mut slot.len, 0, body).err()
-        };
+        let idx = id.index();
+        let range = self.slot_range(idx);
+        let write_err = write_range(&mut self.bytes[range], &mut self.meta[idx].len, 0, body).err();
         if let Some(e) = write_err {
             let _ = self.release(id);
             return Err(e);
         }
-        self.slots[id.index()].transfer = Some(transfer);
+        self.meta[idx].transfer = Some(transfer);
         Ok(id)
+    }
+
+    fn restage_static(&mut self, id: SlotId, body: &'static [u8]) -> Result<(), SlotError> {
+        if !self.occ.is_occupied(id) {
+            return Err(if id.index() < self.occ.slot_count() {
+                SlotError::NotOccupied
+            } else {
+                SlotError::InvalidSlot
+            });
+        }
+        if self.occ.is_pinned(id) {
+            return Err(SlotError::Pinned);
+        }
+        if body.len() > self.slot_bytes {
+            return Err(SlotError::LengthExceedsSlot);
+        }
+        let idx = id.index();
+        self.meta[idx].static_body = Some(body);
+        self.meta[idx].len = body.len();
+        Ok(())
     }
 
     fn start_outgoing_static(
@@ -1578,16 +2121,16 @@ impl<T: OwnedToken> AllocBodyPool<T> {
         if !matches!(role, BlockRole::OutgoingBlock2 | BlockRole::OutgoingQBlock2) {
             return Err(BlockTransferError::IdentityMismatch);
         }
-        let mut transfer = if role.is_q_block() {
+        let transfer = if role.is_q_block() {
             BlockTransfer::outgoing_q(key, role, body.len(), szx, self.slot_bytes)?
         } else {
             BlockTransfer::outgoing(key, role, body.len(), szx, self.slot_bytes)?
         };
         let id = self.acquire().ok_or(BlockTransferError::Saturated)?;
-        transfer.retain_static_body(body);
-        let slot = &mut self.slots[id.index()];
-        slot.len = body.len();
-        slot.transfer = Some(transfer);
+        let idx = id.index();
+        self.meta[idx].len = body.len();
+        self.meta[idx].static_body = Some(body);
+        self.meta[idx].transfer = Some(transfer);
         Ok(id)
     }
 
@@ -1603,7 +2146,7 @@ impl<T: OwnedToken> AllocBodyPool<T> {
                 SlotError::InvalidSlot.into()
             });
         }
-        let transfer = self.slots[id.index()]
+        let transfer = self.meta[id.index()]
             .transfer
             .as_mut()
             .ok_or(BlockTransferError::NoTransfer)?;
@@ -1637,7 +2180,7 @@ impl<T: OwnedToken> AllocBodyPool<T> {
                 SlotError::InvalidSlot.into()
             });
         }
-        let transfer = self.slots[id.index()]
+        let transfer = self.meta[id.index()]
             .transfer
             .as_mut()
             .ok_or(BlockTransferError::NoTransfer)?;
@@ -1660,7 +2203,7 @@ impl<T: OwnedToken> AllocBodyPool<T> {
                 SlotError::InvalidSlot.into()
             });
         }
-        let transfer = self.slots[id.index()]
+        let transfer = self.meta[id.index()]
             .transfer
             .as_mut()
             .ok_or(BlockTransferError::NoTransfer)?;
@@ -1690,7 +2233,7 @@ impl<T: OwnedToken> AllocBodyPool<T> {
                 SlotError::InvalidSlot.into()
             });
         }
-        let transfer = self.slots[id.index()]
+        let transfer = self.meta[id.index()]
             .transfer
             .as_mut()
             .ok_or(BlockTransferError::NoTransfer)?;
@@ -1731,6 +2274,9 @@ impl<T: OwnedToken> BodyOps<T> for AllocBodyPool<T> {
         payload: &[u8],
         expected_len: Option<u32>,
     ) -> Result<SlotId, BlockTransferError> {
+        if self.is_static_only() {
+            return Err(BlockTransferError::Overflow);
+        }
         AllocBodyPool::admit_incoming(self, key, role, block, payload, expected_len)
     }
 
@@ -1741,6 +2287,9 @@ impl<T: OwnedToken> BodyOps<T> for AllocBodyPool<T> {
         block: BlockValue,
         payload: &[u8],
     ) -> Result<BlockProgress, BlockTransferError> {
+        if self.is_static_only() {
+            return Err(BlockTransferError::Overflow);
+        }
         AllocBodyPool::write_incoming(self, id, role, block, payload)
     }
 
@@ -1762,6 +2311,9 @@ impl<T: OwnedToken> BodyOps<T> for AllocBodyPool<T> {
         body: &[u8],
         szx: u8,
     ) -> Result<SlotId, BlockTransferError> {
+        if self.is_static_only() {
+            return Err(BlockTransferError::Overflow);
+        }
         AllocBodyPool::start_outgoing(self, key, role, body, szx)
     }
 
@@ -1870,11 +2422,14 @@ impl DedupExpiry {
         Self { next_due_ms: 0 }
     }
 
-    fn note(&mut self, entry: &DedupEntry) {
-        let due = entry.due_ms();
+    fn note_due(&mut self, due: u64) {
         if due != 0 && (self.next_due_ms == 0 || due < self.next_due_ms) {
             self.next_due_ms = due;
         }
+    }
+
+    fn note(&mut self, entry: &DedupEntry) {
+        self.note_due(entry.due_ms());
     }
 
     fn may_expire(&self, now_ms: u64) -> bool {
@@ -1882,8 +2437,24 @@ impl DedupExpiry {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DedupScan {
+    due_ms: u64,
+    mid: u16,
+    has_payload: bool,
+}
+
+impl DedupScan {
+    const EMPTY: Self = Self {
+        due_ms: 0,
+        mid: 0,
+        has_payload: false,
+    };
+}
+
 struct AllocDedupTable {
-    entries: Vec<Option<DedupEntry>>,
+    entries: Vec<DedupEntry>,
+    scan: Vec<DedupScan>,
     occ: HeapOccupancy,
     expiry: DedupExpiry,
 }
@@ -1891,15 +2462,16 @@ struct AllocDedupTable {
 impl AllocDedupTable {
     fn new(entries: usize) -> Result<Self, BuildError> {
         Ok(Self {
-            entries: try_array(entries, || Ok(None))?,
+            entries: try_array(entries, || Ok(DedupEntry::EMPTY))?,
+            scan: try_array(entries, || Ok(DedupScan::EMPTY))?,
             occ: HeapOccupancy::new_unpinned(entries)?,
             expiry: DedupExpiry::new(),
         })
     }
 
     fn reset(&mut self, id: SlotId) {
-        if let Some(slot) = self.entries.get_mut(id.index()) {
-            *slot = None;
+        if let Some(meta) = self.scan.get_mut(id.index()) {
+            meta.has_payload = false;
         }
     }
 }
@@ -1911,18 +2483,36 @@ impl DedupStore for AllocDedupTable {
         }
         let id = self.occ.acquire()?;
         self.expiry.note(&entry);
-        self.entries[id.index()] = Some(entry);
+        let idx = id.index();
+        self.scan[idx] = DedupScan {
+            due_ms: entry.due_ms(),
+            mid: entry.key().message_id().get(),
+            has_payload: true,
+        };
+        self.entries[idx] = entry;
         Some(id)
     }
 
     fn lookup(&self, key: DedupKey) -> Option<SlotId> {
-        (0..self.occ.slot_count()).find_map(|i| {
+        let mut remaining = self.occ.occupied_count();
+        if remaining == 0 {
+            return None;
+        }
+        let target_mid = key.message_id().get();
+        for (i, scan) in self.scan.iter().enumerate() {
             let id = SlotId::from_index(i);
-            match self.entry_ref(id) {
-                Some(entry) if entry.key() == key => Some(id),
-                _ => None,
+            if !self.occ.is_occupied(id) {
+                continue;
             }
-        })
+            if scan.has_payload && scan.mid == target_mid && self.entries[i].key() == key {
+                return Some(id);
+            }
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+        None
     }
 
     fn remove(&mut self, key: DedupKey) -> bool {
@@ -1936,7 +2526,11 @@ impl DedupStore for AllocDedupTable {
         if !self.occ.is_occupied(id) {
             return None;
         }
-        self.entries.get(id.index()).and_then(Option::as_ref)
+        let idx = id.index();
+        self.scan
+            .get(idx)?
+            .has_payload
+            .then_some(&self.entries[idx])
     }
 }
 
@@ -1971,13 +2565,26 @@ impl<T: OwnedToken> ExchangeStore<T> for AllocExchangeTable<T> {
     }
 
     fn lookup(&self, key: ExchangeKey<T>) -> Option<SlotId> {
-        (0..self.occ.slot_count()).find_map(|i| {
+        let mut remaining = self.occ.occupied_count();
+        if remaining == 0 {
+            return None;
+        }
+        for i in 0..self.occ.slot_count() {
             let id = SlotId::from_index(i);
-            match self.entry(id) {
-                Some(entry) if entry.key() == key => Some(id),
-                _ => None,
+            if !self.occ.is_occupied(id) {
+                continue;
             }
-        })
+            if let Some(entry) = self.entries[i].as_ref()
+                && entry.key() == key
+            {
+                return Some(id);
+            }
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+        None
     }
 
     fn take(&mut self, key: ExchangeKey<T>) -> Option<ExchangeEntry<T>> {
@@ -1992,6 +2599,10 @@ impl<T: OwnedToken> ExchangeStore<T> for AllocExchangeTable<T> {
             return None;
         }
         self.entries.get(id.index()).copied().flatten()
+    }
+
+    fn exchange_count(&self) -> usize {
+        self.occ.occupied_count()
     }
 }
 
@@ -2094,13 +2705,26 @@ impl<T: OwnedToken> ObserveStore<T> for AllocObserveTable<T> {
     }
 
     fn lookup(&self, key: ObserveKey<T>) -> Option<SlotId> {
-        (0..self.occ.slot_count()).find_map(|i| {
+        let mut remaining = self.occ.occupied_count();
+        if remaining == 0 {
+            return None;
+        }
+        for i in 0..self.occ.slot_count() {
             let id = SlotId::from_index(i);
-            match self.entry_ref(id) {
-                Some(interest) if interest.key() == key => Some(id),
-                _ => None,
+            if !self.occ.is_occupied(id) {
+                continue;
             }
-        })
+            if let Some(interest) = self.entries[i].as_ref()
+                && interest.key() == key
+            {
+                return Some(id);
+            }
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+        None
     }
 
     fn remove(&mut self, key: ObserveKey<T>) -> bool {
@@ -2180,6 +2804,8 @@ impl<T: OwnedToken> SlotPool for AllocObserveTable<T> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn allocated_static_body_preserves_progress_capacity_and_copy_on_write() {
         crate::storage::tests::static_body_pool_contract(|| {
@@ -2187,7 +2813,40 @@ mod tests {
         });
     }
 
-    use super::*;
+    #[test]
+    fn allocated_static_body_keeps_wait_metadata_across_set_transfer() {
+        static BODY: [u8; 48] = [0x41; 48];
+        let key = BlockKey::new(Token::EMPTY, Endpoint::v4([192, 0, 2, 7], 5683));
+        for mut pool in [
+            AllocBodyPool::<Token>::new(1, 1024).unwrap(),
+            AllocBodyPool::<Token>::new_static_only(1, 1024).unwrap(),
+        ] {
+            let q = pool
+                .start_outgoing_static(key, BlockRole::OutgoingQBlock2, &BODY, 0)
+                .unwrap();
+            assert_eq!(pool.payload(q).unwrap().as_ptr(), BODY.as_ptr());
+            let mut transfer = pool.transfer(q).unwrap();
+            transfer.remember_q_observe(7, 1_000);
+            pool.set_transfer(q, transfer).unwrap();
+            assert_eq!(pool.payload(q).unwrap().as_ptr(), BODY.as_ptr());
+            assert_eq!(pool.transfer(q).unwrap().q_observe_sequence(), Some(7));
+            pool.release(q).unwrap();
+
+            let classic = pool
+                .start_outgoing_static(key, BlockRole::OutgoingBlock2, &BODY, 0)
+                .unwrap();
+            let mut transfer = pool.transfer(classic).unwrap();
+            transfer.remember_notification(crate::message::Code::NOT_FOUND, None, None);
+            transfer.expire_terminal_at(2_000);
+            pool.set_transfer(classic, transfer).unwrap();
+            assert_eq!(pool.payload(classic).unwrap().as_ptr(), BODY.as_ptr());
+            assert_eq!(
+                pool.transfer(classic).unwrap().terminal_deadline(),
+                Some(2_000)
+            );
+            pool.release(classic).unwrap();
+        }
+    }
 
     // Compare the accelerator against the public row view after mixed mutations.
     // Queries deliberately jump backward as well as forward; no monotonic clock
@@ -2591,7 +3250,7 @@ mod tests {
                 pool.release(id).unwrap();
             }};
         }
-        check_pool!(AllocDatagramPool::new(1, 16).unwrap());
+        check_pool!(AllocDatagramPool::new(1, 16, true).unwrap());
         check_pool!(AllocBodyPool::<Token>::new(1, 1024).unwrap());
     }
 
@@ -2615,5 +3274,69 @@ mod tests {
         }
         assert_eq!(memory.exchange.take(row.key()), Some(row));
         assert_eq!(memory.exchange.occupied_count(), 0);
+    }
+
+    #[test]
+    fn dedup_store_from_tx_preserves_aliased_tx_slot_and_hides_stale_debug_tail() {
+        fn check_backend<S: Storage + DatagramSlots + DedupSlots>(mut s: S, capacity: usize) {
+            let peer = Endpoint::v4([192, 0, 2, 77], 5683);
+            let tx = s.tx_datagram().acquire().unwrap();
+            let short = [0x60, 0x45, 0x00, 0x01, 0xff, b'o', b'k'];
+            s.tx_payload_mut(tx).unwrap()[..short.len()].copy_from_slice(&short);
+            s.set_tx_len(tx, short.len()).unwrap();
+
+            // Fill dedup with an entry whose tx_pin aliases `tx` (eviction path).
+            for i in 0..capacity {
+                let key = DedupKey::new(MessageId::new(100 + i as u16), peer);
+                let row = DedupEntry::from(key)
+                    .with_due_ms(10 + i as u64)
+                    .with_tx_pin(tx);
+                assert!(s.insert_dedup(row).is_some());
+            }
+            // Inline store evicting the oldest row must NOT release `tx`.
+            let k_inline = DedupKey::new(MessageId::new(1), peer);
+            assert_eq!(
+                s.try_store_app_dedup_tx(tx, k_inline, 500),
+                Some((true, false))
+            );
+            assert!(s.tx_datagram().is_occupied(tx));
+            let id = s.lookup_dedup(k_inline).unwrap();
+            assert_eq!(s.dedup_entry_ref(id).unwrap().replay(), Some(&short[..]));
+
+            // Overwriting inline with a shorter reply must format identically to a fresh entry.
+            let shorter = [0x60, 0x00, 0x00, 0x01];
+            s.tx_payload_mut(tx).unwrap()[..shorter.len()].copy_from_slice(&shorter);
+            s.set_tx_len(tx, shorter.len()).unwrap();
+            assert_eq!(
+                s.try_store_app_dedup_tx(tx, k_inline, 600),
+                Some((true, false))
+            );
+            let id = s.lookup_dedup(k_inline).unwrap();
+            let stored = *s.dedup_entry_ref(id).unwrap();
+            let fresh = DedupEntry::from(k_inline)
+                .with_due_ms(600)
+                .with_replay(&shorter);
+            assert_eq!(stored, fresh);
+            assert_eq!(alloc::format!("{stored:?}"), alloc::format!("{fresh:?}"));
+
+            // Pinning store replacing a row that already pins `tx` must keep `tx` occupied.
+            let large_len = DedupEntry::REPLAY_MAX + 8;
+            s.tx_payload_mut(tx).unwrap()[..large_len].fill(0xab);
+            s.set_tx_len(tx, large_len).unwrap();
+            let k_pin = DedupKey::new(MessageId::new(2), peer);
+            assert_eq!(s.try_store_app_dedup_tx(tx, k_pin, 700), Some((true, true)));
+            assert_eq!(s.try_store_app_dedup_tx(tx, k_pin, 800), Some((true, true)));
+            assert!(s.tx_datagram().is_occupied(tx));
+            let id = s.lookup_dedup(k_pin).unwrap();
+            assert_eq!(s.dedup_entry_ref(id).unwrap().tx_pin(), Some(tx));
+        }
+
+        let mut c = Capacities::from_profile::<crate::storage::profiles::Constrained>();
+        c.dedup_entries = 2;
+        check_backend(AllocMemory::<Token>::try_new(c, usize::MAX).unwrap(), 2);
+        check_backend(
+            crate::storage::Memory::<crate::storage::profiles::Constrained>::new(),
+            crate::storage::profiles::Constrained::DEDUP_ENTRIES,
+        );
     }
 }

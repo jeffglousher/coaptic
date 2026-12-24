@@ -299,6 +299,35 @@ pub trait DedupSlots {
         None
     }
 
+    /// Optionally retain an App reply in place without constructing a 256-byte
+    /// stack copy of [`DedupEntry`].
+    ///
+    /// Callers supply a usable non-empty `replay` (`<= REPLAY_MAX`) or a `tx_pin`
+    /// (never both; if both are passed, valid `replay` takes precedence).
+    /// Returning `None` leaves rows and pins unchanged so the caller falls back
+    /// to [`Self::try_store_app_dedup`].
+    fn try_store_app_dedup_reply(
+        &mut self,
+        _key: DedupKey,
+        _due_ms: u64,
+        _replay: Option<&[u8]>,
+        _tx_pin: Option<SlotId>,
+    ) -> Option<bool> {
+        None
+    }
+
+    /// Optionally retain an occupied TX datagram directly into Dedup storage
+    /// (inline when `<= REPLAY_MAX`, otherwise pinning `tx`). Returns
+    /// `Some((stored, pinned_tx))`, or `None` to fall back to generic path.
+    fn try_store_app_dedup_tx(
+        &mut self,
+        _tx: SlotId,
+        _key: DedupKey,
+        _due_ms: u64,
+    ) -> Option<(bool, bool)> {
+        None
+    }
+
     /// Optionally expire due rows using this backend's owned pools.
     ///
     /// `true` means all occupied rows with a nonzero deadline at or before
@@ -347,6 +376,11 @@ pub trait DedupSlots {
     fn dedup_entry(&self, id: SlotId) -> Option<DedupEntry> {
         self.dedup_entry_ref(id).copied()
     }
+
+    /// Current occupied dedup count when available without `&mut self`.
+    fn dedup_occupied_count(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// Typed Observe Interest Table access.
@@ -385,6 +419,11 @@ pub trait ObserveSlots: Storage {
 
     /// Occupied slot matching `key`, if any.
     fn lookup_observe(&self, key: ObserveKey<Self::Token>) -> Option<SlotId>;
+
+    /// Current occupied Observe count when available without `&mut self`.
+    fn observe_occupied_count(&self) -> Option<usize> {
+        None
+    }
 
     /// Release the slot matching `key`, if occupied.
     fn remove_observe(&mut self, key: ObserveKey<Self::Token>) -> bool;
@@ -469,11 +508,24 @@ pub trait BodySlots: Storage {
         _previous: Option<SlotId>,
         _transfer: BlockTransfer<Self::Token>,
         _payload: &[u8],
+        _static_payload: Option<&'static [u8]>,
     ) -> Result<(), PendingReplaceError>
     where
         Self: Storage + PendingCons + ObserveSlots,
     {
         Err(PendingReplaceError::Unsupported)
+    }
+
+    /// Replace an occupied outgoing body with immutable `'static` bytes.
+    ///
+    /// Static-only TX pools use this instead of writable access. Backends that
+    /// can copy into owned backing may leave the default refusal in place.
+    fn restage_tx_static_body(
+        &mut self,
+        _id: SlotId,
+        _body: &'static [u8],
+    ) -> Result<(), SlotError> {
+        Err(SlotError::InvalidSlot)
     }
 
     /// Filled incoming body, if `id` is occupied.
@@ -504,6 +556,40 @@ pub trait BodySlots: Storage {
 
     /// Outgoing Block1 / Block2 sidecar, if `id` holds a transfer.
     fn tx_body_transfer(&self, id: SlotId) -> Option<BlockTransfer<Self::Token>>;
+
+    /// Read fields from a live outgoing transfer without copying the sidecar.
+    fn with_tx_body_transfer<R>(
+        &self,
+        id: SlotId,
+        read: impl FnOnce(&BlockTransfer<Self::Token>) -> R,
+    ) -> Option<R> {
+        self.tx_body_transfer(id).as_ref().map(read)
+    }
+
+    /// Current occupied incoming body count when available without `&mut self`.
+    fn rx_body_occupied_count(&self) -> Option<usize> {
+        None
+    }
+
+    /// Current occupied outgoing body count when available without `&mut self`.
+    fn tx_body_occupied_count(&self) -> Option<usize> {
+        None
+    }
+
+    /// Disjointly borrow an occupied TX body slice and an occupied TX datagram
+    /// buffer so callers can encode a block directly without a 1024-byte stack copy.
+    fn with_tx_body_slice_and_tx_buf<R>(
+        &mut self,
+        _body: SlotId,
+        _range: core::ops::Range<usize>,
+        _tx: SlotId,
+        _f: impl FnOnce(&[u8], &mut [u8]) -> R,
+    ) -> Option<R>
+    where
+        Self: DatagramSlots,
+    {
+        None
+    }
 
     /// Write the sidecar into an already-occupied outgoing body slot.
     fn set_tx_body_transfer(

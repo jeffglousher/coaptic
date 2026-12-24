@@ -551,7 +551,9 @@ fn occupied_block1_body_refuses_another_upload_then_accepts_reuse() {
     // waits in its relay. The third upload reuses the original relay and slot.
     let schedule = [
         (0, None, 1, [0, 0, 0]),
-        (1, Some(Code::REQUEST_ENTITY_INCOMPLETE), 1, [0, 0, 0]),
+        // RFC 7959 §2.5. The second upload starts in order, but there
+        // is no slot to retain its body. No smaller block can free one.
+        (1, Some(Code::REQUEST_ENTITY_TOO_LARGE), 1, [0, 0, 0]),
         (0, Some(Code::CONTENT), 0, [1, 0, 0]),
         (2, None, 1, [1, 0, 0]),
         (2, Some(Code::CONTENT), 0, [1, 0, 1]),
@@ -643,6 +645,12 @@ fn occupied_block1_body_refuses_another_upload_then_accepts_reuse() {
 
                 let (len, from) = relay.recv(&mut wire).await.unwrap();
                 assert_eq!(from, server_endpoint);
+                if !protected && operation == 1 {
+                    let refusal = coaptic::message::decode(&wire[..len]).unwrap();
+                    assert_eq!(refusal.code(), Code::REQUEST_ENTITY_TOO_LARGE);
+                    assert!(refusal.block1().is_none());
+                    assert!(refusal.size1().is_none());
+                }
                 relay.send(client_endpoint, &wire[..len]).await.unwrap();
                 client
                     .wait_async(now, &mut TestTimer(now), pending())
@@ -661,6 +669,7 @@ fn occupied_block1_body_refuses_another_upload_then_accepts_reuse() {
                     Some(code) => {
                         let response = client.take_response(call).unwrap().unwrap();
                         assert_eq!(response.code(), code);
+                        assert_eq!(response.token(), Some(call.token()));
                         if code == Code::CONTENT {
                             assert_eq!(response.payload(), b"stored");
                         }

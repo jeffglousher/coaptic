@@ -937,7 +937,7 @@ fn fragmented_observation(protected: bool, deferred: bool) {
                                     Response::deferred()
                                 }
                             } else {
-                                fragmented_selected(request)
+                                panic!("a continuation must read the retained Observe snapshot")
                             }
                         })
                         .unwrap();
@@ -975,7 +975,7 @@ fn fragmented_observation(protected: bool, deferred: bool) {
             }
             assert!(
                 client.transport().len != 0,
-                "fragmented follow-up stopped at round {round}, protected={protected}"
+                "fragmented follow-up stopped at round {round}, protected={protected}, deferred={deferred}, completed={completed}"
             );
         }
         panic!("fragmented selected observation did not complete");

@@ -66,35 +66,73 @@ impl Capacities {
         }
     }
 
-    /// Whether all four body fields are present.
+    /// Configure only the incoming (RX) body pool dimensions.
     #[must_use]
-    pub const fn has_body_pools(&self) -> bool {
-        self.body_dims().is_some()
+    pub const fn with_rx_bodies(self, slots: usize, bytes: usize) -> Self {
+        Self {
+            rx_body_slots: Some(slots),
+            rx_body_bytes: Some(bytes),
+            ..self
+        }
     }
 
-    /// Body slot/byte counts when all four fields are present.
+    /// Configure only the outgoing (TX) body pool dimensions.
     #[must_use]
-    pub(crate) const fn body_dims(self) -> Option<(usize, usize, usize, usize)> {
-        match (
-            self.rx_body_slots,
-            self.rx_body_bytes,
-            self.tx_body_slots,
-            self.tx_body_bytes,
-        ) {
-            (Some(rx_slots), Some(rx_bytes), Some(tx_slots), Some(tx_bytes)) => {
-                Some((rx_slots, rx_bytes, tx_slots, tx_bytes))
-            }
+    pub const fn with_tx_bodies(self, slots: usize, bytes: usize) -> Self {
+        Self {
+            tx_body_slots: Some(slots),
+            tx_body_bytes: Some(bytes),
+            ..self
+        }
+    }
+
+    /// Omit the incoming (RX) body pool (for example on a Block2 GET server).
+    #[must_use]
+    pub const fn without_rx_bodies(self) -> Self {
+        Self {
+            rx_body_slots: None,
+            rx_body_bytes: None,
+            ..self
+        }
+    }
+
+    /// Omit the outgoing (TX) body pool (for example on a Block1 upload server or Block2 client).
+    #[must_use]
+    pub const fn without_tx_bodies(self) -> Self {
+        Self {
+            tx_body_slots: None,
+            tx_body_bytes: None,
+            ..self
+        }
+    }
+
+    /// Incoming body `(slots, bytes)` when enabled.
+    #[must_use]
+    pub(crate) const fn rx_body_dims(self) -> Option<(usize, usize)> {
+        match (self.rx_body_slots, self.rx_body_bytes) {
+            (Some(slots), Some(bytes)) => Some((slots, bytes)),
             _ => None,
         }
     }
 
+    /// Outgoing body `(slots, bytes)` when enabled.
+    #[must_use]
+    pub(crate) const fn tx_body_dims(self) -> Option<(usize, usize)> {
+        match (self.tx_body_slots, self.tx_body_bytes) {
+            (Some(slots), Some(bytes)) => Some((slots, bytes)),
+            _ => None,
+        }
+    }
+
+    /// Whether at least one body pool direction is enabled.
+    #[must_use]
+    pub const fn has_body_pools(&self) -> bool {
+        self.rx_body_dims().is_some() || self.tx_body_dims().is_some()
+    }
+
     pub(crate) const fn body_fields_consistent(&self) -> bool {
-        let any = self.rx_body_slots.is_some()
-            || self.rx_body_bytes.is_some()
-            || self.tx_body_slots.is_some()
-            || self.tx_body_bytes.is_some();
-        let all = self.has_body_pools();
-        all || !any
+        (self.rx_body_slots.is_some() == self.rx_body_bytes.is_some())
+            && (self.tx_body_slots.is_some() == self.tx_body_bytes.is_some())
     }
 
     pub(crate) fn validate_for_build(&self, block_wise: bool) -> Result<(), BuildError> {
@@ -102,14 +140,19 @@ impl Capacities {
             return Err(BuildError::IncompleteBodyCapacities);
         }
         if block_wise {
-            let Some((rx_slots, rx_bytes, tx_slots, tx_bytes)) = self.body_dims() else {
+            if !self.has_body_pools() {
                 return Err(BuildError::MissingBodyPools);
-            };
-            if rx_slots == 0 || rx_bytes == 0 || tx_slots == 0 || tx_bytes == 0 {
-                return Err(BuildError::ZeroBodyCapacity);
             }
-            if !bytes_ok(rx_bytes) || !bytes_ok(tx_bytes) {
-                return Err(BuildError::BodyBytesNotMultipleOf1024);
+            for (slots, bytes) in [self.rx_body_dims(), self.tx_body_dims()]
+                .into_iter()
+                .flatten()
+            {
+                if slots == 0 || bytes == 0 {
+                    return Err(BuildError::ZeroBodyCapacity);
+                }
+                if !bytes_ok(bytes) {
+                    return Err(BuildError::BodyBytesNotMultipleOf1024);
+                }
             }
         } else if self.has_body_pools() {
             return Err(BuildError::UnexpectedBodyPools);

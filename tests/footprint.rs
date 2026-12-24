@@ -263,9 +263,33 @@ fn observe_and_download_security_bindings_remain_bounded() {
 fn deferred_headers_are_reserved_only_by_explicit_slot_selection() {
     type Ordinary = App<profiles::Default, ()>;
     type Deferred = App<profiles::Default, (), DEFAULT_ROUTES, false, Memory<profiles::Default>, 1>;
+    type OrdinaryBw = App<
+        profiles::Default,
+        (),
+        DEFAULT_ROUTES,
+        true,
+        coaptic::app::AppStore<profiles::Default, true>,
+    >;
+    type DeferredBw = App<
+        profiles::Default,
+        (),
+        DEFAULT_ROUTES,
+        true,
+        coaptic::app::AppStore<profiles::Default, true>,
+        1,
+    >;
     let added = size_of::<Deferred>() - size_of::<Ordinary>();
-    assert!(added >= 2 * coaptic::app::RESPONSE_OPTION_BYTES);
-    assert!(added < 2048, "one bounded deferred row adds {added} bytes");
+    assert!(added >= coaptic::app::RESPONSE_OPTION_BYTES);
+    assert!(
+        added < 1024,
+        "one datagram deferred row adds {added} bytes (no blockwise snapshot)"
+    );
+    let added_bw = size_of::<DeferredBw>() - size_of::<OrdinaryBw>();
+    assert!(added_bw >= 2 * coaptic::app::RESPONSE_OPTION_BYTES);
+    assert!(
+        added_bw < 2048,
+        "one blockwise deferred row adds {added_bw} bytes"
+    );
 }
 
 #[test]

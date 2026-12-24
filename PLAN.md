@@ -1,8 +1,8 @@
 # Project plan
 
-Updated 2026-12-11 UTC. Full-time adoption depends on CPU load and predictable
-timing first, equivalent blockwise memory requirements second, and stability
-over sustained use. Track implementation and comparison work in
+Updated 2026-12-24 UTC. Full-time adoption depends on predictable timing under
+changing load, followed by CPU per verified completion, equivalent blockwise
+memory and sustained stability. Track implementation and comparison work in
 [#650](https://github.com/jeffglousher/coaptic/issues/650) and remaining device
 qualification in [#130](https://github.com/jeffglousher/coaptic/issues/130).
 
@@ -21,6 +21,33 @@ work, tail latency, jitter, missed deadlines and refusals. Match block size,
 retained bodies, concurrent exchanges, security and replay capacity before
 comparing memory. Exercise reconnect and resource reuse over a sustained run.
 Publish losses, measurement uncertainty and unsupported cells alongside wins.
+
+## Independent validation
+
+The [correctness worklist](architecture/requirements/INDEPENDENT-VALIDATION.md)
+tracks the remaining gates. The current integration starts from #875 and
+includes discovery filtering, bounded Message ID reuse, upload refusal and
+recovery, Observe continuation identity, Q-Block negotiation and option
+handling. It also includes separate RX/TX body capacities, static response
+backing and storage reuse in App and OSCORE. The transport boundary is
+unchanged.
+
+The current batch addresses ordinary NON GET Q-Block2 continuations. A
+fresh-token Continue can resume a unique retained response with one TX
+slot. A repair uses its own token. Cross-token matching requires a complete
+selection and retained reply metadata. If they exceed the fixed bounds,
+the original token can still use the handler and body identity check.
+Acknowledging a new window extends an
+ordinary stream's inactivity deadline. Deferred replies keep their configured
+deadline. The local controls cover one and two owners, ambiguity, static and
+borrowed bodies, deferred completion, option retention, OSCORE, repair,
+repeated requests, expiry and slot reuse.
+
+Next, verify both network directions and the original one-slot failure on
+the integrated revision. Keep unresolved peer and adapter cases visible.
+Qualification and comparative leadership remain open. After correctness,
+measure changing-load timing and jitter before CPU, memory and sustained
+stability under [#650](https://github.com/jeffglousher/coaptic/issues/650).
 
 ## Evidence from earlier goals
 

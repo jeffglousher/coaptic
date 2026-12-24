@@ -42,13 +42,16 @@ pub mod value;
 mod tests;
 
 pub use builder::OptionsBuilder;
-#[cfg(feature = "oscore")]
-pub(crate) use decode::decode_options_payload;
+pub(crate) use decode::MessageLayout;
 pub use decode::{ParsedMessage, TokenDecodeError, decode, decode_with_token};
+#[cfg(feature = "oscore")]
+pub(crate) use decode::{decode_options_payload, decode_options_payload_counted};
 pub use echo::{Echo, EchoFreshness};
 #[cfg(feature = "oscore")]
 pub(crate) use encode::write_option;
 pub use encode::{Message, encode};
+#[cfg(feature = "oscore")]
+pub(crate) use encode::{header_prefix_len, write_header_prefix};
 pub use hop::HopLimit;
 pub use id::{Ids, TokenSource};
 pub use missing_blocks::{MissingBlocks, MissingBlocksError};

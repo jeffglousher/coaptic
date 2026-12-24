@@ -260,8 +260,9 @@ impl<
     /// Required before bind; see [`RandomSource`]. The library does not call an OS RNG.
     /// Eight-byte Tokens are checked against all active App calls. MID allocation
     /// uses one sequence across local CON/NON requests, responses and Q windows.
-    /// After 65536 allocations, reuse waits at least EXCHANGE_LIFETIME from the
-    /// last allocation and requires pending transmissions to finish.
+    /// After each 8192-MID bucket finishes, reusing that bucket waits at least
+    /// EXCHANGE_LIFETIME from its completion and requires pending transmissions
+    /// in that bucket to finish.
     ///
     /// Keep the App alive for the endpoint's lifetime. Recreating it at the same
     /// local endpoint requires a quiet EXCHANGE_LIFETIME interval or a caller-

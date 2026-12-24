@@ -379,6 +379,122 @@ fn campaign<S: AppStorage<Token = coaptic::message::Token>>(
     });
 }
 #[test]
+fn plain_q_large_selection_keeps_original_token_download() {
+    for (queries, width) in [(25, 1), (3, 200), (2, 242)] {
+        let mut server = fixed();
+        let mut peer = Peer::new(&mut server, false);
+        let owner = Token::new(b"original").unwrap();
+        let field = "q".repeat(width);
+        for (mid, start, count) in [(1u16, 0, 10), (2, 10, 1)] {
+            let q = BlockValue::from_size(start, true, 1024).unwrap().encode();
+            let mut opts = coaptic::message::OptionsBuilder::<32>::new();
+            opts.push(Opt::uri_path("object")).unwrap();
+            for _ in 0..queries {
+                opts.push(Opt::uri_query(&field)).unwrap();
+            }
+            opts.push(Opt::q_block2(&q)).unwrap();
+            let request = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(mid))
+                .with_token(owner)
+                .with_options(opts.as_slice());
+            server.transport_mut().incoming = Some(peer.encode(&request));
+            without_allocating(|| {
+                server
+                    .poll_with(u64::from(mid), |_, _| {
+                        Response::content(&BODY)
+                            .etag(b"v1")
+                            .location_path("retained")
+                    })
+                    .unwrap();
+            });
+            for num in start..start + count {
+                let frame = server
+                    .transport_mut()
+                    .take()
+                    .expect("original token response");
+                let msg = decode(&frame.bytes[..frame.len]).unwrap();
+                assert_eq!(msg.token(), owner);
+                assert_eq!(msg.location_path().next(), Some(Ok("retained")));
+                assert_eq!(msg.q_block2().next().unwrap().unwrap().num(), num);
+            }
+            assert!(server.transport_mut().take().is_none());
+        }
+    }
+}
+
+#[test]
+fn plain_q_continue_keeps_immediate_response_options() {
+    plain_q_followups(false);
+}
+
+#[test]
+fn plain_q_continue_keeps_deferred_snapshot_and_owner() {
+    plain_q_followups(true);
+}
+
+fn plain_q_followups(deferred: bool) {
+    for protected in [false, true] {
+        if protected && !cfg!(feature = "oscore") {
+            continue;
+        }
+        let mut server = fixed();
+        let mut peer = Peer::new(&mut server, protected);
+        let owner = Token::new(b"original").unwrap();
+        let reply = || {
+            Response::content(&BODY)
+                .etag(b"v1")
+                .location_path("part")
+                .location_query("version=1")
+                .echo(coaptic::message::Echo::new(b"challenge").unwrap())
+        };
+        without_allocating(|| {
+            for (mid, start, more, count) in
+                [(1u16, 0, true, 10), (2, 4, false, 1), (3, 10, true, 1)]
+            {
+                let token = if mid == 1 {
+                    owner
+                } else {
+                    Token::new(&mid.to_be_bytes()).unwrap()
+                };
+                let q = BlockValue::from_size(start, more, 1024).unwrap().encode();
+                let opts = [Opt::uri_path("object"), Opt::q_block2(&q)];
+                let request = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(mid))
+                    .with_token(token)
+                    .with_options(&opts);
+                server.transport_mut().incoming = Some(peer.encode(&request));
+                let mut handle = None;
+                server
+                    .poll_with(u64::from(mid), |_, candidate| {
+                        assert_eq!(mid, 1, "retained window must avoid handler re-entry");
+                        if deferred {
+                            handle = candidate;
+                            Response::deferred()
+                        } else {
+                            reply()
+                        }
+                    })
+                    .unwrap();
+                if deferred && mid == 1 {
+                    server.complete(handle.unwrap(), reply(), 1).unwrap();
+                }
+                for num in start..start + count {
+                    let frame = peer.open(server.transport_mut().take().expect("response"));
+                    let msg = decode(&frame.bytes[..frame.len]).unwrap();
+                    assert_eq!(msg.token(), if more { owner } else { token });
+                    assert!(msg.observe().is_none());
+                    assert_eq!(msg.echo(), Some(b"challenge".as_slice()));
+                    assert_eq!(msg.location_path().next(), Some(Ok("part")));
+                    assert_eq!(msg.location_query().next(), Some(Ok("version=1")));
+                    assert_eq!(msg.q_block2().next().unwrap().unwrap().num(), num);
+                    let offset = num as usize * 1024;
+                    assert_eq!(msg.payload(), &BODY[offset..offset + 1024]);
+                }
+                assert!(server.transport_mut().take().is_none());
+            }
+        });
+    }
+}
+
+#[test]
 fn deferred_qblock2_single_selection_preserves_full_snapshot() {
     campaign(fixed(), false);
 }
@@ -876,13 +992,126 @@ fn fetch_selection(repeated: bool, initial_repeated: bool) {
 }
 
 #[test]
+fn deferred_qblock2_whole_body_preference_accepts_an_untagged_reply() {
+    let modes: &[bool] = if cfg!(feature = "oscore") {
+        &[false, true]
+    } else {
+        &[false]
+    };
+    let cases = [
+        (Code::GET, Code::CONTENT, &b"small"[..]),
+        (Code::POST, Code::CREATED, &b""[..]),
+    ];
+    for &protected in modes {
+        for (method, code, payload) in cases {
+            let mut server = fixed();
+            let mut peer = Peer::new(&mut server, protected);
+            let selector = BlockValue::new(0, true, 0).unwrap();
+            without_allocating(|| {
+                server.transport_mut().incoming =
+                    Some(peer.custom(1, method, "snapshot", &[selector], false, None, b""));
+                let mut handle = None;
+                server
+                    .poll_with(0, |_, candidate| {
+                        handle = candidate;
+                        Response::deferred()
+                    })
+                    .unwrap();
+                ack(&mut server, 1);
+                assert!(server.transport_mut().take().is_none());
+
+                let handle = handle.unwrap();
+                server
+                    .complete(handle, Response::new(code).payload_borrowed(payload), 1)
+                    .unwrap();
+                let frame = peer.open(server.transport_mut().take().unwrap());
+                let reply = decode(&frame.bytes[..frame.len]).unwrap();
+                assert_eq!(reply.ty(), Type::Confirmable);
+                assert_eq!(reply.token(), Token::new(b"owner").unwrap());
+                assert_eq!(reply.code(), code);
+                assert_eq!(reply.payload(), payload);
+                assert!(reply.q_block2().next().is_none());
+                assert!(reply.size2().is_none());
+                assert!(server.transport_mut().take().is_none());
+                assert!(matches!(
+                    server.complete(handle, Response::new(code), 2),
+                    Err(coaptic::app::Error::DeferredUnknown)
+                ));
+                let first = server.engine_mut().acquire_tx_body().unwrap();
+                let second = server.engine_mut().acquire_tx_body().unwrap();
+                server.engine_mut().release_tx_body(first).unwrap();
+                server.engine_mut().release_tx_body(second).unwrap();
+            });
+        }
+    }
+}
+
+#[test]
+fn deferred_qblock2_whole_body_datagram_size_miss_requires_identity() {
+    type Profile = coaptic::storage::profiles::WithTxDatagram<Buffers, 4, 96>;
+    let mut server = App::with_resources(
+        Resources::<Profile>::new()
+            .routes::<1>()
+            .block_wise::<true>()
+            .deferred::<2>(),
+    )
+    .allow_unprotected()
+    .deterministic_for_tests()
+    .bind(Io::default())
+    .unwrap();
+    let mut peer = Peer {
+        #[cfg(feature = "oscore")]
+        context: None,
+    };
+
+    without_allocating(|| {
+        server.transport_mut().incoming = Some(peer.request(1, 0, true, 3));
+        let mut handle = None;
+        server
+            .poll_with(0, |_, candidate| {
+                handle = candidate;
+                Response::deferred()
+            })
+            .unwrap();
+        let frame = server.transport_mut().take().unwrap();
+        let ack = decode(&frame.bytes[..frame.len]).unwrap();
+        assert_eq!(ack.ty(), Type::Acknowledgement);
+        assert_eq!(ack.code(), Code::EMPTY);
+        assert_eq!(ack.message_id(), MessageId::new(1));
+
+        let handle = handle.unwrap();
+        assert!(matches!(
+            server.complete(handle, Response::content(&BODY[..128]), 1),
+            Err(coaptic::app::Error::Block(
+                coaptic::error::BlockTransferError::MissingIdentity
+            ))
+        ));
+        assert!(server.transport_mut().take().is_none());
+        let first = server.engine_mut().acquire_tx_body().unwrap();
+        let second = server.engine_mut().acquire_tx_body().unwrap();
+        server.engine_mut().release_tx_body(first).unwrap();
+        server.engine_mut().release_tx_body(second).unwrap();
+
+        server
+            .complete(handle, Response::content(b"ready"), 2)
+            .unwrap();
+        let frame = server.transport_mut().take().unwrap();
+        let reply = decode(&frame.bytes[..frame.len]).unwrap();
+        assert_eq!(reply.ty(), Type::Confirmable);
+        assert_eq!(reply.payload(), b"ready");
+        assert!(reply.block2().is_none());
+        assert!(reply.q_block2().next().is_none());
+    });
+}
+
+#[test]
 fn deferred_qblock2_small_snapshot_and_noncontent_codes_preserve_semantics() {
     for protected in [false, cfg!(feature = "oscore")] {
         for code in [Code::CONTENT, Code::VALID, Code::PRECONDITION_FAILED] {
             let mut server = fixed();
             let mut peer = Peer::new(&mut server, protected);
             without_allocating(|| {
-                server.transport_mut().incoming = Some(peer.request(1, 0, true, 6));
+                server.transport_mut().incoming = Some(peer.request(1, 0, false, 6));
                 let mut handle = None;
                 server
                     .poll_with(0, |_, candidate| {

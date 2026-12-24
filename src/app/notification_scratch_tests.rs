@@ -240,7 +240,7 @@ fn response_encoding_oracle<const BYTES: usize>(
     response: &Response<'_, Token>,
     ty: Type,
     block: Option<BlockOpt>,
-    block1: Option<BlockOpt>,
+    block1: Option<UploadReply>,
     occupied: bool,
 ) -> Result<(), Error<Infallible>> {
     type Base = profiles::Constrained;
@@ -465,7 +465,11 @@ fn ordinary_response_cases(contexts: impl Copy + Fn() -> (oscore::Store<4, 1>, o
                 &base,
                 Type::Acknowledgement,
                 None,
-                Some(block),
+                Some(if q_block {
+                    UploadReply::QBlock1(block.value)
+                } else {
+                    UploadReply::Block1(block.value)
+                }),
                 false
             )
             .is_ok()

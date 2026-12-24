@@ -313,15 +313,47 @@ type AppIngress<'a> = dyn FnMut(&[u8], Endpoint) -> bool + 'a;
 type AppDispatch<'a, K> =
     dyn FnMut(Request<'_, K>, Option<DeferredReply>) -> Response<'static, K> + 'a;
 
-struct DeferredRow<K: OwnedToken = crate::message::Token> {
+struct DeferredRow<
+    K: OwnedToken = crate::message::Token,
+    Snap: response::DeferredSnapshotSlot = Option<response::DeferredSnapshot>,
+> {
     handle: DeferredReply,
     meta: SendResponse<'static, K>,
     deadline_ms: u64,
     selection: DeferredSelection,
     q_selectors: DeferredQSelectors,
-    snapshot: Option<(SlotId, client::ReplyHeader)>,
+    snapshot: Snap,
     completed: bool,
     observe: Option<DeferredObserve>,
+}
+
+impl<K: OwnedToken, Snap: response::DeferredSnapshotSlot> DeferredRow<K, Snap> {
+    fn matches_followup(
+        &self,
+        parsed: &ParsedMessage<'_, K>,
+        payload: &[u8],
+        meta: &SendResponse<'_, K>,
+    ) -> bool {
+        let plain = self.q_selectors.plain_stream;
+        if plain && meta.q_request.is_none_or(|r| r.plain_get.is_none()) {
+            return false;
+        }
+        #[cfg(feature = "oscore")]
+        if self.meta.oscore.as_ref().map(|r| r.kid()) != meta.oscore.as_ref().map(|r| r.kid()) {
+            return false;
+        }
+        DeferredSelection::matches_selection(
+            self.selection.bytes.get(..usize::from(self.selection.len)),
+            self.meta.token.as_bytes(),
+            parsed,
+            payload,
+            if plain {
+                DeferredSelection::plain_q_option
+            } else {
+                DeferredSelection::selects
+            },
+        )
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -336,25 +368,29 @@ struct DeferredObserve {
 #[derive(Clone, Copy)]
 struct DeferredQSelectors {
     values: [u32; crate::storage::BlockTransfer::MAX_PAYLOADS as usize],
-    len: usize,
+    len: u8,
+    // Only a complete selection may identify an ordinary stream across tokens.
+    plain_stream: bool,
 }
 impl DeferredQSelectors {
     fn from_request(request: Option<&QBlock2Request<'_>>) -> Option<Self> {
         let mut result = Self {
             values: [0; crate::storage::BlockTransfer::MAX_PAYLOADS as usize],
             len: 0,
+            plain_stream: false,
         };
         for value in request.into_iter().flat_map(QBlock2Request::values) {
-            if result.len == result.values.len() {
+            let idx = usize::from(result.len);
+            if idx == result.values.len() {
                 return None;
             }
-            result.values[result.len] = value.as_uint();
+            result.values[idx] = value.as_uint();
             result.len += 1;
         }
         Some(result)
     }
     fn iter(&self) -> impl Iterator<Item = BlockValue> + '_ {
-        self.values[..self.len]
+        self.values[..usize::from(self.len)]
             .iter()
             .map(|&value| BlockValue::from_uint(value).expect("validated selector"))
     }
@@ -363,7 +399,7 @@ impl DeferredQSelectors {
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct DeferredSelection {
     bytes: [u8; client::RESPONSE_OPTION_BYTES],
-    len: usize,
+    len: u16,
 }
 impl DeferredSelection {
     #[cfg(test)]
@@ -373,39 +409,49 @@ impl DeferredSelection {
     fn stored(self) -> crate::storage::ObserveSelection {
         crate::storage::ObserveSelection {
             bytes: self.bytes,
-            len: self.len as u16,
+            len: self.len,
         }
     }
     fn from_parts(
         parsed: &ParsedMessage<'_, impl OwnedToken>,
         payload: &[u8],
     ) -> Result<Self, EncodeError> {
+        Self::encode_selection(
+            parsed.code(),
+            parsed.token(),
+            parsed.options(),
+            payload,
+            Self::selects,
+        )
+    }
+
+    fn encode_selection(
+        code: Code,
+        token: impl OwnedToken,
+        incoming: crate::message::Options<'_>,
+        payload: &[u8],
+        selects: fn(Code, crate::message::OptionNumber) -> bool,
+    ) -> Result<Self, EncodeError> {
         let mut options = OptionsBuilder::<{ client::RESPONSE_OPTION_COUNT }>::new();
-        for option in parsed
-            .options()
-            .filter(|option| Self::selects(parsed.code(), option.number()))
-        {
+        for option in incoming.filter(|option| selects(code, option.number())) {
             push_opt(&mut options, option)?;
         }
-        let message = Message::new(Type::NonConfirmable, parsed.code(), MessageId::new(0))
-            .with_token(parsed.token())
+        let message = Message::new(Type::NonConfirmable, code, MessageId::new(0))
+            .with_token(token)
             .with_options(options.as_slice())
-            .with_payload(if parsed.code() == Code::FETCH {
-                payload
-            } else {
-                &[]
-            });
+            .with_payload(if code == Code::FETCH { payload } else { &[] });
         let mut selection = Self {
             bytes: [0; client::RESPONSE_OPTION_BYTES],
             len: 0,
         };
-        selection.len = encode(&message, &mut selection.bytes)?;
+        selection.len = encode(&message, &mut selection.bytes)? as u16;
         Ok(selection)
     }
 
     fn selects(code: Code, number: crate::message::OptionNumber) -> bool {
         use crate::message::OptionNumber;
-        (code == Code::FETCH && number == OptionNumber::ETAG)
+        (!number.is_known() && !number.is_no_cache_key())
+            || (code == Code::FETCH && number == OptionNumber::ETAG)
             || matches!(
                 number,
                 OptionNumber::IF_MATCH
@@ -417,14 +463,50 @@ impl DeferredSelection {
             )
     }
 
+    // For a plain GET only the Q-Block2 selector changes between windows.
+    // Keep every other option, including Request-Tag and cache validators.
+    fn plain_q_option(_: Code, number: crate::message::OptionNumber) -> bool {
+        number != crate::message::OptionNumber::Q_BLOCK2
+    }
+
+    // The canonical request occupies the prefix. Use the zeroed remainder
+    // for a length-prefixed reply header only when scalar metadata isn't enough.
+    fn retain_header(&mut self, header: &client::ReplyHeader) -> Result<(), ResponseError> {
+        let bytes = header.encoded();
+        let tail = &mut self.bytes[usize::from(self.len)..];
+        let Some(space) = tail.get_mut(..2 + bytes.len()) else {
+            return Err(ResponseError::DeferredMetadataBounds);
+        };
+        space[..2].copy_from_slice(&(bytes.len() as u16).to_be_bytes());
+        space[2..].copy_from_slice(bytes);
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn matches_parts(&self, parsed: &ParsedMessage<'_, impl OwnedToken>, payload: &[u8]) -> bool {
-        Self::matches_encoded(self.bytes.get(..self.len), parsed, payload)
+        Self::matches_encoded(self.bytes.get(..usize::from(self.len)), parsed, payload)
     }
 
     fn matches_encoded(
         bytes: Option<&[u8]>,
         parsed: &ParsedMessage<'_, impl OwnedToken>,
         payload: &[u8],
+    ) -> bool {
+        Self::matches_selection(
+            bytes,
+            parsed.token().as_bytes(),
+            parsed,
+            payload,
+            Self::selects,
+        )
+    }
+
+    fn matches_selection(
+        bytes: Option<&[u8]>,
+        owner: &[u8],
+        parsed: &ParsedMessage<'_, impl OwnedToken>,
+        payload: &[u8],
+        selects: fn(Code, crate::message::OptionNumber) -> bool,
     ) -> bool {
         let Some(bytes) = bytes else {
             return false;
@@ -440,7 +522,7 @@ impl DeferredSelection {
         // the same encoded length and option count, without rebuilding either
         // bounded scratch array. Incoming MID and type are not identity.
         stored.code() == parsed.code()
-            && stored.token() == parsed.token().as_bytes()
+            && stored.token() == owner
             && stored.payload()
                 == if parsed.code() == Code::FETCH {
                     payload
@@ -449,7 +531,7 @@ impl DeferredSelection {
                 }
             && stored.options().eq(parsed
                 .options()
-                .filter(|option| Self::selects(parsed.code(), option.number())))
+                .filter(|option| selects(parsed.code(), option.number())))
     }
 }
 
@@ -513,36 +595,74 @@ fn deferred_reply_metadata<K: OwnedToken>(
         .map_err(|_| ResponseError::DeferredMetadataBounds)
 }
 
-struct DeferredTable<const DEFERRED: usize, K: OwnedToken = crate::message::Token> {
-    rows: [Option<DeferredRow<K>>; DEFERRED],
+struct DeferredTable<
+    const DEFERRED: usize,
+    K: OwnedToken = crate::message::Token,
+    Snap: response::DeferredSnapshotSlot = Option<response::DeferredSnapshot>,
+> {
+    present: [bool; DEFERRED],
+    rows: [Option<DeferredRow<K, Snap>>; DEFERRED],
     generation: u64,
 }
-impl<const DEFERRED: usize, K: OwnedToken> DeferredTable<DEFERRED, K> {
+impl<const DEFERRED: usize, K: OwnedToken, Snap: response::DeferredSnapshotSlot>
+    DeferredTable<DEFERRED, K, Snap>
+{
     const fn new() -> Self {
         Self {
+            present: [false; DEFERRED],
             rows: [const { None }; DEFERRED],
             generation: 0,
         }
     }
+    #[inline]
+    fn is_empty(&self) -> bool {
+        DEFERRED == 0 || !self.present.iter().any(|&used| used)
+    }
+    fn occupied_count(&self) -> usize {
+        self.present.iter().filter(|&&used| used).count()
+    }
+    fn has_request(&self, peer: Endpoint, mid: MessageId) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        for index in 0..DEFERRED {
+            if self.present[index]
+                && self.rows[index]
+                    .as_ref()
+                    .is_some_and(|row| row.meta.dest == peer && row.meta.mid == mid)
+            {
+                return true;
+            }
+        }
+        false
+    }
     fn expire<S: AppStorage<Token = K>>(&mut self, engine: &mut Engine<S>, now_ms: u64) {
-        for row in &mut self.rows {
-            let Some(value) = row.as_ref() else {
+        if self.is_empty() {
+            return;
+        }
+        for index in 0..DEFERRED {
+            if !self.present[index] {
+                continue;
+            }
+            let Some(value) = self.rows[index].as_ref() else {
                 continue;
             };
             if !value.completed && now_ms < value.deadline_ms {
                 continue;
             }
-            let body = value.snapshot.as_ref().map(|(body, _)| *body);
+            let body = value.snapshot.as_ref().map(|snap| snap.0);
             let owns_observe = value
                 .observe
                 .is_none_or(|observe| observe.attempted.is_none())
                 || deferred_observe_owner(engine, value).is_some();
             let body_live = owns_observe
                 && body.is_some_and(|body| {
-                    engine.tx_body_transfer(body).is_some_and(|transfer| {
-                        transfer.key().token() == value.meta.token
-                            && transfer.key().endpoint() == value.meta.dest
-                    })
+                    engine
+                        .with_tx_body_transfer(body, |transfer| {
+                            transfer.key().token() == value.meta.token
+                                && transfer.key().endpoint() == value.meta.dest
+                        })
+                        .unwrap_or(false)
                 });
             if now_ms >= value.deadline_ms || (value.completed && !body_live) {
                 if value.completed
@@ -557,27 +677,43 @@ impl<const DEFERRED: usize, K: OwnedToken> DeferredTable<DEFERRED, K> {
                 if body_live {
                     let _ = engine.release_tx_body(body.expect("live body"));
                 }
-                *row = None;
+                self.rows[index] = None;
+                self.present[index] = false;
             }
         }
     }
     fn blocks_observe(&self, key: ObserveKey<K>) -> bool {
-        self.rows.iter().flatten().any(|row| {
-            row.observe.is_some() && ObserveKey::new(row.meta.token, row.meta.dest) == key
-        })
+        if self.is_empty() {
+            return false;
+        }
+        for index in 0..DEFERRED {
+            if self.present[index]
+                && self.rows[index].as_ref().is_some_and(|row| {
+                    row.observe.is_some() && ObserveKey::new(row.meta.token, row.meta.dest) == key
+                })
+            {
+                return true;
+            }
+        }
+        false
     }
     fn supersede_observe<S: AppStorage<Token = K>>(
         &mut self,
         engine: &mut Engine<S>,
         key: ObserveKey<K>,
     ) -> Result<(), crate::storage::SlotError> {
-        for row in &mut self.rows {
-            if let Some(value) = row.as_ref()
+        if self.is_empty() {
+            return Ok(());
+        }
+        for index in 0..DEFERRED {
+            if self.present[index]
+                && let Some(value) = self.rows[index].as_ref()
                 && value.observe.is_some()
                 && ObserveKey::new(value.meta.token, value.meta.dest) == key
             {
                 retire_deferred_observe(engine, value)?;
-                *row = None;
+                self.rows[index] = None;
+                self.present[index] = false;
             }
         }
         Ok(())
@@ -589,8 +725,12 @@ impl<const DEFERRED: usize, K: OwnedToken> DeferredTable<DEFERRED, K> {
         endpoint: Endpoint,
         now_ms: u64,
     ) -> Result<(), SlotError> {
-        for row in &mut self.rows {
-            if let Some(value) = row.as_ref()
+        if self.is_empty() {
+            return Ok(());
+        }
+        for index in 0..DEFERRED {
+            if self.present[index]
+                && let Some(value) = self.rows[index].as_ref()
                 && value.meta.dest == endpoint
                 && value.observe.is_some_and(|observe| {
                     observe
@@ -600,7 +740,8 @@ impl<const DEFERRED: usize, K: OwnedToken> DeferredTable<DEFERRED, K> {
                 && deferred_observe_owner(engine, value).is_some()
             {
                 retire_deferred_observe(engine, value)?;
-                *row = None;
+                self.rows[index] = None;
+                self.present[index] = false;
             }
         }
         Ok(())
@@ -610,7 +751,7 @@ impl<const DEFERRED: usize, K: OwnedToken> DeferredTable<DEFERRED, K> {
         ids: &mut AppIds,
         io: &mut T,
     ) -> Result<Option<(usize, DeferredReply)>, IdentityError> {
-        let Some(index) = self.rows.iter().position(Option::is_none) else {
+        let Some(index) = self.present.iter().position(|&used| !used) else {
             return Ok(None);
         };
         let Some(generation) = self.generation.checked_add(1) else {
@@ -630,13 +771,14 @@ impl<const DEFERRED: usize, K: OwnedToken> DeferredTable<DEFERRED, K> {
         observe: Option<DeferredObserve>,
     ) {
         let (index, handle) = candidate;
+        self.present[index] = true;
         self.rows[index] = Some(DeferredRow {
             handle,
             meta,
             deadline_ms,
             selection,
             q_selectors,
-            snapshot: None,
+            snapshot: Snap::EMPTY,
             completed: false,
             observe,
         });
@@ -645,9 +787,9 @@ impl<const DEFERRED: usize, K: OwnedToken> DeferredTable<DEFERRED, K> {
 
 // Deferred authority is matched to its attempted relation, not a reused slot.
 // Raw Engine replacement remains the advanced caller's ownership boundary.
-fn deferred_observe_owner<S: AppStorage>(
+fn deferred_observe_owner<S: AppStorage, Snap: response::DeferredSnapshotSlot>(
     engine: &Engine<S>,
-    row: &DeferredRow<S::Token>,
+    row: &DeferredRow<S::Token, Snap>,
 ) -> Option<ObserveInterest<S::Token>> {
     let observe = row.observe?;
     let (seq, format) = observe.attempted?;
@@ -666,9 +808,9 @@ fn deferred_observe_owner<S: AppStorage>(
     }
     Some(interest)
 }
-fn retire_deferred_observe<S: AppStorage>(
+fn retire_deferred_observe<S: AppStorage, Snap: response::DeferredSnapshotSlot>(
     engine: &mut Engine<S>,
-    row: &DeferredRow<S::Token>,
+    row: &DeferredRow<S::Token, Snap>,
 ) -> Result<(), crate::storage::SlotError> {
     let Some(interest) = deferred_observe_owner(engine, row) else {
         // A prepared large response can fail before a relation is installed,
@@ -677,7 +819,7 @@ fn retire_deferred_observe<S: AppStorage>(
         if row
             .observe
             .is_some_and(|observe| observe.attempted.is_none())
-            && let Some((body, _)) = row.snapshot
+            && let Some(response::DeferredSnapshot(body, _)) = row.snapshot.get()
         {
             engine.release_tx_body(body)?;
         }
@@ -701,13 +843,18 @@ fn retire_deferred_observe<S: AppStorage>(
 
 #[allow(clippy::too_many_arguments)]
 #[coaptic_io::dual_io(complete_deferred_observe_io_async, bound(crate::app::async_server::ProtocolIo), calls(complete_deferred_q_observe => complete_deferred_q_observe_async, completion_time => async_server::completion_time_async, send_may_have_reached_peer => async_server::send_may_have_reached_peer_async, finish_send => finish_send_async))]
-fn complete_deferred_observe<S: AppStorage, T: DatagramIo, const REQUESTS: usize>(
+fn complete_deferred_observe<
+    S: AppStorage,
+    T: DatagramIo,
+    Snap: response::DeferredSnapshotSlot,
+    const REQUESTS: usize,
+>(
     engine: &mut Engine<S>,
     io: &mut T,
     ids: &mut AppIds,
     oscore: &mut oscore::Field<REQUESTS, S::Token>,
     now_ms: u64,
-    row: &mut DeferredRow<S::Token>,
+    row: &mut DeferredRow<S::Token, Snap>,
     response: &Response<'_, S::Token>,
 ) -> Result<(), Error<T::Error>> {
     if row.meta.no_response.suppresses(response.code()) {
@@ -759,7 +906,7 @@ fn complete_deferred_observe<S: AppStorage, T: DatagramIo, const REQUESTS: usize
     } else {
         Type::NonConfirmable
     };
-    let tx = prepare_deferred_observe::<S, T, REQUESTS>(
+    let tx = prepare_deferred_observe::<S, T, Snap, REQUESTS>(
         engine, oscore, row, &response, ty, mid, now_ms,
     )?;
     let mut installed = None;
@@ -806,7 +953,7 @@ fn complete_deferred_observe<S: AppStorage, T: DatagramIo, const REQUESTS: usize
             return Err(Error::Saturated);
         }
     }
-    if let Some(body) = body.filter(|body| row.snapshot.is_none_or(|(current, _)| current != *body))
+    if let Some(body) = body.filter(|body| row.snapshot.as_ref().is_none_or(|snap| snap.0 != *body))
         && let Err(error) = engine.release_tx_body(body)
     {
         if let Some((id, interest)) = installed {
@@ -859,13 +1006,18 @@ fn complete_deferred_observe<S: AppStorage, T: DatagramIo, const REQUESTS: usize
 
 #[allow(clippy::too_many_arguments)]
 #[coaptic_io::dual_io(complete_deferred_q_observe_async, bound(crate::app::async_server::ProtocolIo), calls(send_may_have_reached_peer => async_server::send_may_have_reached_peer_async, issue_deferred_q => issue_deferred_q_async, issue_q_window => issue_q_window_async, completion_time => async_server::completion_time_async))]
-fn complete_deferred_q_observe<S: AppStorage, T: DatagramIo, const REQUESTS: usize>(
+fn complete_deferred_q_observe<
+    S: AppStorage,
+    T: DatagramIo,
+    Snap: response::DeferredSnapshotSlot,
+    const REQUESTS: usize,
+>(
     engine: &mut Engine<S>,
     io: &mut T,
     ids: &mut AppIds,
     oscore: &mut oscore::Field<REQUESTS, S::Token>,
     now_ms: u64,
-    row: &mut DeferredRow<S::Token>,
+    row: &mut DeferredRow<S::Token, Snap>,
     response: &Response<'_, S::Token>,
 ) -> Result<(), Error<T::Error>> {
     let observed = row.observe.expect("Observe completion");
@@ -900,7 +1052,7 @@ fn complete_deferred_q_observe<S: AppStorage, T: DatagramIo, const REQUESTS: usi
     let mid = ids.next_for(engine, io, now_ms)?;
     // Stage and size-check before committing the relation. The actual sender
     // encodes again so each protected datagram consumes its own fresh nonce.
-    let tx = prepare_deferred_observe::<S, T, REQUESTS>(
+    let tx = prepare_deferred_observe::<S, T, Snap, REQUESTS>(
         engine,
         oscore,
         row,
@@ -910,7 +1062,7 @@ fn complete_deferred_q_observe<S: AppStorage, T: DatagramIo, const REQUESTS: usi
         now_ms,
     )?;
     engine.release_tx(tx)?;
-    let body = row.snapshot.expect("Q snapshot staged").0;
+    let body = row.snapshot.get().expect("Q snapshot staged").0;
     if let Some(old) = previous_body.filter(|old| *old != body) {
         engine.release_tx_body(old)?;
     }
@@ -988,7 +1140,7 @@ fn complete_deferred_q_observe<S: AppStorage, T: DatagramIo, const REQUESTS: usi
             response.max_age_secs().unwrap_or(DEFAULT_MAX_AGE_SECS),
             None,
         );
-        row.snapshot = None;
+        row.snapshot.set(None);
     } else if let Err(error) = &result
         && send_may_have_reached_peer(io, error)
     {
@@ -1009,11 +1161,12 @@ fn complete_deferred_q_observe<S: AppStorage, T: DatagramIo, const REQUESTS: usi
 fn prepare_deferred_observe<
     S: AppStorage,
     T: crate::storage::DatagramTransport,
+    Snap: response::DeferredSnapshotSlot,
     const REQUESTS: usize,
 >(
     engine: &mut Engine<S>,
     oscore: &mut oscore::Field<REQUESTS, S::Token>,
-    row: &mut DeferredRow<S::Token>,
+    row: &mut DeferredRow<S::Token, Snap>,
     response: &Response<'_, S::Token>,
     ty: Type,
     mid: MessageId,
@@ -1025,22 +1178,20 @@ fn prepare_deferred_observe<
         .q_block2
         .filter(|_| response.observe_seq().is_some() && response.code() != Code::VALID)
     {
-        let existing = row.snapshot.map(|(body, _)| body);
-        let body = if let Some((body, retained)) = row.snapshot {
+        let existing = row.snapshot.as_ref().map(|snap| snap.0);
+        let body = if let Some(response::DeferredSnapshot(body, retained)) = row.snapshot.as_ref() {
             if !retained.same_header(&metadata)
-                || !retained_body_matches(engine, body, response.payload())
+                || !retained_body_matches(engine, *body, response.payload())
             {
                 return Err(Error::Block(BlockTransferError::IdentityMismatch));
             }
-            body
+            *body
         } else {
             let key = response_block_key(row.meta.token, row.meta.dest, response)?;
             response
                 .etag_bytes()
                 .ok_or(Error::Block(BlockTransferError::MissingIdentity))?;
-            engine
-                .start_q_block2(key, response.payload(), q.szx())
-                .map_err(Error::Block)?
+            start_response_q_block2(engine, key, response, q.szx()).map_err(Error::Block)?
         };
         let mut transfer = engine.tx_body_transfer(body).expect("Q body staged");
         transfer.remember_notification(response.code(), response.format(), response.max_age_secs());
@@ -1066,15 +1217,16 @@ fn prepare_deferred_observe<
             engine, probe_meta, response, ty, mid, body, oscore,
         );
         if encoded.is_ok() {
-            row.snapshot = Some((body, metadata));
+            row.snapshot
+                .set(Some(response::DeferredSnapshot(body, metadata)));
         } else if existing.is_none() {
             let _ = engine.release_tx_body(body);
         }
         return encoded;
     }
-    if let Some((body, retained)) = row.snapshot {
+    if let Some(response::DeferredSnapshot(body, retained)) = row.snapshot.as_ref() {
         if !retained.same_header(&metadata)
-            || !retained_body_matches(engine, body, response.payload())
+            || !retained_body_matches(engine, *body, response.payload())
         {
             return Err(Error::Block(BlockTransferError::IdentityMismatch));
         }
@@ -1123,7 +1275,7 @@ fn prepare_deferred_observe<
             }
         }
     }
-    let existing = row.snapshot.map(|(body, _)| body);
+    let existing = row.snapshot.as_ref().map(|snap| snap.0);
     let body = match existing {
         Some(body) => body,
         None => {
@@ -1131,9 +1283,7 @@ fn prepare_deferred_observe<
                 .etag_bytes()
                 .ok_or(Error::Block(BlockTransferError::MissingIdentity))?;
             let key = response_block_key(row.meta.token, row.meta.dest, response)?;
-            engine
-                .start_block2(key, response.payload(), 6)
-                .map_err(Error::Block)?
+            start_response_block2(engine, key, response, 6).map_err(Error::Block)?
         }
     };
     let outcome = (|| {
@@ -1152,10 +1302,9 @@ fn prepare_deferred_observe<
         unreachable!("finite SZX search returns at zero")
     })();
     if outcome.is_ok() {
-        row.snapshot = Some((
-            body,
-            row.snapshot.map_or(metadata, |(_, retained)| retained),
-        ));
+        let retained = row.snapshot.get().map_or(metadata, |snap| snap.1);
+        row.snapshot
+            .set(Some(response::DeferredSnapshot(body, retained)));
     } else if existing.is_none() {
         let _ = engine.release_tx_body(body);
     }
@@ -1210,7 +1359,7 @@ pub struct App<
     oscore_checkpoint: oscore::CheckpointState,
     /// Reusable dispatch scratch; shares collected-body storage when blockwise.
     assembled: AssembledField<P, BLOCK_WISE, S>,
-    deferred: DeferredTable<DEFERRED, S::Token>,
+    deferred: DeferredTable<DEFERRED, S::Token, <P as AppAssembled<BLOCK_WISE>>::DeferredSnap>,
 }
 
 /// Builder: [`App::profile`] → [`block_wise`](Self::block_wise) →
@@ -1403,7 +1552,7 @@ impl<
     fn has_protocol_state(&mut self) -> bool {
         if self.inbox.has_protocol_state()
             || self.lives.has_protocol_state()
-            || self.deferred.rows.iter().any(Option::is_some)
+            || !self.deferred.is_empty()
             || self.dedup_closed.is_some()
             || oscore::has_live_requests(&self.oscore)
         {
@@ -1487,58 +1636,94 @@ impl<
             }
         };
         let capacities = self.engine.capacities();
-        for index in 0..capacities.tx_datagram_slots {
-            if let Some(due) = self
-                .engine
-                .pending_con(SlotId::from_index(index))
-                .and_then(|pending| pending.rto().next_timeout_ms())
-            {
-                consider(due);
+        if self.engine.has_pending_cons() {
+            for index in 0..capacities.tx_datagram_slots {
+                if let Some(due) = self
+                    .engine
+                    .pending_con(SlotId::from_index(index))
+                    .and_then(|pending| pending.rto().next_timeout_ms())
+                {
+                    consider(due);
+                }
             }
         }
-        for index in 0..capacities.observe_entries {
-            let Some((hold, life)) = self
-                .engine
-                .with_observe_interest(SlotId::from_index(index), |row| {
-                    (row.notify_hold(), row.lifetime())
-                })
-            else {
-                continue;
-            };
-            if after.is_some()
-                && let Some(crate::storage::ObserveNotifyHold::Non { until_ms, .. }) = hold
-            {
-                consider(until_ms);
-            }
-            if let Some(lifetime) = life {
-                consider(lifetime.due_ms());
-            }
-        }
-        for index in 0..capacities.rx_body_slots.unwrap_or(0) {
-            if let Some(transfer) = self.engine.rx_body_transfer(SlotId::from_index(index))
-                && transfer.q_holes().is_some()
-            {
-                consider(
-                    transfer
-                        .q_receive()
-                        .map_or(0, |wait| wait.next_timeout_ms()),
-                );
+        if self.engine.observe_occupied_hint() != Some(0) {
+            let mut remaining = self.engine.observe_occupied_hint().unwrap_or(usize::MAX);
+            for index in 0..capacities.observe_entries {
+                let Some((hold, life)) = self
+                    .engine
+                    .with_observe_interest(SlotId::from_index(index), |row| {
+                        (row.notify_hold(), row.lifetime())
+                    })
+                else {
+                    continue;
+                };
+                if after.is_some()
+                    && let Some(crate::storage::ObserveNotifyHold::Non { until_ms, .. }) = hold
+                {
+                    consider(until_ms);
+                }
+                if let Some(lifetime) = life {
+                    consider(lifetime.due_ms());
+                }
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
             }
         }
-        for index in 0..capacities.tx_body_slots.unwrap_or(0) {
-            if let Some(deadline) = self
-                .engine
-                .tx_body_transfer(SlotId::from_index(index))
-                .and_then(|t| t.terminal_deadline())
-            {
-                consider(deadline);
+        if self.engine.rx_body_occupied_hint() != Some(0) {
+            let mut remaining = self.engine.rx_body_occupied_hint().unwrap_or(usize::MAX);
+            for index in 0..capacities.rx_body_slots.unwrap_or(0) {
+                if let Some(q_due) =
+                    self.engine
+                        .with_rx_body_transfer(SlotId::from_index(index), |transfer| {
+                            transfer.q_holes().map(|_| {
+                                transfer
+                                    .q_receive()
+                                    .map_or(0, |wait| wait.next_timeout_ms())
+                            })
+                        })
+                {
+                    if let Some(due) = q_due {
+                        consider(due);
+                    }
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
             }
         }
-        for index in 0..capacities.dedup_entries {
-            if let Some(entry) = self.engine.dedup_entry_ref(SlotId::from_index(index))
-                && entry.due_ms() != 0
-            {
-                consider(entry.due_ms());
+        if self.engine.tx_body_occupied_hint() != Some(0) {
+            let mut remaining = self.engine.tx_body_occupied_hint().unwrap_or(usize::MAX);
+            for index in 0..capacities.tx_body_slots.unwrap_or(0) {
+                if let Some(deadline) = self
+                    .engine
+                    .with_tx_body_transfer(SlotId::from_index(index), |t| t.terminal_deadline())
+                {
+                    if let Some(deadline) = deadline {
+                        consider(deadline);
+                    }
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        if self.engine.dedup_occupied_hint() != Some(0) {
+            let mut remaining = self.engine.dedup_occupied_hint().unwrap_or(usize::MAX);
+            for index in 0..capacities.dedup_entries {
+                if let Some(entry) = self.engine.dedup_entry_ref(SlotId::from_index(index)) {
+                    if entry.due_ms() != 0 {
+                        consider(entry.due_ms());
+                    }
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
             }
         }
         if let Some(closed) = self.dedup_closed
@@ -1546,8 +1731,10 @@ impl<
         {
             consider(closed.due_ms);
         }
-        for row in self.deferred.rows.iter().flatten() {
-            consider(row.deadline_ms);
+        if !self.deferred.is_empty() {
+            for row in self.deferred.rows.iter().flatten() {
+                consider(row.deadline_ms);
+            }
         }
         next
     }
@@ -1807,9 +1994,16 @@ impl<
             .as_mut()
             .expect("matched association")
             .revoked = true;
-        for row in &mut self.deferred.rows {
-            if row.as_ref().is_some_and(|row| row.meta.dest == peer) {
-                *row = None;
+        if !self.deferred.is_empty() {
+            for index in 0..DEFERRED {
+                if self.deferred.present[index]
+                    && self.deferred.rows[index]
+                        .as_ref()
+                        .is_some_and(|row| row.meta.dest == peer)
+                {
+                    self.deferred.rows[index] = None;
+                    self.deferred.present[index] = false;
+                }
             }
         }
         if self
@@ -2013,7 +2207,7 @@ impl<
             },
             completed_replies: completed,
             deferred: PoolUsage {
-                occupied: self.deferred.rows.iter().flatten().count(),
+                occupied: self.deferred.occupied_count(),
                 capacity: DEFERRED,
             },
             security,
@@ -2592,39 +2786,47 @@ where
 
 #[allow(clippy::too_many_arguments)]
 #[coaptic_io::dual_io(complete_engine_async, bound(crate::app::async_server::ProtocolIo), calls(complete_deferred_observe => complete_deferred_observe_async, complete_deferred_q => complete_deferred_q_async, send_separate => send_separate_async))]
-fn complete_engine<S: AppStorage, T: DatagramIo, const DEFERRED: usize, const REQUESTS: usize>(
+fn complete_engine<
+    S: AppStorage,
+    T: DatagramIo,
+    Snap: response::DeferredSnapshotSlot,
+    const DEFERRED: usize,
+    const REQUESTS: usize,
+>(
     engine: &mut Engine<S>,
     io: &mut T,
     ids: &mut AppIds,
     oscore: &mut oscore::Field<REQUESTS, S::Token>,
-    deferred: &mut DeferredTable<DEFERRED, S::Token>,
+    deferred: &mut DeferredTable<DEFERRED, S::Token, Snap>,
     dedup_closed: &mut Option<DedupClosed>,
     handle: DeferredReply,
     response: Response<'_, S::Token>,
     now_ms: u64,
 ) -> Result<(), Error<T::Error>> {
     deferred.expire(engine, now_ms);
-    let slot = deferred
-        .rows
-        .iter_mut()
-        .find(|row| {
+    let slot_index = if deferred.is_empty() {
+        None
+    } else {
+        deferred.rows.iter().position(|row| {
             row.as_ref().is_some_and(|row| {
                 row.handle == handle && !row.completed && now_ms < row.deadline_ms
             })
         })
-        .ok_or(Error::DeferredUnknown)?;
+    }
+    .ok_or(Error::DeferredUnknown)?;
     response.validate().map_err(Error::Response)?;
     if response.is_deferred() {
         return Err(Error::DeferredUnknown);
     }
     let response = response.with_fresh_piv();
-    let row = slot.as_mut().expect("matched row");
+    let row = deferred.rows[slot_index].as_mut().expect("matched row");
     if row.observe.is_some() {
         complete_deferred_observe(engine, io, ids, oscore, now_ms, row, &response)?;
         if row.snapshot.is_some() {
             row.completed = true;
         } else {
-            *slot = None;
+            deferred.rows[slot_index] = None;
+            deferred.present[slot_index] = false;
         }
         return Ok(());
     }
@@ -2637,18 +2839,33 @@ fn complete_engine<S: AppStorage, T: DatagramIo, const DEFERRED: usize, const RE
         // its old bytes into a different completed deferred response.
         return Err(Error::Block(BlockTransferError::IdentityMismatch));
     }
-    let metadata = deferred_reply_metadata(&response, row.meta, now_ms).map_err(Error::Response)?;
+    // Deferred admission copies the selectors out of the borrowed request.
+    let needs_q_transfer = row.meta.needs_q_transfer(&response) || row.q_selectors.len > 1;
+    let may_send_body = response.code().is_success() && response.code() != Code::VALID;
+    let tx_limit = engine
+        .capacities()
+        .tx_datagram_bytes
+        .min(S::TX_DATAGRAM_BYTES);
+    let may_retain_body = row.meta.q_block2.is_some()
+        || row.meta.block2.is_some()
+        || response.has_locations()
+        || row.meta.token.len() > 8
+        || (may_send_body && response.payload().len().saturating_add(160) >= tx_limit);
+    let mut metadata = if may_retain_body {
+        Some(deferred_reply_metadata(&response, row.meta, now_ms).map_err(Error::Response)?)
+    } else {
+        None
+    };
     if row.meta.q_block2.is_some()
-        && row
-            .snapshot
-            .is_some_and(|(_, retained)| !retained.same_header(&metadata))
+        && row.snapshot.as_ref().is_some_and(|snap| {
+            !snap
+                .1
+                .same_header(metadata.as_ref().expect("Q deferred metadata"))
+        })
     {
         return Err(Error::Block(BlockTransferError::IdentityMismatch));
     }
-    let outcome = if row.meta.q_block2.is_some()
-        && response.code().is_success()
-        && response.code() != Code::VALID
-    {
+    let outcome = if may_send_body && needs_q_transfer {
         complete_deferred_q(
             engine,
             io,
@@ -2658,7 +2875,7 @@ fn complete_engine<S: AppStorage, T: DatagramIo, const DEFERRED: usize, const RE
             &response,
             &row.q_selectors,
             &mut row.snapshot,
-            metadata,
+            metadata.expect("Q deferred metadata"),
             oscore,
             dedup_closed,
         )
@@ -2669,7 +2886,8 @@ fn complete_engine<S: AppStorage, T: DatagramIo, const DEFERRED: usize, const RE
             ids,
             now_ms,
             SendResponse {
-                q_block2: None,
+                // Keep the Q preference if the datagram encode needs blocks.
+                q_block2: row.meta.q_block2.filter(|_| may_send_body),
                 q_request: None,
                 ..row.meta
             },
@@ -2681,18 +2899,26 @@ fn complete_engine<S: AppStorage, T: DatagramIo, const DEFERRED: usize, const RE
     };
     let body = response_body_for(engine, BlockKey::new(row.meta.token, row.meta.dest));
     if let Some(body) = body {
-        let retained = if row.meta.q_block2.is_some() {
-            row.snapshot.map_or(metadata, |(_, retained)| retained)
-        } else {
-            metadata
+        let computed = match metadata.take() {
+            Some(m) => m,
+            None => {
+                deferred_reply_metadata(&response, row.meta, now_ms).map_err(Error::Response)?
+            }
         };
-        row.snapshot = Some((body, retained));
+        let retained = if row.meta.q_block2.is_some() {
+            row.snapshot.get().map_or(computed, |snap| snap.1)
+        } else {
+            computed
+        };
+        row.snapshot
+            .set(Some(response::DeferredSnapshot(body, retained)));
     }
     outcome?;
     if body.is_some() {
         row.completed = true;
     } else {
-        *slot = None;
+        deferred.rows[slot_index] = None;
+        deferred.present[slot_index] = false;
     }
     Ok(())
 }
@@ -2702,6 +2928,7 @@ fn complete_engine<S: AppStorage, T: DatagramIo, const DEFERRED: usize, const RE
 fn poll_engine<
     Mem,
     T,
+    Snap: response::DeferredSnapshotSlot,
     const N: usize,
     const DEFERRED: usize,
     const CALLS: usize,
@@ -2720,7 +2947,7 @@ fn poll_engine<
     echo_policy: Option<EchoPolicy>,
     dedup_closed: &mut Option<DedupClosed>,
     full_responses: bool,
-    deferred: &mut DeferredTable<DEFERRED, Mem::Token>,
+    deferred: &mut DeferredTable<DEFERRED, Mem::Token, Snap>,
     deferred_lifetime_ms: u64,
     mut dispatch: Option<&mut AppDispatch<'_, Mem::Token>>,
     now_ms: u64,
@@ -2737,20 +2964,21 @@ where
     // Q-Block recovery. Return the receive error after progressing work.
     // Local deadlines must progress even if receiving the next packet fails.
     deferred.expire(engine, now_ms);
-    if engine
-        .storage_mut()
-        .tx_body()
-        .is_some_and(|pool| pool.occupied_count() != 0)
-    {
+    if engine.tx_body_occupied_hint() != Some(0) {
+        let mut remaining = engine.tx_body_occupied_hint().unwrap_or(usize::MAX);
         for index in 0..engine.capacities().tx_body_slots.unwrap_or(0) {
             let id = SlotId::from_index(index);
-            if engine
-                .tx_body_transfer(id)
-                .and_then(|t| t.terminal_deadline())
-                .is_some_and(|due| now_ms >= due)
-            {
-                // Advanced caller pins defer reclamation until their release.
-                let _ = engine.release_tx_body(id);
+            if let Some(expired) = engine.with_tx_body_transfer(id, |t| {
+                t.terminal_deadline().is_some_and(|due| now_ms >= due)
+            }) {
+                if expired {
+                    // Advanced caller pins defer reclamation until their release.
+                    let _ = engine.release_tx_body(id);
+                }
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
             }
         }
     }
@@ -2908,7 +3136,7 @@ fn finish_retransmit<S: AppStorage, const C: usize, const R: usize>(
     failure: CallFailure,
 ) -> Result<(), SlotError> {
     client::fail_pending_client(engine, inbox, lives, oscore, pending, failure);
-    if let Some(interest) = engine.reject_observe_notify(pending.message_id(), pending.endpoint()) {
+    if let Some(interest) = engine.give_up_observe_con(pending.message_id(), pending.endpoint()) {
         release_observe_response_body(engine, interest);
     }
     let observe = control_q_observe(engine, pending.endpoint(), pending.message_id(), false);
@@ -2924,27 +3152,36 @@ fn control_q_observe<S: Storage + BodySlots>(
     mid: MessageId,
     acknowledged: bool,
 ) -> Result<(), SlotError> {
+    if engine.tx_body_occupied_hint() == Some(0) {
+        return Ok(());
+    }
+    let mut remaining = engine.tx_body_occupied_hint().unwrap_or(usize::MAX);
     for index in 0..engine.capacities().tx_body_slots.unwrap_or(0) {
         let id = SlotId::from_index(index);
-        let Some(mut transfer) = engine.tx_body_transfer(id) else {
+        let Some(matched) = engine.with_tx_body_transfer(id, |transfer| {
+            transfer.endpoint() == peer && transfer.q_observe_pending_mid() == Some(mid)
+        }) else {
             continue;
         };
-        if transfer.endpoint() != peer || transfer.q_observe_pending_mid() != Some(mid) {
-            continue;
-        }
-        if !acknowledged {
-            engine.release_tx_body(id)?;
-            continue;
-        }
-        transfer.set_q_observe_pending_mid(None);
-        if !transfer.is_complete() {
-            let next = transfer.num() + 1;
-            if next.is_multiple_of(u32::from(crate::storage::BlockTransfer::MAX_PAYLOADS)) {
-                // Every earlier packet in the set was separately confirmed.
-                let _ = transfer.ack_q_window(next);
+        if matched {
+            if !acknowledged {
+                engine.release_tx_body(id)?;
+            } else if let Some(mut transfer) = engine.tx_body_transfer(id) {
+                transfer.set_q_observe_pending_mid(None);
+                if !transfer.is_complete() {
+                    let next = transfer.num() + 1;
+                    if next.is_multiple_of(u32::from(crate::storage::BlockTransfer::MAX_PAYLOADS)) {
+                        // Every earlier packet in the set was separately confirmed.
+                        let _ = transfer.ack_q_window(next);
+                    }
+                }
+                engine.storage_mut().set_tx_body_transfer(id, transfer)?;
             }
         }
-        engine.storage_mut().set_tx_body_transfer(id, transfer)?;
+        remaining -= 1;
+        if remaining == 0 {
+            break;
+        }
     }
     Ok(())
 }
@@ -2964,15 +3201,21 @@ where
 {
     for index in tx_body_slots_to_scan(engine) {
         let id = SlotId::from_index(index);
+        let eligible = engine
+            .with_tx_body_transfer(id, |transfer| {
+                transfer.q_observe_confirmable()
+                    && transfer.q_observe_pending_mid().is_none()
+                    && !transfer.is_complete()
+                    && oscore::route_allowed(oscore, transfer.endpoint())
+            })
+            .unwrap_or(false);
+        if !eligible {
+            continue;
+        }
         let Some(transfer) = engine.tx_body_transfer(id) else {
             continue;
         };
-        if !transfer.q_observe_confirmable()
-            || transfer.q_observe_pending_mid().is_some()
-            || transfer.is_complete()
-            || !oscore::route_allowed(oscore, transfer.endpoint())
-            || observe_endpoint_held(engine, transfer.endpoint(), now_ms)
-        {
+        if observe_endpoint_held(engine, transfer.endpoint(), now_ms) {
             continue;
         }
         let Some((code, format, age)) = transfer.notification_metadata() else {
@@ -3034,7 +3277,7 @@ enum InboundBody {
     None,
     Continue,
     QWait(Option<BlockValue>),
-    Refused(Code),
+    Refused(Code, Option<u32>),
     Complete(SlotId),
 }
 
@@ -3065,9 +3308,19 @@ where
     #[cfg(not(feature = "oscore"))]
     let _ = oscore_request;
     if let Some(block) = options.block1 {
-        let progress = crate::storage::RxBlockOpt::Block1
-            .incoming_with_options(parsed, peer, block, options.size1, options.request_tag)
-            .and_then(|incoming| engine.apply_incoming(incoming, parsed.payload()));
+        let incoming = crate::storage::RxBlockOpt::Block1.incoming_with_options(
+            parsed,
+            peer,
+            block,
+            options.size1,
+            options.request_tag,
+        );
+        // An oversized request binding exhausts option storage before the
+        // body reaches its slot. A smaller body cannot make it fit.
+        if matches!(incoming, Err(BlockTransferError::Overflow)) {
+            return InboundBody::Refused(Code::REQUEST_ENTITY_TOO_LARGE, None);
+        }
+        let progress = incoming.and_then(|block| engine.apply_incoming(block, parsed.payload()));
         return match progress {
             Ok(progress) if progress.complete() => InboundBody::Complete(progress.id()),
             Ok(_) => InboundBody::Continue,
@@ -3076,21 +3329,40 @@ where
                 InboundBody::Continue
             }
             Err(BlockTransferError::MissingBlock) => InboundBody::None,
-            Err(BlockTransferError::NoBodyPools) => InboundBody::Refused(Code::BAD_OPTION),
-            Err(BlockTransferError::Overflow) => {
-                InboundBody::Refused(Code::REQUEST_ENTITY_TOO_LARGE)
+            Err(BlockTransferError::NoBodyPools) => InboundBody::Refused(Code::BAD_OPTION, None),
+            // RFC 7252 §5.9.2.9. Only a fixed byte limit gives the sender
+            // a useful maximum. A competing transfer can fill any slot.
+            Err(BlockTransferError::Overflow) => InboundBody::Refused(
+                Code::REQUEST_ENTITY_TOO_LARGE,
+                engine
+                    .capacities()
+                    .rx_body_bytes
+                    .and_then(|n| u32::try_from(n).ok()),
+            ),
+            // RFC 7959 §2.9.3 permits 4.13 when atomic storage is unavailable.
+            Err(BlockTransferError::Saturated) => {
+                InboundBody::Refused(Code::REQUEST_ENTITY_TOO_LARGE, None)
             }
-            Err(_) => InboundBody::Refused(Code::REQUEST_ENTITY_INCOMPLETE),
+            Err(_) => InboundBody::Refused(Code::REQUEST_ENTITY_INCOMPLETE, None),
         };
     }
     if let Some(block) = options.q_block1 {
         let block = match block {
             Ok(block) => block,
-            Err(_) => return InboundBody::Refused(Code::REQUEST_ENTITY_INCOMPLETE),
+            Err(_) => return InboundBody::Refused(Code::REQUEST_ENTITY_INCOMPLETE, None),
         };
-        let progress = crate::storage::RxBlockOpt::QBlock1
-            .incoming_with_options(parsed, peer, block, options.size1, options.request_tag)
-            .and_then(|incoming| engine.apply_incoming(incoming, parsed.payload()));
+        let incoming = crate::storage::RxBlockOpt::QBlock1.incoming_with_options(
+            parsed,
+            peer,
+            block,
+            options.size1,
+            options.request_tag,
+        );
+        if matches!(incoming, Err(BlockTransferError::Overflow)) {
+            return InboundBody::Refused(Code::REQUEST_ENTITY_TOO_LARGE, None);
+        }
+        let progress =
+            incoming.and_then(|incoming| engine.apply_incoming(incoming, parsed.payload()));
         return match progress {
             Ok(progress) if progress.complete() => {
                 let _ = engine.note_q_receive(progress.id(), now_ms);
@@ -3147,17 +3419,24 @@ where
                         InboundBody::QWait(None)
                     }
                     Err(BlockTransferError::Overflow) => {
-                        InboundBody::Refused(Code::REQUEST_ENTITY_TOO_LARGE)
+                        InboundBody::Refused(Code::REQUEST_ENTITY_TOO_LARGE, None)
                     }
-                    Err(_) => InboundBody::Refused(Code::REQUEST_ENTITY_INCOMPLETE),
+                    Err(_) => InboundBody::Refused(Code::REQUEST_ENTITY_INCOMPLETE, None),
                 }
             }
             Err(BlockTransferError::MissingBlock) => InboundBody::None,
-            Err(BlockTransferError::NoBodyPools) => InboundBody::Refused(Code::BAD_OPTION),
-            Err(BlockTransferError::Overflow) => {
-                InboundBody::Refused(Code::REQUEST_ENTITY_TOO_LARGE)
+            Err(BlockTransferError::NoBodyPools) => InboundBody::Refused(Code::BAD_OPTION, None),
+            Err(BlockTransferError::Overflow) => InboundBody::Refused(
+                Code::REQUEST_ENTITY_TOO_LARGE,
+                engine
+                    .capacities()
+                    .rx_body_bytes
+                    .and_then(|n| u32::try_from(n).ok()),
+            ),
+            Err(BlockTransferError::Saturated) => {
+                InboundBody::Refused(Code::REQUEST_ENTITY_TOO_LARGE, None)
             }
-            Err(_) => InboundBody::Refused(Code::REQUEST_ENTITY_INCOMPLETE),
+            Err(_) => InboundBody::Refused(Code::REQUEST_ENTITY_INCOMPLETE, None),
         };
     }
     InboundBody::None
@@ -3442,10 +3721,11 @@ fn valid_q_selections(parsed: &ParsedMessage<'_, impl OwnedToken>) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-#[coaptic_io::dual_io(dispatch_rx_io_async, bound(crate::app::async_server::ProtocolIo), calls(send_token_capacity_refusal => send_token_capacity_refusal_async, oscore::send_token_capacity_refusal => oscore::send_token_capacity_refusal_async, admission::send_refusal => admission::send_refusal_async, issue_q_observe_followup => issue_q_observe_followup_async, send_separate => send_separate_async, send_response => send_response_async, issue_classic => issue_classic_async, issue_deferred_q => issue_deferred_q_async, replay_con_request => replay_con_request_async, oscore_inbound_error => oscore_inbound_error_async, send_empty_ack => send_empty_ack_async, send_empty_rst => send_empty_rst_async, send_empty => send_empty_async, client::complete_client => client::complete_client_async, client::continue_qblock1_ack => client::continue_qblock1_ack_async))]
+#[coaptic_io::dual_io(dispatch_rx_io_async, bound(crate::app::async_server::ProtocolIo), calls(send_token_capacity_refusal => send_token_capacity_refusal_async, oscore::send_token_capacity_refusal => oscore::send_token_capacity_refusal_async, admission::send_refusal => admission::send_refusal_async, issue_q_followup => issue_q_followup_async, send_separate => send_separate_async, send_response => send_response_async, issue_classic => issue_classic_async, issue_deferred_q => issue_deferred_q_async, replay_con_request => replay_con_request_async, oscore_inbound_error => oscore_inbound_error_async, send_empty_ack => send_empty_ack_async, send_empty_rst => send_empty_rst_async, send_empty => send_empty_async, client::complete_client => client::complete_client_async, client::continue_qblock1_ack => client::continue_qblock1_ack_async))]
 fn dispatch_rx<
     Mem,
     T,
+    Snap: response::DeferredSnapshotSlot,
     const N: usize,
     const DEFERRED: usize,
     const CALLS: usize,
@@ -3464,7 +3744,7 @@ fn dispatch_rx<
     echo_policy: Option<EchoPolicy>,
     dedup_closed: &mut Option<DedupClosed>,
     full_responses: bool,
-    deferred: &mut DeferredTable<DEFERRED, Mem::Token>,
+    deferred: &mut DeferredTable<DEFERRED, Mem::Token, Snap>,
     deferred_lifetime_ms: u64,
     dispatch: Option<&mut AppDispatch<'_, Mem::Token>>,
     now_ms: u64,
@@ -3479,26 +3759,126 @@ where
         return Ok(());
     };
 
-    let mut scratch = scratch.packet();
-    let n = match copy_rx(engine, rx, scratch.as_mut()) {
-        Ok(n) => n,
-        Err(e) => {
-            let _ = engine.release_rx(rx);
-            return Err(e);
+    enum Ingress<K: OwnedToken> {
+        AccessError(SlotError),
+        Malformed,
+        TooLarge,
+        TokenCapacity,
+        EmptyControl {
+            is_ack: bool,
+            mid: MessageId,
+        },
+        RouteReject,
+        Packet {
+            peer: Endpoint,
+            layout: crate::message::MessageLayout<K>,
+            n: usize,
+            ty: Type,
+            code: Code,
+            mid: MessageId,
+            token: K,
+            is_empty: bool,
+            has_oscore: bool,
+            outer_mixed_block: bool,
+        },
+    }
+
+    let ingress = match engine.access_rx(rx) {
+        Err(e) => Ingress::AccessError(e),
+        Ok(access) => {
+            let bytes = access.as_bytes();
+            let n = bytes.len();
+            if n > Mem::RX_DATAGRAM_BYTES {
+                Ingress::TooLarge
+            } else {
+                match crate::message::extended::decode(bytes) {
+                    Err(_) => Ingress::Malformed,
+                    Ok(request) => match request.retain_token::<Mem::Token>() {
+                        Err(_) => Ingress::TokenCapacity,
+                        Ok(parsed) => {
+                            if parsed.is_empty_ack_or_rst() {
+                                Ingress::EmptyControl {
+                                    is_ack: parsed.is_empty_ack(),
+                                    mid: parsed.message_id(),
+                                }
+                            } else {
+                                #[cfg(feature = "oscore")]
+                                let routed_peer = if parsed.is_empty() {
+                                    Some(peer)
+                                } else {
+                                    oscore.inbound_route(peer, &parsed).ok()
+                                };
+                                #[cfg(not(feature = "oscore"))]
+                                let routed_peer = Some(peer);
+                                match routed_peer {
+                                    Some(routed_peer) => {
+                                        let mut outer_options = parsed.options();
+                                        let has_oscore = outer_options
+                                            .by_ref()
+                                            .take_while(|option| {
+                                                option.number()
+                                                    <= crate::message::OptionNumber::OSCORE
+                                            })
+                                            .any(|option| {
+                                                option.number()
+                                                    == crate::message::OptionNumber::OSCORE
+                                            });
+                                        let outer_mixed_block =
+                                            has_oscore && mixes_block_and_qblock(outer_options);
+                                        Ingress::Packet {
+                                            peer: routed_peer,
+                                            layout: parsed.layout(n),
+                                            n,
+                                            ty: parsed.ty(),
+                                            code: parsed.code(),
+                                            mid: parsed.message_id(),
+                                            token: parsed.token(),
+                                            is_empty: parsed.is_empty(),
+                                            has_oscore,
+                                            outer_mixed_block,
+                                        }
+                                    }
+                                    None => Ingress::RouteReject,
+                                }
+                            }
+                        }
+                    },
+                }
+            }
         }
     };
 
-    let request = match crate::message::extended::decode(&scratch.as_ref()[..n]) {
-        Ok(packet) => packet,
-        Err(_) => {
+    let (peer, layout, n, ty, code, mid, token, has_oscore, outer_mixed_block) = match ingress {
+        Ingress::AccessError(e) => {
+            let _ = engine.release_rx(rx);
+            return Err(e.into());
+        }
+        Ingress::TooLarge => {
+            let _ = engine.release_rx(rx);
+            return Err(Error::Message(SlotMessageError::Slot(
+                SlotError::LengthExceedsSlot,
+            )));
+        }
+        Ingress::Malformed => {
             Metrics::inc(&mut engine.metrics_mut().rx_error);
             let _ = engine.release_rx(rx);
             return Ok(());
         }
-    };
-    let parsed = match request.retain_token::<Mem::Token>() {
-        Ok(parsed) => parsed,
-        Err(_) => {
+        Ingress::RouteReject => {
+            let _ = engine.release_rx(rx);
+            return Ok(());
+        }
+        Ingress::TokenCapacity => {
+            let mut scratch = scratch.packet();
+            let n = match copy_rx(engine, rx, scratch.as_mut()) {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = engine.release_rx(rx);
+                    return Err(e);
+                }
+            };
+            let request = crate::message::extended::decode(&scratch.as_ref()[..n])
+                .expect("validated RX packet");
             // The validated view still borrows the entire original token.
             let protected = request
                 .options()
@@ -3533,110 +3913,109 @@ where
             let _ = engine.release_rx(rx);
             return outcome;
         }
-    };
-
-    if parsed.is_empty_ack_or_rst() {
-        let Some((peer, exchange)) =
-            control_route(engine, deferred, peer, parsed.message_id(), now_ms)
-        else {
-            let _ = engine.release_rx(rx);
-            return Ok(());
-        };
-        engine.set_rx_endpoint(rx, peer)?;
-        if parsed.is_empty_rst() {
-            if let Err(error) =
-                deferred.reject_observe_attempt(engine, parsed.message_id(), peer, now_ms)
-            {
-                let _ = engine.release_rx(rx);
-                return Err(error.into());
-            }
-            client::complete_client_rst(engine, inbox, lives, oscore, parsed.message_id(), peer);
-        }
-        if let Some(tx) = engine.match_empty_ack_rst(&parsed, peer) {
-            let _ = engine.release_tx(tx);
-            if let Err(error) =
-                control_q_observe(engine, peer, parsed.message_id(), parsed.is_empty_ack())
-            {
-                let _ = engine.release_rx(rx);
-                return Err(error.into());
-            }
-            if parsed.is_empty_ack()
-                && let Some(entry) = exchange.and_then(|slot| engine.exchange_entry(slot))
-                && let Err(error) = client::continue_qblock1_ack(
-                    engine,
-                    io,
-                    inbox,
-                    lives,
-                    ids,
-                    oscore,
-                    now_ms,
-                    &Call::new(entry.token(), peer),
-                )
-            {
-                let _ = engine.release_rx(rx);
-                return Err(error);
-            }
-        }
-        if parsed.is_empty_ack() {
-            let _ = engine.ack_observe_con(parsed.message_id(), peer);
-        } else {
-            // Delayed RST: retire the exact current packet before detaching its
-            // relation. A pinned packet refuses with both owners intact.
-            if let Some(interest) = engine.superseded_observe_notify(parsed.message_id(), peer)
-                && let Some(mid) = interest.notify_hold().and_then(|hold| hold.con_mid())
-                && let Some(tx) = engine.lookup_owned_con(mid, peer)
-                && let Err(error) = engine.release_tx(tx)
-            {
-                let _ = engine.release_rx(rx);
-                return Err(error.into());
-            }
-            // RST identifies a server notification by MID and endpoint. Its
-            // request reference belongs to the removed server interest;
-            // outgoing client bindings may independently use the same Token.
-            if let Some(interest) = engine.reject_observe_notify(parsed.message_id(), peer) {
-                release_observe_response_body(engine, interest);
-            }
-        }
-        let _ = engine.release_rx(rx);
-        return Ok(());
-    }
-
-    #[cfg(feature = "oscore")]
-    let peer = if parsed.is_empty() {
-        peer
-    } else {
-        match oscore.inbound_route(peer, &parsed) {
-            Ok(route) => route,
-            Err(_) => {
+        Ingress::EmptyControl { is_ack, mid } => {
+            let Some((peer, exchange, pending_tx)) =
+                control_route(engine, deferred, peer, mid, now_ms)
+            else {
                 let _ = engine.release_rx(rx);
                 return Ok(());
+            };
+            engine.set_rx_endpoint(rx, peer)?;
+            if !is_ack {
+                if let Err(error) = deferred.reject_observe_attempt(engine, mid, peer, now_ms) {
+                    let _ = engine.release_rx(rx);
+                    return Err(error.into());
+                }
+                client::complete_client_rst(engine, inbox, lives, oscore, mid, peer);
             }
+            if let Some(tx) = engine.match_empty_control(is_ack, mid, peer, pending_tx) {
+                let _ = engine.release_tx(tx);
+                if let Err(error) = control_q_observe(engine, peer, mid, is_ack) {
+                    let _ = engine.release_rx(rx);
+                    return Err(error.into());
+                }
+                if is_ack
+                    && let Some(entry) = exchange.and_then(|slot| engine.exchange_entry(slot))
+                    && let Err(error) = client::continue_qblock1_ack(
+                        engine,
+                        io,
+                        inbox,
+                        lives,
+                        ids,
+                        oscore,
+                        now_ms,
+                        &Call::new(entry.token(), peer),
+                    )
+                {
+                    let _ = engine.release_rx(rx);
+                    return Err(error);
+                }
+            }
+            if is_ack {
+                let _ = engine.ack_observe_con(mid, peer);
+            } else {
+                // Delayed RST: retire the exact current packet before detaching its
+                // relation. A pinned packet refuses with both owners intact.
+                if let Some(interest) = engine.superseded_observe_notify(mid, peer)
+                    && let Some(hold_mid) = interest.notify_hold().and_then(|hold| hold.con_mid())
+                    && let Some(tx) = engine.lookup_owned_con(hold_mid, peer)
+                    && let Err(error) = engine.release_tx(tx)
+                {
+                    let _ = engine.release_rx(rx);
+                    return Err(error.into());
+                }
+                // RST identifies a server notification by MID and endpoint. Its
+                // request reference belongs to the removed server interest;
+                // outgoing client bindings may independently use the same Token.
+                if let Some(interest) = engine.reject_observe_notify(mid, peer) {
+                    release_observe_response_body(engine, interest);
+                }
+            }
+            let _ = engine.release_rx(rx);
+            return Ok(());
+        }
+        Ingress::Packet {
+            peer,
+            layout,
+            n,
+            ty,
+            code,
+            mid,
+            token,
+            is_empty,
+            has_oscore,
+            outer_mixed_block,
+        } => {
+            engine.set_rx_endpoint(rx, peer)?;
+            if is_empty {
+                let outcome = if ty == Type::Confirmable {
+                    send_empty_rst(engine, io, peer, mid)
+                } else {
+                    Ok(())
+                };
+                let _ = engine.release_rx(rx);
+                return outcome;
+            }
+            (
+                peer,
+                layout,
+                n,
+                ty,
+                code,
+                mid,
+                token,
+                has_oscore,
+                outer_mixed_block,
+            )
         }
     };
-    engine.set_rx_endpoint(rx, peer)?;
-
-    if parsed.is_empty() {
-        let outcome = if parsed.ty() == Type::Confirmable {
-            send_empty_rst(engine, io, peer, parsed.message_id())
-        } else {
-            Ok(())
-        };
-        let _ = engine.release_rx(rx);
-        return outcome;
-    }
 
     // Keep accepted pending work independent of expiring ACK-cache rows.
     // Check the authenticated request's retained outer identity before OSCORE
     // replay rejection; duplicates never invoke application work again.
-    if parsed.code().is_request()
-        && deferred
-            .rows
-            .iter()
-            .flatten()
-            .any(|row| row.meta.dest == peer && row.meta.mid == parsed.message_id())
-    {
-        let outcome = if parsed.ty() == Type::Confirmable {
-            send_empty_ack(engine, io, peer, parsed.message_id())
+    if code.is_request() && deferred.has_request(peer, mid) {
+        let outcome = if ty == Type::Confirmable {
+            send_empty_ack(engine, io, peer, mid)
         } else {
             Ok(())
         };
@@ -3647,10 +4026,8 @@ where
     // Dedup keys the *outer* Message ID + peer. OSCORE CON retransmit
     // must replay the cached protected ACK before unprotect, or the
     // replay window consumes the Partial IV and the client never ACKs.
-    if (parsed.code().is_request() || parsed.code().is_response())
-        && parsed.ty() == Type::Confirmable
-    {
-        match replay_con_request(engine, io, peer, &parsed, now_ms, dedup_closed) {
+    if (code.is_request() || code.is_response()) && ty == Type::Confirmable {
+        match replay_con_request(engine, io, peer, mid, code, now_ms, dedup_closed) {
             Replay::Hit(outcome) => {
                 let _ = engine.release_rx(rx);
                 return outcome;
@@ -3662,16 +4039,11 @@ where
     // Match the Outer routing identity before OSCORE consumes a binding or
     // advances recipient replay/notification state. Inner authentication cannot
     // replace the Call's endpoint and piggybacked-ACK matching rules.
-    let mut outer_options = parsed.options();
-    let has_oscore = outer_options
-        .by_ref()
-        .take_while(|option| option.number() <= crate::message::OptionNumber::OSCORE)
-        .any(|option| option.number() == crate::message::OptionNumber::OSCORE);
-    let outer_target = if oscore::is_active(oscore) && has_oscore && !parsed.code().is_request() {
-        let Some(target) = client::response_target(engine, &parsed, peer) else {
+    let outer_target = if oscore::is_active(oscore) && has_oscore && !code.is_request() {
+        let Some(target) = client::response_target_parts(engine, token, ty, code, mid, peer) else {
             // An unmatched separate CON needs a reset so the sender can release NSTART.
-            let outcome = if parsed.ty() == Type::Confirmable {
-                send_empty_rst(engine, io, peer, parsed.message_id())
+            let outcome = if ty == Type::Confirmable {
+                send_empty_rst(engine, io, peer, mid)
             } else {
                 Ok(())
             };
@@ -3685,28 +4057,27 @@ where
 
     // RFC 9177 §4.1: Block and Q-Block on the Outer side are 4.02 before
     // the ciphertext is treated as a body. Inner options are still sealed.
-    if has_oscore && mixes_block_and_qblock(outer_options) {
+    if outer_mixed_block {
         // Plaintext 4.02: the ciphertext is not a request this response can
         // protect, and the outer options are already not one body.
         let outcome = send_empty(
             engine,
             io,
             peer,
-            Message::new(Type::Acknowledgement, Code::BAD_OPTION, parsed.message_id())
-                .with_token(parsed.token()),
+            Message::new(Type::Acknowledgement, Code::BAD_OPTION, mid).with_token(token),
         );
         let _ = engine.release_rx(rx);
         return outcome;
     }
 
+    let mut scratch = scratch.packet();
     // The retained RX packet supplies ciphertext while dispatch scratch is
     // reused for plaintext. No second profile-sized buffer spans a send.
     #[cfg(feature = "oscore")]
     let (parsed, oscore_req, response_state, plaintext) = if has_oscore {
-        let layout = parsed.layout(n);
         let opened = {
             let access = engine.access_rx(rx)?;
-            // RX bytes have not changed since copy_rx and full validation.
+            // RX bytes have not changed since full validation above.
             let outer = layout.bind(access.as_bytes()).expect("retained RX length");
             oscore::inbound(oscore, oscore_checkpoint, peer, &outer, || scratch.as_mut())
         };
@@ -3724,14 +4095,23 @@ where
                 };
                 (inner, Some(request), state, plaintext)
             }
-            Ok(None) => (
-                layout
-                    .bind(&scratch.as_ref()[..n])
-                    .expect("unchanged RX length"),
-                oscore::no_request(),
-                oscore::ResponseState::None,
-                None,
-            ),
+            Ok(None) => {
+                let copied = match copy_rx(engine, rx, scratch.as_mut()) {
+                    Ok(copied) => copied,
+                    Err(e) => {
+                        let _ = engine.release_rx(rx);
+                        return Err(e);
+                    }
+                };
+                (
+                    layout
+                        .bind(&scratch.as_ref()[..copied])
+                        .expect("unchanged RX length"),
+                    oscore::no_request(),
+                    oscore::ResponseState::None,
+                    None,
+                )
+            }
             Err(_) => {
                 // Protected processing failures are silent, including response
                 // authentication and replay failures; never answer ciphertext.
@@ -3740,9 +4120,23 @@ where
             }
         }
     } else {
+        let copied = match copy_rx(engine, rx, scratch.as_mut()) {
+            Ok(copied) => copied,
+            Err(e) => {
+                let _ = engine.release_rx(rx);
+                return Err(e);
+            }
+        };
+        let parsed = layout
+            .bind(&scratch.as_ref()[..copied])
+            .expect("unchanged RX length");
         // Without an OSCORE option inbound only checks the security policy;
         // its lazy output owner is never initialized.
-        let opened = oscore::inbound(oscore, oscore_checkpoint, peer, &parsed, || &mut []);
+        let opened = if oscore::is_active(oscore) {
+            oscore::inbound(oscore, oscore_checkpoint, peer, &parsed, || &mut [])
+        } else {
+            Ok(None)
+        };
         if let Err(error) = oscore_checkpoint.flush(oscore, checkpoint_commit) {
             let _ = engine.release_rx(rx);
             return Err(error);
@@ -3762,6 +4156,17 @@ where
     };
     #[cfg(not(feature = "oscore"))]
     let (parsed, oscore_req, response_state, plaintext) = {
+        let _ = (n, has_oscore);
+        let copied = match copy_rx(engine, rx, scratch.as_mut()) {
+            Ok(copied) => copied,
+            Err(e) => {
+                let _ = engine.release_rx(rx);
+                return Err(e);
+            }
+        };
+        let parsed = layout
+            .bind(&scratch.as_ref()[..copied])
+            .expect("unchanged RX length");
         if let Err(error) = oscore_checkpoint.flush(oscore, checkpoint_commit) {
             let _ = engine.release_rx(rx);
             return Err(error);
@@ -3823,6 +4228,13 @@ where
     }
 
     let (options, uri) = request_options(&parsed, oscore);
+    // RFC 7252 §§4.3 and 5.4.1. Reject an unsupported critical option in
+    // a NON request before selecting a response or dispatching the resource.
+    if parsed.ty() == Type::NonConfirmable && options.unknown_critical.is_some() {
+        let outcome = send_empty_rst(engine, io, peer, parsed.message_id());
+        let _ = engine.release_rx(rx);
+        return outcome;
+    }
     let no_response = options.no_response.unwrap_or(NoResponse::DEFAULT);
     // Origin: Proxy-Uri / Proxy-Scheme MUST 5.05 (RFC 7252 §5.10.2).
     // Before the site so a missing Uri-Path is not 4.04.
@@ -3856,7 +4268,17 @@ where
     // Known-stack critical check and OSCORE-without-context run here,
     // before Site::dispatch. `knowledge/rfcs/rfc7252.txt` §5.4.1;
     // `knowledge/rfcs/rfc8613.txt` §8.2 (option 9 with no context).
-    if options.bad_option {
+    // Q-Block1 and Q-Block2 are a pair (RFC 9177 §4.1). Check configured
+    // support before a side effect, independently of current pool occupancy.
+    let unsupported_q = (options.q_block1.is_some() || options.q_block2.is_some()) && {
+        let caps = engine.capacities();
+        caps.tx_body_slots.unwrap_or(0) == 0 || caps.rx_body_slots.unwrap_or(0) == 0
+    };
+    if unsupported_q && parsed.ty() == Type::NonConfirmable {
+        let _ = engine.release_rx(rx);
+        return Ok(());
+    }
+    if options.bad_option || unsupported_q {
         let meta = SendResponse {
             dest: peer,
             ty: parsed.ty(),
@@ -3887,14 +4309,16 @@ where
     let q_request = options.q_block2.map(|first| QBlock2Request {
         first,
         additional: options.additional_q,
+        plain_get: (parsed.code() == Code::GET
+            && parsed.payload().is_empty()
+            && options.observe.is_none()
+            && options.block1.is_none()
+            && options.q_block1.is_none())
+        .then_some(parsed.options()),
     });
     let block2 = options.block2;
     let q_block2 = options.q_block2;
-    let block1 = options.block1.map(|value| BlockOpt {
-        value,
-        q_block: false,
-        size2: None,
-    });
+    let block1 = options.block1;
     let meta = SendResponse {
         dest: peer,
         ty: parsed.ty(),
@@ -3904,7 +4328,7 @@ where
         block2,
         q_block2,
         q_request: q_request.as_ref(),
-        block1,
+        block1: block1.map(UploadReply::Block1),
         oscore: oscore_req,
         request: parsed.code(),
     };
@@ -3924,7 +4348,9 @@ where
             io,
             ids,
             SendResponse {
-                block1: block1.filter(|block| !block.value.is_bert()),
+                block1: block1
+                    .filter(|block| !block.is_bert())
+                    .map(UploadReply::Block1),
                 block2: None,
                 q_block2: None,
                 q_request: None,
@@ -4026,11 +4452,7 @@ where
                         block2: None,
                         q_block2: None,
                         q_request: None,
-                        block1: Some(BlockOpt {
-                            value,
-                            q_block: true,
-                            size2: None,
-                        }),
+                        block1: Some(UploadReply::QBlock1(value)),
                         ..meta
                     },
                     &Response::new(Code::CONTINUE),
@@ -4057,10 +4479,17 @@ where
             let _ = engine.release_rx(rx);
             return outcome;
         }
-        InboundBody::Refused(code) => {
+        InboundBody::Refused(code, limit) => {
             // Apply errors (gap, SZX mismatch, overflow, …).
             // Classic Overlap / AlreadyComplete replay 2.31 above.
             // Window holes use `send_qblock_recover` → `Response::missing_blocks`.
+            // Rejecting storage is final. Echoing Block1 with M=1 would
+            // signal continued collection (RFC 7959 §2.3). No smaller SZX
+            // can supply a missing slot or enlarge a retained body.
+            let mut meta = meta;
+            if code == Code::REQUEST_ENTITY_TOO_LARGE {
+                meta.block1 = limit.map(UploadReply::Size1);
+            }
             let outcome = send_response(
                 engine,
                 io,
@@ -4122,22 +4551,66 @@ where
         }
     }
 
+    // RFC 7959 §3.4 and RFC 9177 §§4.4–4.5. A later GET has its own token. Only an
+    // exact, unique representation at this peer may supply its bytes.
+    let snapshot = if (meta.block2.is_some_and(|block| block.num() > 0)
+        || meta.q_block2.is_some_and(|block| block.num() > 0))
+        && options.observe.is_none()
+        && matches!(parsed.code(), Code::GET | Code::FETCH)
+        && (parsed.code() == Code::FETCH || parsed.payload().is_empty())
+    {
+        retained_snapshot(engine, deferred, &parsed, assembled, &meta)
+    } else {
+        RetainedSnapshot::NotSelected
+    };
+    let selected_snapshot = match snapshot {
+        RetainedSnapshot::Selected(id) => Some(id),
+        RetainedSnapshot::NotSelected => None,
+        RetainedSnapshot::Ambiguous => {
+            // The continuation cannot identify which representation to read.
+            // Leave both snapshots in place and do not dispatch a new handler.
+            let outcome = send_response(
+                engine,
+                io,
+                ids,
+                SendResponse {
+                    block2: None,
+                    q_block2: None,
+                    q_request: None,
+                    ..meta
+                },
+                &Response::bad_request(),
+                now_ms,
+                oscore,
+                dedup_closed,
+            );
+            if let InboundBody::Complete(id) = assembled {
+                let _ = engine.release_rx_body(id);
+            }
+            let _ = engine.release_rx(rx);
+            return outcome;
+        }
+    };
     // A terminal notification has no observer row, but its body still owns the
     // exact selection and response metadata until the last requested block.
     if (meta.block2.is_some() || meta.q_block2.is_some())
         && options.observe.is_none()
-        && let Some((body, transfer)) =
-            response_transfer_for(engine, BlockKey::new(meta.token, peer))
+        && let Some((body, transfer)) = selected_snapshot
+            .and_then(|id| engine.tx_body_transfer(id).map(|transfer| (id, transfer)))
+            .or_else(|| response_transfer_for(engine, BlockKey::new(meta.token, peer)))
         && let (Some(expected), Some((code, format, age))) = (
             transfer.observe_selection(),
             transfer.notification_metadata(),
         )
     {
-        let matches = DeferredSelection::matches_encoded(
-            expected.bytes.get(..usize::from(expected.len)),
-            &parsed,
-            assembled.payload(engine, parsed.payload()),
-        );
+        let matches = selected_snapshot == Some(body)
+            || snapshot_matches(
+                &transfer,
+                expected.bytes.get(..usize::from(expected.len)),
+                &parsed,
+                assembled.payload(engine, parsed.payload()),
+                &meta,
+            );
         let outcome = if !matches {
             send_response(
                 engine,
@@ -4162,6 +4635,11 @@ where
                 Some(tag) => response.etag(tag),
                 None => response,
             };
+            let response = if transfer.plain_q_snapshot() {
+                restore_plain_q_options(&expected, response)
+            } else {
+                response
+            };
             let ty = if meta.ty == Type::Confirmable {
                 Type::Acknowledgement
             } else {
@@ -4172,8 +4650,8 @@ where
             } else {
                 ids.next_for(engine, io, now_ms)?
             };
-            if meta.q_block2.is_some() && transfer.q_observe_sequence().is_some() {
-                issue_q_observe_followup(
+            if meta.q_block2.is_some() && transfer.role() == BlockRole::OutgoingQBlock2 {
+                issue_q_followup(
                     engine,
                     io,
                     ids,
@@ -4206,7 +4684,17 @@ where
                 current.q_observe_last_mid() != transfer.q_observe_last_mid()
             })
         {
-            record_q_observe_sent(engine, BlockKey::new(meta.token, peer), now_ms);
+            record_q_observe_sent(
+                engine,
+                BlockKey::new(
+                    engine
+                        .tx_body_transfer(body)
+                        .map(|current| current.token())
+                        .unwrap_or(meta.token),
+                    peer,
+                ),
+                now_ms,
+            );
         }
         if let InboundBody::Complete(id) = assembled {
             let _ = engine.release_rx_body(id);
@@ -4217,13 +4705,17 @@ where
 
     // Deferred responses own a stable bounded TX snapshot. Authenticated
     // classic or bounded Q-Block2 follow-ups select it without re-running work.
-    if (meta.block2.is_some() || meta.q_block2.is_some())
+    if !deferred.is_empty()
+        && (meta.block2.is_some() || meta.q_block2.is_some())
         && let Some(index) = deferred.rows.iter().position(|row| {
             row.as_ref().is_some_and(|row| {
                 row.completed
-                    && row.meta.token == meta.token
                     && row.meta.dest == peer
                     && (row.observe.is_none() || options.observe.is_none())
+                    && match selected_snapshot {
+                        Some(id) => row.snapshot.as_ref().is_some_and(|snap| snap.0 == id),
+                        None => row.meta.token == meta.token,
+                    }
             })
         })
     {
@@ -4232,10 +4724,14 @@ where
         // snapshot on failure or cancellation; no copied row or payload is needed.
         let (body, retained, admissible) = {
             let row = deferred.rows[index].as_ref().expect("matched snapshot");
-            let (body, retained) = row.snapshot.as_ref().expect("completed snapshot");
-            let admissible = row
-                .selection
-                .matches_parts(&parsed, assembled.payload(engine, parsed.payload()))
+            let response::DeferredSnapshot(body, retained) =
+                row.snapshot.as_ref().expect("completed snapshot");
+            let admissible = (selected_snapshot == Some(*body)
+                || row.matches_followup(
+                    &parsed,
+                    assembled.payload(engine, parsed.payload()),
+                    &meta,
+                ))
                 && (parsed.code() == Code::FETCH || parsed.payload().is_empty())
                 && row.meta.q_block2.is_some() == meta.q_block2.is_some()
                 && (row.observe.is_none()
@@ -4258,6 +4754,16 @@ where
                 )
             } else if meta.q_block2.is_some() {
                 let response = retained.response();
+                let row = deferred.rows[index].as_ref().expect("matched snapshot");
+                let meta = if row.q_selectors.plain_stream && meta.q_continue() {
+                    SendResponse {
+                        token: row.meta.token,
+                        oscore: row.meta.oscore,
+                        ..meta
+                    }
+                } else {
+                    meta
+                };
                 let ty = if meta.ty == Type::Confirmable {
                     Type::Acknowledgement
                 } else {
@@ -4460,13 +4966,23 @@ where
         && dispatch.is_some()
         && deferred_lifetime_ms != 0
         && (options.observe.is_none() || deferred_observe.is_some());
+    let plain_stream = if can_defer && let Some(full) = meta.plain_q_selection() {
+        selection.encoded = Some(Ok(full));
+        true
+    } else {
+        false
+    };
     let selection_supported = can_defer
         && selection
             .get_or_encode(engine, &parsed, assembled)
             .is_some();
     let q_selectors = selection_supported
         .then(|| DeferredQSelectors::from_request(meta.q_request))
-        .flatten();
+        .flatten()
+        .map(|mut selectors| {
+            selectors.plain_stream = plain_stream;
+            selectors
+        });
     let deferred_candidate = if selection_supported && q_selectors.is_some() {
         match deferred.candidate(ids, io) {
             Ok(handle) => handle,
@@ -4489,7 +5005,7 @@ where
             InboundBody::None
             | InboundBody::Continue
             | InboundBody::QWait(_)
-            | InboundBody::Refused(_) => None,
+            | InboundBody::Refused(..) => None,
         };
         match &mut request {
             Ok(parts) => {
@@ -4641,6 +5157,21 @@ where
                 .map(DeferredSelection::stored)
         })
     })
+    .and_then(|()| {
+        retain_classic_observe_selection(
+            engine,
+            BlockKey::new(meta.token, peer),
+            &response,
+            |engine| {
+                request_plan.and_then(|_| {
+                    selection
+                        .get_or_encode(engine, &parsed, assembled)
+                        .copied()
+                        .map(DeferredSelection::stored)
+                })
+            },
+        )
+    })
     .map_err(Error::Slot);
     if outcome.is_ok() && response.observe_seq().is_some() {
         record_q_observe_sent(engine, BlockKey::new(meta.token, peer), now_ms);
@@ -4770,7 +5301,13 @@ fn apply_observe<S: Storage + ObserveSlots + BodySlots + PendingCons>(
             .with_q_block2(plan.q_block2)
             .with_no_response(plan.no_response)
             .with_selection(selection.copied().map(DeferredSelection::stored));
-        let interest = initial_observe_format(interest, response, None);
+        let mut interest = initial_observe_format(interest, response, None);
+        if let Some(crate::storage::ObserveNotifyHold::Non { until_ms, .. }) =
+            previous.and_then(|row| row.notify_hold())
+            && until_ms > now_ms
+        {
+            interest.retain_non_deadline(until_ms);
+        }
         #[cfg(feature = "oscore")]
         let interest = interest.with_oscore(oscore_req);
         #[cfg(not(feature = "oscore"))]
@@ -4870,13 +5407,20 @@ fn bind_cancelled_q_format<S: Storage + ObserveSlots + BodySlots>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn supersede_notification<S, T, const N: usize, const REQUESTS: usize, const DEFERRED: usize>(
+fn supersede_notification<
+    S,
+    T,
+    Snap: response::DeferredSnapshotSlot,
+    const N: usize,
+    const REQUESTS: usize,
+    const DEFERRED: usize,
+>(
     engine: &mut Engine<S>,
     io: &mut T,
     site: &Site<N, S::Token>,
     ids: &mut AppIds,
     oscore: &mut oscore::Field<REQUESTS, S::Token>,
-    deferred: &DeferredTable<DEFERRED, S::Token>,
+    deferred: &DeferredTable<DEFERRED, S::Token, Snap>,
     now_ms: u64,
     pending: crate::storage::PendingCon,
 ) -> Result<(), Error<T::Error>>
@@ -5026,8 +5570,9 @@ where
     };
     if body.is_none()
         && let Some(id) = previous_body
+        && engine.tx_body_is_pinned(id)
     {
-        drop(engine.access_tx_body_mut(id)?);
+        return Err(Error::Slot(crate::storage::SlotError::Pinned));
     }
     let commit = if let Some(transfer) = body {
         engine.storage_mut().replace_observe_body(
@@ -5038,6 +5583,7 @@ where
             previous_body,
             transfer,
             response.payload(),
+            response.static_payload(),
         )
     } else {
         engine.supersede_observe_con(pending, interest, replacement, &wire.as_ref()[..n])
@@ -5116,7 +5662,13 @@ fn stage_observe_replacement<K: OwnedToken, E, const REQUESTS: usize>(
 
 #[allow(clippy::too_many_arguments)]
 #[coaptic_io::dual_io(notify_engine_async, bound(crate::app::async_server::ProtocolIo), calls(send_notification => send_notification_async))]
-fn notify_engine<S, T, const REQUESTS: usize, const DEFERRED: usize>(
+fn notify_engine<
+    S,
+    T,
+    Snap: response::DeferredSnapshotSlot,
+    const REQUESTS: usize,
+    const DEFERRED: usize,
+>(
     engine: &mut Engine<S>,
     io: &mut T,
     ids: &mut AppIds,
@@ -5125,7 +5677,7 @@ fn notify_engine<S, T, const REQUESTS: usize, const DEFERRED: usize>(
     resource: ObserveResource,
     response: &Response<'_, S::Token>,
     confirmable: bool,
-    deferred: &DeferredTable<DEFERRED, S::Token>,
+    deferred: &DeferredTable<DEFERRED, S::Token, Snap>,
 ) -> Result<usize, Error<T::Error>>
 where
     S: Storage + DatagramSlots + PendingCons + ObserveSlots + BodySlots + DedupSlots,
@@ -5288,77 +5840,125 @@ fn observe_endpoint_held<S: Storage + ObserveSlots + PendingCons>(
 
 // Empty control messages carry no protected recipient ID or Token. Resolve
 // only a unique retained outgoing MID at the physical endpoint.
-fn control_route<S: Storage + PendingCons + ObserveSlots + Exchanges, const D: usize>(
+fn control_route<
+    S: Storage + PendingCons + ObserveSlots + Exchanges,
+    Snap: response::DeferredSnapshotSlot,
+    const D: usize,
+>(
     engine: &Engine<S>,
-    deferred: &DeferredTable<D, S::Token>,
+    deferred: &DeferredTable<D, S::Token, Snap>,
     peer: Endpoint,
     mid: MessageId,
     now_ms: u64,
-) -> Option<(Endpoint, Option<SlotId>)> {
+) -> Option<(Endpoint, Option<SlotId>, Option<SlotId>)> {
     let mut found = None;
     let mut ambiguous = false;
     let mut exchange = None;
+    let mut pending_tx = None;
+    let mut unsent_matched = false;
+    let peer_physical = peer.physical();
+    if engine.has_pending_cons() {
+        let mut remaining = engine.pending_con_count_hint().unwrap_or(usize::MAX);
+        for i in 0..engine.capacities().tx_datagram_slots {
+            let slot = SlotId::from_index(i);
+            if let Some(row) = engine.pending_con(slot) {
+                if row.message_id() == mid && row.endpoint().physical() == peer_physical {
+                    let route = row.endpoint();
+                    if !row.rto().is_started() {
+                        unsent_matched = true;
+                    } else if !unsent_matched
+                        || !engine
+                            .lookup_owned_con(mid, route)
+                            .and_then(|id| engine.pending_con(id))
+                            .is_some_and(|pending| !pending.rto().is_started())
+                    {
+                        if found.is_some_and(|previous| previous != route) {
+                            ambiguous = true;
+                        }
+                        found = Some(route);
+                        pending_tx.get_or_insert(slot);
+                    }
+                }
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+    }
     let mut accept = |route: Endpoint| {
+        if route.physical() != peer_physical {
+            return false;
+        }
         // Observe and Exchange ownership can be prepared before transport
         // acceptance. Neither may turn an unsent reservation into wire authority.
-        if engine
-            .lookup_owned_con(mid, route)
-            .and_then(|id| engine.pending_con(id))
-            .is_some_and(|pending| !pending.rto().is_started())
+        if unsent_matched
+            && engine
+                .lookup_owned_con(mid, route)
+                .and_then(|id| engine.pending_con(id))
+                .is_some_and(|pending| !pending.rto().is_started())
         {
             return false;
         }
-        if route.physical() == peer.physical() {
-            if found.is_some_and(|previous| previous != route) {
-                ambiguous = true;
-            }
-            found = Some(route);
-            return true;
+        if found.is_some_and(|previous| previous != route) {
+            ambiguous = true;
         }
-        false
+        found = Some(route);
+        true
     };
-    for i in 0..engine.capacities().tx_datagram_slots {
-        if let Some(row) = engine.pending_con(SlotId::from_index(i))
-            && row.message_id() == mid
-        {
-            accept(row.endpoint());
+    if engine.exchange_occupied_hint() != Some(0) {
+        let mut remaining = engine.exchange_occupied_hint().unwrap_or(usize::MAX);
+        for i in 0..engine.capacities().tx_datagram_slots {
+            let slot = SlotId::from_index(i);
+            if let Some(row) = engine.exchange_entry(slot) {
+                if row.message_id() == mid && accept(row.endpoint()) {
+                    // Preserve the first exact match. Later rows can still make the route ambiguous.
+                    exchange.get_or_insert(slot);
+                }
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
         }
     }
-    for i in 0..engine.capacities().tx_datagram_slots {
-        let slot = SlotId::from_index(i);
-        if let Some(row) = engine.exchange_entry(slot)
-            && row.message_id() == mid
-            && accept(row.endpoint())
-        {
-            // Preserve the first exact match. Later rows can still make the route ambiguous.
-            exchange.get_or_insert(slot);
+    if engine.observe_occupied_hint() != Some(0) {
+        let mut remaining = engine.observe_occupied_hint().unwrap_or(usize::MAX);
+        for i in 0..engine.capacities().observe_entries {
+            if let Some(endpoint) = engine.with_observe_interest(SlotId::from_index(i), |row| {
+                (!row.key().is_client()
+                    && (row.lifetime().and_then(|life| life.con_mid()) == Some(mid)
+                        || row
+                            .notify_hold()
+                            .is_some_and(|hold| hold.message_id() == Some(mid))
+                        || row.superseded_con_mids().contains(&mid)))
+                .then(|| row.endpoint())
+            }) {
+                if let Some(endpoint) = endpoint {
+                    accept(endpoint);
+                }
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
         }
     }
-    for i in 0..engine.capacities().observe_entries {
-        if let Some(row) = engine.observe_interest(SlotId::from_index(i))
-            && !row.key().is_client()
-            && (row.lifetime().and_then(|life| life.con_mid()) == Some(mid)
-                || row
-                    .notify_hold()
-                    .is_some_and(|hold| hold.message_id() == mid)
-                || row.superseded_con_mids().contains(&mid))
-        {
-            accept(row.endpoint());
-        }
-    }
-    for row in deferred.rows.iter().flatten() {
-        if row.observe.is_some_and(|observe| {
-            observe
-                .failed_mid
-                .is_some_and(|(sent, expires)| sent == mid && now_ms < expires)
-        }) {
-            accept(row.meta.dest);
+    if !deferred.is_empty() {
+        for row in deferred.rows.iter().flatten() {
+            if row.observe.is_some_and(|observe| {
+                observe
+                    .failed_mid
+                    .is_some_and(|(sent, expires)| sent == mid && now_ms < expires)
+            }) {
+                accept(row.meta.dest);
+            }
         }
     }
     if ambiguous {
         None
     } else {
-        found.map(|peer| (peer, exchange))
+        found.map(|peer| (peer, exchange, pending_tx))
     }
 }
 
@@ -5564,9 +6164,10 @@ where
     T: DatagramIo,
 {
     let key = response_block_key(meta.token, meta.dest, response)?;
-    let id = match engine.start_block2(
+    let id = match start_response_block2(
+        engine,
         key,
-        response.payload(),
+        response,
         meta.block2.map_or(BlockValue::SZX_MAX, |b| b.szx()),
     ) {
         Ok(id) => id,
@@ -5640,7 +6241,7 @@ where
     T: DatagramIo,
 {
     response.validate().map_err(Error::Response)?;
-    if meta.q_block2.is_some() && response.code().is_success() {
+    if meta.needs_q_transfer(response) && response.code().is_success() {
         // Q bodies consistently use NON responses, including handlers that
         // request a separate response. The Q sender supplies the empty ACK.
         return send_response(
@@ -5682,14 +6283,20 @@ where
 
     let ty = match meta.ty {
         Type::Confirmable => {
-            remember_empty_ack(
-                engine,
-                meta.dest,
-                meta.mid,
-                now_ms,
-                meta.request,
-                dedup_closed,
-            );
+            if !acknowledged
+                || engine
+                    .lookup_dedup(DedupKey::new(meta.mid, meta.dest))
+                    .is_none()
+            {
+                remember_empty_ack(
+                    engine,
+                    meta.dest,
+                    meta.mid,
+                    now_ms,
+                    meta.request,
+                    dedup_closed,
+                );
+            }
             if !acknowledged {
                 send_empty_ack(engine, io, meta.dest, meta.mid)?;
             }
@@ -5726,6 +6333,25 @@ where
                 encode_classic_slice::<S, T, REQUESTS>(engine, &meta, response, ty, oscore_ctx)?;
             return finish_send(engine, io, tx, meta.dest, pending);
         }
+        return start_outgoing(
+            engine,
+            io,
+            ids,
+            now_ms,
+            meta,
+            response,
+            ty,
+            oscore_ctx,
+            dedup_closed,
+            false,
+            None,
+        );
+    }
+    if response.payload().len() >= engine.capacities().tx_datagram_bytes
+        && (!oscore::is_active(oscore_ctx)
+            || (oscore::has_request(meta.oscore) && oscore::route_allowed(oscore_ctx, meta.dest)))
+    {
+        let meta = SendResponse { mid, ..meta };
         return start_outgoing(
             engine,
             io,
@@ -5862,9 +6488,28 @@ where
         );
     }
 
-    if (meta.block2.is_some() || meta.q_block2.is_some())
+    if (meta.block2.is_some() || meta.needs_q_transfer(response))
         && response.code().is_success()
         && response.code() != Code::VALID
+    {
+        return start_outgoing(
+            engine,
+            io,
+            ids,
+            now_ms,
+            meta,
+            response,
+            ty,
+            oscore_ctx,
+            dedup_closed,
+            true,
+            None,
+        );
+    }
+
+    if response.payload().len() >= engine.capacities().tx_datagram_bytes
+        && (!oscore::is_active(oscore_ctx)
+            || (oscore::has_request(meta.oscore) && oscore::route_allowed(oscore_ctx, meta.dest)))
     {
         return start_outgoing(
             engine,
@@ -5934,6 +6579,30 @@ where
             let _ = engine.release_tx(tx);
             Err(e)
         }
+    }
+}
+
+fn start_response_block2<S: Storage + BodySlots>(
+    engine: &mut Engine<S>,
+    key: BlockKey<S::Token>,
+    response: &Response<'_, S::Token>,
+    szx: u8,
+) -> Result<SlotId, BlockTransferError> {
+    match response.static_payload() {
+        Some(body) => engine.start_static_block2(key, body, szx),
+        None => engine.start_block2(key, response.payload(), szx),
+    }
+}
+
+fn start_response_q_block2<S: Storage + BodySlots>(
+    engine: &mut Engine<S>,
+    key: BlockKey<S::Token>,
+    response: &Response<'_, S::Token>,
+    szx: u8,
+) -> Result<SlotId, BlockTransferError> {
+    match response.static_payload() {
+        Some(body) => engine.start_static_q_block2(key, body, szx),
+        None => engine.start_q_block2(key, response.payload(), szx),
     }
 }
 
@@ -6045,6 +6714,134 @@ fn tx_body_slots_to_scan<S: Storage>(engine: &mut Engine<S>) -> core::ops::Range
     0..count
 }
 
+enum RetainedSnapshot {
+    NotSelected,
+    Selected(SlotId),
+    Ambiguous,
+}
+
+fn restore_plain_q_options<'a, K: OwnedToken>(
+    selection: &'a crate::storage::ObserveSelection,
+    response: Response<'a, K>,
+) -> Response<'a, K> {
+    let tail = &selection.bytes[usize::from(selection.len)..];
+    let [hi, lo, rest @ ..] = tail else {
+        return response;
+    };
+    let len = usize::from(u16::from_be_bytes([*hi, *lo]));
+    if len == 0 {
+        return response;
+    }
+    let header =
+        ParsedMessage::<K>::from_retained_header(&rest[..len]).expect("retained reply header");
+    client::ReplyHeader::apply_options(response, header)
+}
+
+fn snapshot_matches<K: OwnedToken>(
+    transfer: &crate::storage::BlockTransfer<K>,
+    encoded: Option<&[u8]>,
+    parsed: &ParsedMessage<'_, K>,
+    payload: &[u8],
+    meta: &SendResponse<'_, K>,
+) -> bool {
+    let q = transfer.role() == BlockRole::OutgoingQBlock2;
+    if q != meta.q_block2.is_some() {
+        return false;
+    }
+    let plain = q && transfer.q_observe_sequence().is_none();
+    if plain {
+        if meta
+            .q_request
+            .and_then(|request| request.plain_get.as_ref())
+            .is_none()
+        {
+            return false;
+        }
+        #[cfg(feature = "oscore")]
+        if transfer.oscore_request.as_ref().map(|(_, req)| req.kid())
+            != meta.oscore.as_ref().map(|req| req.kid())
+        {
+            return false;
+        }
+    }
+    DeferredSelection::matches_selection(
+        encoded,
+        transfer.token().as_bytes(),
+        parsed,
+        payload,
+        if plain {
+            DeferredSelection::plain_q_option
+        } else {
+            DeferredSelection::selects
+        },
+    )
+}
+
+fn retained_snapshot<
+    S: Storage + BodySlots,
+    Snap: response::DeferredSnapshotSlot,
+    const N: usize,
+>(
+    engine: &mut Engine<S>,
+    deferred: &DeferredTable<N, S::Token, Snap>,
+    parsed: &ParsedMessage<'_, S::Token>,
+    assembled: InboundBody,
+    meta: &SendResponse<'_, S::Token>,
+) -> RetainedSnapshot {
+    let peer = meta.dest;
+    let range = tx_body_slots_to_scan(engine);
+    let payload = assembled.payload(engine, parsed.payload());
+    let mut matching = RetainedSnapshot::NotSelected;
+    let role = if meta.q_block2.is_some() {
+        BlockRole::OutgoingQBlock2
+    } else {
+        BlockRole::OutgoingBlock2
+    };
+    for index in range {
+        let id = SlotId::from_index(index);
+        let Some(transfer) = engine.tx_body_transfer(id) else {
+            continue;
+        };
+        if transfer.endpoint() != peer || transfer.role() != role {
+            continue;
+        }
+        // Preserve the exact-token path, including its mismatch checks.
+        if transfer.token() == parsed.token() {
+            return RetainedSnapshot::NotSelected;
+        }
+        // After ambiguity is established, only an exact token can decide it.
+        if matches!(matching, RetainedSnapshot::Ambiguous) {
+            continue;
+        }
+        let matched = if let Some(selection) = transfer.observe_selection() {
+            snapshot_matches(
+                &transfer,
+                selection.bytes.get(..usize::from(selection.len)),
+                parsed,
+                payload,
+                meta,
+            )
+        } else {
+            deferred.rows.iter().flatten().any(|row| {
+                row.completed
+                    && (row.observe.is_some() || row.q_selectors.plain_stream)
+                    && row.meta.dest == peer
+                    && row.meta.token == transfer.token()
+                    && row.snapshot.as_ref().is_some_and(|snap| snap.0 == id)
+                    && row.matches_followup(parsed, payload, meta)
+            })
+        };
+        if matched {
+            matching = if matches!(matching, RetainedSnapshot::Selected(_)) {
+                RetainedSnapshot::Ambiguous
+            } else {
+                RetainedSnapshot::Selected(id)
+            };
+        }
+    }
+    matching
+}
+
 fn response_transfer_for<S: Storage + BodySlots>(
     engine: &mut Engine<S>,
     key: BlockKey<S::Token>,
@@ -6070,6 +6867,28 @@ fn retain_q_observe_selection<S: Storage + BodySlots>(
     if let Some((id, mut transfer)) = response_transfer_for(engine, key)
         && transfer.q_observe_sequence().is_some()
     {
+        transfer.retain_observe_selection(selection(engine));
+        engine.storage_mut().set_tx_body_transfer(id, transfer)?;
+    }
+    Ok(())
+}
+
+fn retain_classic_observe_selection<S: Storage + BodySlots>(
+    engine: &mut Engine<S>,
+    key: BlockKey<S::Token>,
+    response: &Response<'_, S::Token>,
+    selection: impl FnOnce(&Engine<S>) -> Option<crate::storage::ObserveSelection>,
+) -> Result<(), crate::storage::SlotError> {
+    // Distinct-token Block2 follow-ups (RFC 7959 §3.4) reuse this body only
+    // when it owns the same selection and reply metadata as a notification.
+    if response.observe_seq().is_none() {
+        return Ok(());
+    }
+    if let Some((id, mut transfer)) = response_transfer_for(engine, key)
+        && transfer.role() == BlockRole::OutgoingBlock2
+        && transfer.q_observe_sequence().is_none()
+    {
+        transfer.remember_notification(response.code(), response.format(), response.max_age_secs());
         transfer.retain_observe_selection(selection(engine));
         engine.storage_mut().set_tx_body_transfer(id, transfer)?;
     }
@@ -6146,8 +6965,8 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-#[coaptic_io::dual_io(issue_q_observe_followup_async, bound(crate::app::async_server::ProtocolIo), calls(admission::send_refusal => admission::send_refusal_async, q_response_mid => q_response_mid_async, issue_q_window => issue_q_window_async, issue_q_selection => issue_q_selection_async))]
-fn issue_q_observe_followup<S, T, const REQUESTS: usize>(
+#[coaptic_io::dual_io(issue_q_followup_async, bound(crate::app::async_server::ProtocolIo), calls(admission::send_refusal => admission::send_refusal_async, q_response_mid => q_response_mid_async, issue_q_window => issue_q_window_async, issue_q_selection => issue_q_selection_async))]
+fn issue_q_followup<S, T, const REQUESTS: usize>(
     engine: &mut Engine<S>,
     io: &mut T,
     ids: &mut AppIds,
@@ -6172,27 +6991,44 @@ where
     if q.szx() != transfer.szx() {
         return Err(Error::Block(BlockTransferError::SzxMismatch));
     }
-    let continuation = !transfer.q_observe_confirmable()
-        && q.more()
-        && q.num() != 0
-        && q.num() % u32::from(crate::storage::BlockTransfer::MAX_PAYLOADS) == 0
-        && meta.q_request.is_none_or(|request| !request.repeated());
-    let response = if continuation && response.code().is_success() {
-        response
-            .without_observe()
-            .observe(transfer.q_observe_sequence().expect("Q snapshot"))
+    let continuation = !transfer.q_observe_confirmable() && meta.q_continue();
+    let response = if continuation
+        && response.code().is_success()
+        && let Some(sequence) = transfer.q_observe_sequence()
+    {
+        response.without_observe().observe(sequence)
     } else {
         response.without_observe()
     };
-    #[cfg(feature = "oscore")]
+    // RFC 9177 §7.2 and Figure 8. Continue resumes the original stream.
+    // Missing-block repair keeps the fresh request token and request binding.
     let meta = if continuation {
         SendResponse {
+            token: transfer.token(),
+            #[cfg(feature = "oscore")]
             oscore: transfer.oscore_request.map(|(_, request)| request),
             ..meta
         }
     } else {
         meta
     };
+    if continuation && transfer.q_observe_sequence().is_none() && q.num() >= transfer.window_base()
+    {
+        if q.num() > transfer.window_base() {
+            advance_q_response(engine, body, transfer, q.num(), now_ms)?;
+        } else if transfer.window_mask().count_ones()
+            == u32::from(crate::storage::BlockTransfer::MAX_PAYLOADS)
+        {
+            return issue_q_selection(
+                engine, io, ids, now_ms, &meta, &response, ty, body, oscore, closed,
+            );
+        }
+        // A send can stop part way through the acknowledged window. Retry
+        // from the first uncommitted payload without acknowledging twice.
+        return issue_q_window(
+            engine, io, ids, now_ms, &meta, &response, ty, body, oscore, closed,
+        );
+    }
     if transfer.q_observe_confirmable() {
         if transfer.q_observe_pending_mid().is_some() || !transfer.is_complete() {
             return admission::send_refusal(
@@ -6302,14 +7138,8 @@ where
     let szx = szx_for(meta.block2, meta.q_block2);
     // A separate CON still owns a body slot while it is issued. That slot
     // can reference an immutable representation just like an ordinary Q body.
-    let static_body = if response.code().is_success()
-        && response.observe_seq().is_none()
-        && !response.fresh_piv()
-    {
-        response.static_payload()
-    } else {
-        None
-    };
+    // Deferred completion marks responses with a fresh PIV; static backing is
+    // independent of that OSCORE flag and of Observe/Wait sidecar state.
     let started = if meta.q_block2.is_some() {
         let etag = response
             .etag_bytes()
@@ -6319,16 +7149,10 @@ where
                 .map_err(BlockTransferError::from)
                 .map_err(Error::Block)?,
         );
-        match static_body {
-            Some(body) => engine.start_static_q_block2(key, body, szx),
-            None => engine.start_q_block2(key, response.payload(), szx),
-        }
+        start_response_q_block2(engine, key, response, szx)
     } else {
         let key = response_block_key(meta.token, meta.dest, response)?;
-        match static_body {
-            Some(body) => engine.start_static_block2(key, body, szx),
-            None => engine.start_block2(key, response.payload(), szx),
-        }
+        start_response_block2(engine, key, response, szx)
     };
     let id = match started {
         Ok(id) => id,
@@ -6367,6 +7191,44 @@ where
     }
     let selective = meta.q_block2.is_some_and(|q| !q.more() || q.num() != 0)
         || meta.q_request.is_some_and(QBlock2Request::repeated);
+    if !selective
+        && meta.ty == Type::NonConfirmable
+        && let Some(request) = meta.q_request
+        && request.plain_get.is_some()
+        && response.payload().len()
+            > usize::from(request.first.size())
+                * usize::from(crate::storage::BlockTransfer::MAX_PAYLOADS)
+        && response.observe_seq().is_none()
+        && response.code().is_success()
+    {
+        let mut transfer = engine.tx_body_transfer(id).expect("started Q body");
+        transfer.expire_plain_q_at(
+            now_ms.saturating_add(u64::from(Transmission::EXCHANGE_LIFETIME_MS)),
+        );
+        // A full selection is optional for same-token transfers. If either
+        // component exceeds the shared bound, keep the original handler and
+        // body-identity check. Never publish a partial key or response.
+        let selection = meta.plain_q_selection().and_then(|mut selection| {
+            if response.has_locations() || response.echo_option().is_some() {
+                let header = deferred_reply_metadata(response, meta, now_ms).ok()?;
+                selection.retain_header(&header).ok()?;
+            }
+            Some(selection)
+        });
+        if let Some(selection) = selection {
+            transfer.remember_notification(
+                response.code(),
+                response.format(),
+                response.max_age_secs(),
+            );
+            transfer.retain_observe_selection(Some(selection.stored()));
+            #[cfg(feature = "oscore")]
+            {
+                transfer.oscore_request = meta.oscore.map(|request| (meta.token, request));
+            }
+        }
+        engine.storage_mut().set_tx_body_transfer(id, transfer)?;
+    }
     let outcome = if selective {
         issue_q_selection(
             engine,
@@ -6501,7 +7363,7 @@ where
     S: Storage + DatagramSlots + PendingCons + BodySlots + DedupSlots,
     T: crate::storage::DatagramTransport,
 {
-    let key = response_block_key(meta.token, meta.dest, response)?;
+    let _ = response_block_key(meta.token, meta.dest, response)?;
     let capacity =
         engine
             .capacities()
@@ -6509,18 +7371,24 @@ where
             .ok_or(Error::Message(SlotMessageError::Encode(
                 EncodeError::BufferTooSmall,
             )))?;
-    crate::storage::BlockTransfer::outgoing(
-        key,
-        BlockRole::OutgoingBlock2,
-        response.payload().len(),
-        szx_for(meta.block2, None),
-        capacity,
-    )
-    .map_err(Error::Block)?;
-    let body = engine
-        .acquire_tx_body()
-        .ok_or(Error::Block(BlockTransferError::Saturated))?;
-    let _ = engine.release_tx_body(body);
+    let _ = BlockValue::size_from_szx(szx_for(meta.block2, None))
+        .map_err(BlockTransferError::from)
+        .map_err(Error::Block)?;
+    if response.payload().len() > capacity || u32::try_from(response.payload().len()).is_err() {
+        return Err(Error::Block(BlockTransferError::Overflow));
+    }
+    let tx_slots = engine.capacities().tx_body_slots.unwrap_or(0);
+    if let Some(occupied) = engine.tx_body_occupied_hint() {
+        if occupied >= tx_slots {
+            Metrics::inc(&mut engine.metrics_mut().saturated);
+            return Err(Error::Block(BlockTransferError::Saturated));
+        }
+    } else {
+        let body = engine
+            .acquire_tx_body()
+            .ok_or(Error::Block(BlockTransferError::Saturated))?;
+        let _ = engine.release_tx_body(body);
+    }
     encode_classic_slice::<S, T, REQUESTS>(engine, meta, response, ty, oscore_ctx)
 }
 
@@ -6605,6 +7473,25 @@ fn retained_body_matches<S: Storage + BodySlots>(
     matches
 }
 
+fn advance_q_response<S: Storage + BodySlots, E>(
+    engine: &mut Engine<S>,
+    id: SlotId,
+    mut transfer: crate::storage::BlockTransfer<S::Token>,
+    num: u32,
+    now_ms: u64,
+) -> Result<(), Error<E>> {
+    if transfer.plain_q_snapshot() {
+        transfer.ack_q_window(num).map_err(Error::Block)?;
+        transfer.expire_plain_q_at(
+            now_ms.saturating_add(u64::from(Transmission::EXCHANGE_LIFETIME_MS)),
+        );
+        engine.storage_mut().set_tx_body_transfer(id, transfer)?;
+    } else {
+        engine.ack_q_block2(id, num).map_err(Error::Block)?;
+    }
+    Ok(())
+}
+
 /// Keep only these fields from the selected body slot across a transport await.
 struct ResponseContinuation {
     id: SlotId,
@@ -6687,7 +7574,10 @@ where
                     )
                 }
                 Some(q) => {
-                    engine.ack_q_block2(id, q.num()).map_err(Error::Block)?;
+                    let transfer = engine
+                        .tx_body_transfer(id)
+                        .ok_or(Error::Block(BlockTransferError::NoTransfer))?;
+                    advance_q_response(engine, id, transfer, q.num(), now_ms)?;
                     issue_q_window(
                         engine,
                         io,
@@ -6952,7 +7842,7 @@ where
 // releases the snapshot after a last block, so later recovery can reselect it.
 #[allow(clippy::too_many_arguments)]
 #[coaptic_io::dual_io(complete_deferred_q_async, bound(crate::app::async_server::ProtocolIo), calls(issue_deferred_q => issue_deferred_q_async))]
-fn complete_deferred_q<S, T, const REQUESTS: usize>(
+fn complete_deferred_q<S, T, Snap: response::DeferredSnapshotSlot, const REQUESTS: usize>(
     engine: &mut Engine<S>,
     io: &mut T,
     ids: &mut AppIds,
@@ -6960,7 +7850,7 @@ fn complete_deferred_q<S, T, const REQUESTS: usize>(
     meta: SendResponse<'_, S::Token>,
     response: &Response<'_, S::Token>,
     selectors: &DeferredQSelectors,
-    snapshot: &mut Option<(SlotId, client::ReplyHeader)>,
+    snapshot: &mut Snap,
     metadata: client::ReplyHeader,
     oscore: &mut oscore::Field<REQUESTS, S::Token>,
     closed: &mut Option<DedupClosed>,
@@ -6986,18 +7876,19 @@ where
         }
         body
     } else {
-        engine
-            .start_q_block2(
-                key,
-                response.payload(),
-                meta.q_block2.expect("Q deferred request").szx(),
-            )
-            .map_err(Error::Block)?
+        start_response_q_block2(
+            engine,
+            key,
+            response,
+            meta.q_block2.expect("Q deferred request").szx(),
+        )
+        .map_err(Error::Block)?
     };
     // The deferred row owns the immutable representation before any send can
     // suspend. Cancellation after a partial window must retain those same bytes
     // and headers until retry, explicit cancellation, or deadline cleanup.
-    *snapshot = Some((body, snapshot.map_or(metadata, |(_, retained)| retained)));
+    let retained = snapshot.get().map_or(metadata, |snap| snap.1);
+    snapshot.set(Some(response::DeferredSnapshot(body, retained)));
     let meta = SendResponse {
         mid: ids.next_for(engine, io, now_ms)?,
         ..meta
@@ -7345,10 +8236,8 @@ where
     S: Storage + DatagramSlots + BodySlots + DedupSlots,
     T: crate::storage::DatagramTransport,
 {
-    let mut chunk = [0u8; 1024];
-    let n = copy_issued(engine, issued, &mut chunk).map_err(Error::Block)?;
     let size2 = if q_block {
-        engine.tx_body_transfer(issued.id()).map(|t| t.filled())
+        engine.with_tx_body_transfer(issued.id(), |t| t.filled())
     } else {
         None
     };
@@ -7360,6 +8249,72 @@ where
         q_block,
         size2,
     });
+    if let Some(result) = engine.encode_tx_from_body::<Error<T::Error>>(
+        issued.id(),
+        issued.offset(),
+        issued.len(),
+        tx,
+        |payload, out| {
+            let out = if oscore::is_active(oscore_ctx) {
+                let limit = out.len().min(S::TX_DATAGRAM_BYTES);
+                &mut out[..limit]
+            } else {
+                out
+            };
+            encode_response_into(
+                meta.dest,
+                ty,
+                mid,
+                meta.token,
+                response,
+                payload,
+                block,
+                meta.block1,
+                oscore_ctx,
+                meta.oscore,
+                out,
+            )
+        },
+    ) {
+        return match result {
+            Ok(_) => Ok(tx),
+            Err(e) => {
+                let _ = engine.release_tx(tx);
+                Err(e)
+            }
+        };
+    }
+    encode_issued_staged::<S, T, REQUESTS>(
+        engine, tx, meta, response, ty, mid, issued, block, oscore_ctx,
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn encode_issued_staged<S, T, const REQUESTS: usize>(
+    engine: &mut Engine<S>,
+    tx: SlotId,
+    meta: &SendResponse<'_, S::Token>,
+    response: &Response<'_, S::Token>,
+    ty: Type,
+    mid: MessageId,
+    issued: OutgoingBlock,
+    block: Option<BlockOpt>,
+    oscore_ctx: &mut oscore::Field<REQUESTS, S::Token>,
+) -> Result<SlotId, Error<T::Error>>
+where
+    S: Storage + DatagramSlots + BodySlots + DedupSlots,
+    T: crate::storage::DatagramTransport,
+{
+    let mut chunk = [0u8; 1024];
+    let n = match copy_issued(engine, issued, &mut chunk) {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = engine.release_tx(tx);
+            return Err(Error::Block(e));
+        }
+    };
     if let Err(e) = encode_response(
         engine,
         meta.dest,
@@ -7415,7 +8370,7 @@ fn encode_response<S: Storage + DatagramSlots, E, const REQUESTS: usize>(
     response: &Response<'_, S::Token>,
     payload: &[u8],
     block: Option<BlockOpt>,
-    block1: Option<BlockOpt>,
+    block1: Option<UploadReply>,
     oscore_ctx: &mut oscore::Field<REQUESTS, S::Token>,
     oscore_req: oscore::Request,
 ) -> Result<(), Error<E>> {
@@ -7429,7 +8384,7 @@ fn encode_response<S: Storage + DatagramSlots, E, const REQUESTS: usize>(
         );
     }
     // Without Location options at most eight entries are reachable: ETag,
-    // Observe, Content-Format, Max-Age, Block2/Q-Block2, Size2, Block1 and Echo.
+    // Observe, Content-Format, Max-Age, Block2/Q-Block2, Size2, one upload option and Echo.
     // The full path preserves both eight-entry Location lists and all metadata.
     if !response.has_locations() {
         encode_response_options::<S, E, REQUESTS, 8>(
@@ -7490,7 +8445,7 @@ fn encode_response_locations<S: Storage + DatagramSlots, E, const REQUESTS: usiz
     response: &Response<'_, S::Token>,
     payload: &[u8],
     block: Option<BlockOpt>,
-    block1: Option<BlockOpt>,
+    block1: Option<UploadReply>,
     oscore_ctx: &mut oscore::Field<REQUESTS, S::Token>,
     oscore_req: oscore::Request,
 ) -> Result<(), Error<E>> {
@@ -7515,7 +8470,7 @@ fn encode_response_options<
     response: &Response<'_, S::Token>,
     payload: &[u8],
     block: Option<BlockOpt>,
-    block1: Option<BlockOpt>,
+    block1: Option<UploadReply>,
     oscore_ctx: &mut oscore::Field<REQUESTS, S::Token>,
     oscore_req: oscore::Request,
 ) -> Result<(), Error<E>> {
@@ -7529,7 +8484,10 @@ fn encode_response_options<
     let size2_enc = block
         .and_then(|b| b.size2)
         .map(|n| encode_uint(u32::try_from(n).unwrap_or(u32::MAX)));
-    let block1_enc = block1.map(|b| b.value.encode());
+    let upload = block1.map(|option| match option {
+        UploadReply::Block1(value) | UploadReply::QBlock1(value) => value.encode(),
+        UploadReply::Size1(bytes) => encode_uint(bytes),
+    });
     let echo = response.echo_option();
     let mut opts = OptionsBuilder::<OPTIONS>::new();
     let filled = (|| -> Result<(), EncodeError> {
@@ -7561,13 +8519,13 @@ fn encode_response_options<
                 push_opt(&mut opts, Opt::block2(encoded))?;
             }
         }
-        if let Some(ref encoded) = block1_enc {
+        if let (Some(option), Some(encoded)) = (block1, upload.as_ref()) {
             push_opt(
                 &mut opts,
-                if block1.is_some_and(|b| b.q_block) {
-                    Opt::q_block1(encoded)
-                } else {
-                    Opt::block1(encoded)
+                match option {
+                    UploadReply::Block1(_) => Opt::block1(encoded),
+                    UploadReply::QBlock1(_) => Opt::q_block1(encoded),
+                    UploadReply::Size1(_) => Opt::size1(encoded),
                 },
             )?;
         }
@@ -7593,6 +8551,135 @@ fn encode_response_options<
         }
         Err(EncodeError::OptionsFull) => {
             encode_options_full_500(engine, peer, tx, ty, mid, token, oscore_ctx, oscore_req)
+        }
+        Err(e) => Err(Error::Message(SlotMessageError::Encode(e))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_response_into<K: OwnedToken, E, const REQUESTS: usize>(
+    peer: Endpoint,
+    ty: Type,
+    mid: MessageId,
+    token: K,
+    response: &Response<'_, K>,
+    payload: &[u8],
+    block: Option<BlockOpt>,
+    block1: Option<UploadReply>,
+    oscore_ctx: &mut oscore::Field<REQUESTS, K>,
+    oscore_req: oscore::Request,
+    out: &mut [u8],
+) -> Result<usize, Error<E>> {
+    if !response.has_locations() {
+        encode_response_options_into::<K, E, REQUESTS, 8>(
+            peer, ty, mid, token, response, payload, block, block1, oscore_ctx, oscore_req, out,
+        )
+    } else {
+        encode_response_options_into::<K, E, REQUESTS, { 8 + 2 * LOCATION_MAX }>(
+            peer, ty, mid, token, response, payload, block, block1, oscore_ctx, oscore_req, out,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_response_options_into<K: OwnedToken, E, const REQUESTS: usize, const OPTIONS: usize>(
+    peer: Endpoint,
+    ty: Type,
+    mid: MessageId,
+    token: K,
+    response: &Response<'_, K>,
+    payload: &[u8],
+    block: Option<BlockOpt>,
+    block1: Option<UploadReply>,
+    oscore_ctx: &mut oscore::Field<REQUESTS, K>,
+    oscore_req: oscore::Request,
+    out: &mut [u8],
+) -> Result<usize, Error<E>> {
+    response.validate().map_err(Error::Response)?;
+    let cf = response.format().map(crate::ContentFormat::encode);
+    let max_age = response.max_age_secs().map(EncodedUint::new);
+    let observe = response
+        .observe_seq()
+        .map(|seq| encode_uint(seq & 0x00ff_ffff));
+    let block_enc = block.map(|b| b.value.encode());
+    let size2_enc = block
+        .and_then(|b| b.size2)
+        .map(|n| encode_uint(u32::try_from(n).unwrap_or(u32::MAX)));
+    let upload = block1.map(|option| match option {
+        UploadReply::Block1(value) | UploadReply::QBlock1(value) => value.encode(),
+        UploadReply::Size1(bytes) => encode_uint(bytes),
+    });
+    let echo = response.echo_option();
+    let mut opts = OptionsBuilder::<OPTIONS>::new();
+    let filled = (|| -> Result<(), EncodeError> {
+        if let Some(etag) = response.etag_bytes() {
+            push_opt(&mut opts, Opt::etag(etag))?;
+        }
+        if let Some(ref encoded) = observe {
+            push_opt(&mut opts, Opt::observe(encoded))?;
+        }
+        for segment in response.location_paths() {
+            push_opt(&mut opts, Opt::location_path(segment))?;
+        }
+        if let Some(ref encoded) = cf {
+            push_opt(&mut opts, Opt::content_format(encoded))?;
+        }
+        if let Some(ref encoded) = max_age {
+            push_opt(&mut opts, Opt::max_age(encoded))?;
+        }
+        for query in response.location_queries() {
+            push_opt(&mut opts, Opt::location_query(query))?;
+        }
+        if let Some(ref encoded) = block_enc {
+            if block.is_some_and(|b| b.q_block) {
+                if let Some(ref size2) = size2_enc {
+                    push_opt(&mut opts, Opt::size2(size2))?;
+                }
+                push_opt(&mut opts, Opt::q_block2(encoded))?;
+            } else {
+                push_opt(&mut opts, Opt::block2(encoded))?;
+            }
+        }
+        if let (Some(option), Some(encoded)) = (block1, upload.as_ref()) {
+            push_opt(
+                &mut opts,
+                match option {
+                    UploadReply::Block1(_) => Opt::block1(encoded),
+                    UploadReply::QBlock1(_) => Opt::q_block1(encoded),
+                    UploadReply::Size1(_) => Opt::size1(encoded),
+                },
+            )?;
+        }
+        if let Some(ref echo) = echo {
+            push_opt(&mut opts, Opt::echo(echo.as_slice()))?;
+        }
+        Ok(())
+    })();
+    match filled {
+        Ok(()) => {
+            let msg = Message::new(ty, response.code(), mid)
+                .with_token(token)
+                .with_options(opts.as_slice())
+                .with_payload(payload);
+            if response.fresh_piv()
+                || block.is_some_and(|b| b.q_block)
+                || (response.observe_seq().is_some() && ty != Type::Acknowledgement)
+            {
+                oscore::stage_notification(oscore_ctx, peer, oscore_req, &msg, out)
+            } else {
+                oscore::stage_message(oscore_ctx, peer, oscore_req, &msg, out)
+            }
+        }
+        Err(EncodeError::OptionsFull) => {
+            let problem =
+                Response::<K>::titled_problem(Code::INTERNAL_SERVER_ERROR, "Options full");
+            let cf = problem.format().map(crate::ContentFormat::encode);
+            let opts = cf.as_ref().map(Opt::content_format);
+            let msg = Message::new(ty, problem.code(), mid)
+                .with_token(token)
+                .with_options(opts.as_slice())
+                .with_payload(problem.payload());
+            oscore::stage_message(oscore_ctx, peer, oscore_req, &msg, out)
         }
         Err(e) => Err(Error::Message(SlotMessageError::Encode(e))),
     }
@@ -7717,7 +8804,8 @@ fn replay_con_request<S, T>(
     engine: &mut Engine<S>,
     io: &mut T,
     peer: Endpoint,
-    parsed: &ParsedMessage<'_, S::Token>,
+    mid: MessageId,
+    code: Code,
     now_ms: u64,
     dedup_closed: &mut Option<DedupClosed>,
 ) -> Replay<T::Error>
@@ -7725,16 +8813,16 @@ where
     S: Storage + DatagramSlots + DedupSlots,
     T: DatagramIo,
 {
-    let key = DedupKey::new(parsed.message_id(), peer);
+    let key = DedupKey::new(mid, peer);
     let Some(id) = engine.lookup_dedup(key) else {
-        return replay_closed(engine, io, peer, parsed, now_ms, dedup_closed);
+        return replay_closed(engine, io, peer, mid, code, now_ms, dedup_closed);
     };
     let Some(entry) = engine.dedup_entry(id) else {
-        return replay_closed(engine, io, peer, parsed, now_ms, dedup_closed);
+        return replay_closed(engine, io, peer, mid, code, now_ms, dedup_closed);
     };
     if entry.due_ms() != 0 && now_ms >= entry.due_ms() {
         release_dedup_row(engine, entry);
-        return replay_closed(engine, io, peer, parsed, now_ms, dedup_closed);
+        return replay_closed(engine, io, peer, mid, code, now_ms, dedup_closed);
     }
     if let Some(bytes) = entry.replay() {
         return Replay::Hit(send_replay_bytes(engine, io, peer, bytes));
@@ -7742,20 +8830,13 @@ where
     if let Some(tx) = entry.tx_pin() {
         return Replay::Hit(engine.send_tx(io, tx).map(|_| ()).map_err(Into::into));
     }
-    if request_may_rerun_on_duplicate(parsed.code()) {
+    if request_may_rerun_on_duplicate(code) {
         Replay::Miss
     } else {
         // Never silent: ACK the CON so the client stops RTO. Persist the
         // empty ACK so a later Miss-after-lifetime is the only re-run path.
-        remember_empty_ack(
-            engine,
-            peer,
-            parsed.message_id(),
-            now_ms,
-            parsed.code(),
-            dedup_closed,
-        );
-        Replay::Hit(send_empty_ack(engine, io, peer, parsed.message_id()))
+        remember_empty_ack(engine, peer, mid, now_ms, code, dedup_closed);
+        Replay::Hit(send_empty_ack(engine, io, peer, mid))
     }
 }
 
@@ -7766,7 +8847,8 @@ fn replay_closed<S, T>(
     engine: &mut Engine<S>,
     io: &mut T,
     peer: Endpoint,
-    parsed: &ParsedMessage<'_, S::Token>,
+    mid: MessageId,
+    code: Code,
     now_ms: u64,
     dedup_closed: &mut Option<DedupClosed>,
 ) -> Replay<T::Error>
@@ -7774,28 +8856,21 @@ where
     S: Storage + DatagramSlots + DedupSlots,
     T: DatagramIo,
 {
-    if request_may_rerun_on_duplicate(parsed.code()) {
+    if request_may_rerun_on_duplicate(code) {
         return Replay::Miss;
     }
     let Some(closed) = *dedup_closed else {
         return Replay::Miss;
     };
-    if closed.key != DedupKey::new(parsed.message_id(), peer) {
+    if closed.key != DedupKey::new(mid, peer) {
         return Replay::Miss;
     }
     if closed.due_ms != 0 && now_ms >= closed.due_ms {
         *dedup_closed = None;
         return Replay::Miss;
     }
-    remember_empty_ack(
-        engine,
-        peer,
-        parsed.message_id(),
-        now_ms,
-        parsed.code(),
-        dedup_closed,
-    );
-    Replay::Hit(send_empty_ack(engine, io, peer, parsed.message_id()))
+    remember_empty_ack(engine, peer, mid, now_ms, code, dedup_closed);
+    Replay::Hit(send_empty_ack(engine, io, peer, mid))
 }
 
 #[coaptic_io::dual_io(send_replay_bytes_async, bound(crate::app::async_server::ProtocolIo), methods(send_owned_packet => send_owned_packet_async))]
@@ -7853,6 +8928,11 @@ fn remember_tx_reply<S: Storage + DatagramSlots + DedupSlots>(
         return KeepTx::No;
     }
     let due = dedup_due_ms(now_ms);
+    let key = DedupKey::new(mid, dest);
+    if let Some((stored, pinned_tx)) = engine.storage_mut().try_store_app_dedup_tx(tx, key, due) {
+        note_dedup_outcome(stored, key, due, request, dedup_closed);
+        return if pinned_tx { KeepTx::Yes } else { KeepTx::No };
+    }
     let mut entry = DedupEntry::new(mid, dest).with_due_ms(due);
     let inline = {
         let Ok(access) = engine.access_tx(tx) else {
@@ -7883,39 +8963,39 @@ fn remember_empty_ack<S: Storage + DedupSlots>(
     request: Code,
     dedup_closed: &mut Option<DedupClosed>,
 ) {
+    let key = DedupKey::new(mid, dest);
+    let due = dedup_due_ms(now_ms);
     let mut buf = [0u8; 16];
     let Ok(n) = encode(&Message::empty_ack(mid), &mut buf) else {
-        if !request_may_rerun_on_duplicate(request)
-            && dedup_closed
-                .as_ref()
-                .is_none_or(|c| c.key != DedupKey::new(mid, dest))
-        {
-            *dedup_closed = Some(DedupClosed {
-                key: DedupKey::new(mid, dest),
-                due_ms: dedup_due_ms(now_ms),
-            });
-        }
+        note_dedup_outcome(false, key, due, request, dedup_closed);
         return;
     };
+    if let Some(stored) =
+        engine
+            .storage_mut()
+            .try_store_app_dedup_reply(key, due, Some(&buf[..n]), None)
+    {
+        note_dedup_outcome(stored, key, due, request, dedup_closed);
+        return;
+    }
     let _ = note_dedup_store(
         engine,
         DedupEntry::new(mid, dest)
-            .with_due_ms(dedup_due_ms(now_ms))
+            .with_due_ms(due)
             .with_replay(&buf[..n]),
         request,
         dedup_closed,
     );
 }
 
-fn note_dedup_store<S: Storage + DedupSlots>(
-    engine: &mut Engine<S>,
-    entry: DedupEntry,
+fn note_dedup_outcome(
+    stored: bool,
+    key: DedupKey,
+    due_ms: u64,
     request: Code,
     dedup_closed: &mut Option<DedupClosed>,
 ) -> bool {
-    let key = entry.key();
-    let due_ms = entry.due_ms();
-    if store_request_dedup(engine, entry) {
+    if stored {
         if dedup_closed.as_ref().is_some_and(|c| c.key == key) {
             *dedup_closed = None;
         }
@@ -7929,6 +9009,18 @@ fn note_dedup_store<S: Storage + DedupSlots>(
         }
         false
     }
+}
+
+fn note_dedup_store<S: Storage + DedupSlots>(
+    engine: &mut Engine<S>,
+    entry: DedupEntry,
+    request: Code,
+    dedup_closed: &mut Option<DedupClosed>,
+) -> bool {
+    let key = entry.key();
+    let due_ms = entry.due_ms();
+    let stored = store_request_dedup(engine, entry);
+    note_dedup_outcome(stored, key, due_ms, request, dedup_closed)
 }
 
 fn store_request_dedup<S: Storage + DedupSlots>(engine: &mut Engine<S>, entry: DedupEntry) -> bool {
@@ -8168,10 +9260,19 @@ struct BlockOpt {
     size2: Option<usize>,
 }
 
+/// A fixed body limit replaces the upload acknowledgement on 4.13.
+#[derive(Clone, Copy)]
+enum UploadReply {
+    Block1(BlockValue),
+    QBlock1(BlockValue),
+    Size1(u32),
+}
+
 /// The first selector is already decoded. Only repeated selectors need a cursor.
 struct QBlock2Request<'a> {
     first: BlockValue,
     additional: crate::message::OptionTail<'a>,
+    plain_get: Option<crate::message::Options<'a>>,
 }
 
 impl QBlock2Request<'_> {
@@ -8197,12 +9298,56 @@ struct SendResponse<'a, K: OwnedToken = crate::message::Token> {
     block2: Option<BlockValue>,
     q_block2: Option<BlockValue>,
     q_request: Option<&'a QBlock2Request<'a>>,
-    /// Echo of the request Block1 (RFC 7959 §2.5 Continue / final).
-    block1: Option<BlockOpt>,
+    /// Upload acknowledgement or maximum accepted request size.
+    block1: Option<UploadReply>,
     /// Request Partial IV when the inbound request was OSCORE-protected.
     oscore: oscore::Request,
     /// Inbound request code (Dedup fail-closed for POST / PATCH / FETCH).
     request: Code,
+}
+
+impl<K: OwnedToken> SendResponse<'_, K> {
+    fn plain_q_selection(&self) -> Option<DeferredSelection> {
+        let request = self.q_request?;
+        if self.ty != Type::NonConfirmable
+            || request.first.num() != 0
+            || !request.first.more()
+            || request.repeated()
+        {
+            return None;
+        }
+        DeferredSelection::encode_selection(
+            Code::GET,
+            self.token,
+            request.plain_get.clone()?,
+            &[],
+            DeferredSelection::plain_q_option,
+        )
+        .ok()
+    }
+
+    fn q_continue(&self) -> bool {
+        self.q_block2.is_some_and(|q| {
+            q.more()
+                && q.num() != 0
+                && q.num()
+                    .is_multiple_of(u32::from(crate::storage::BlockTransfer::MAX_PAYLOADS))
+        }) && self.q_request.is_none_or(|request| !request.repeated())
+    }
+
+    // A single NUM=0, M=1 asks for the whole body (RFC 9177 §4.4).
+    // An untagged result that fits can use an ordinary reply, including
+    // an empty success after Q-Block1. Keep the preference on a size miss.
+    fn needs_q_transfer(&self, response: &Response<'_, K>) -> bool {
+        self.q_block2.is_some_and(|q| {
+            q.num() != 0
+                || !q.more()
+                || self.q_request.is_some_and(QBlock2Request::repeated)
+                || response.etag_bytes().is_some()
+                || response.observe_seq().is_some()
+                || response.payload().len() > usize::from(q.size())
+        })
+    }
 }
 
 fn copy_rx<S: Storage + DatagramSlots, E>(
@@ -8585,27 +9730,42 @@ where
     /// Caller owns accepted application work and must decide whether it can be
     /// cancelled. A previously sent empty ACK remains only proof of reception.
     pub fn cancel_deferred(&mut self, handle: DeferredReply) -> bool {
-        let Some(row) = self.deferred.rows.iter_mut().find(|row| {
-            row.as_ref()
-                .is_some_and(|row| row.handle == handle && !row.completed)
+        if self.deferred.is_empty() {
+            return false;
+        }
+        let Some(index) = (0..DEFERRED).find(|&index| {
+            self.deferred.present[index]
+                && self.deferred.rows[index]
+                    .as_ref()
+                    .is_some_and(|row| row.handle == handle && !row.completed)
         }) else {
             return false;
         };
-        if retire_deferred_observe(&mut self.engine, row.as_ref().expect("matched row")).is_err() {
+        if retire_deferred_observe(
+            &mut self.engine,
+            self.deferred.rows[index].as_ref().expect("matched row"),
+        )
+        .is_err()
+        {
             return false;
         }
-        if let Some(body) = row
+        use response::DeferredSnapshotSlot as _;
+        if let Some(body) = self.deferred.rows[index]
             .as_ref()
-            .and_then(|row| row.snapshot.as_ref().map(|(body, _)| *body))
+            .and_then(|row| row.snapshot.as_ref().map(|snap| snap.0))
         {
             let _ = self.engine.release_tx_body(body);
         }
-        *row = None;
+        self.deferred.rows[index] = None;
+        self.deferred.present[index] = false;
         true
     }
 
     #[cfg(feature = "edhoc")]
     pub(crate) fn deferred_pending(&self, handle: DeferredReply, now_ms: u64) -> bool {
+        if self.deferred.is_empty() {
+            return false;
+        }
         self.deferred
             .rows
             .iter()

@@ -39,11 +39,19 @@ pub(super) enum Source {
     Test,
 }
 
+const MID_BUCKETS: usize = 8;
+const MID_BUCKET_SHIFT: u32 = 13;
+const MID_BUCKET_MASK: u16 = (1 << MID_BUCKET_SHIFT) - 1;
+const _: () = assert!(MID_BUCKETS <= u8::BITS as usize);
+const _: () = assert!((MID_BUCKETS << MID_BUCKET_SHIFT) == 65_536);
+
 pub(super) struct AppIds {
     source: Source,
+    base_mid: u16,
     next_mid: u16,
-    issued: u32,
-    last_mid_ms: u64,
+    used_buckets: u8,
+    max_now_ms: u64,
+    bucket_end_ms: [u64; MID_BUCKETS],
     jitter: u16,
     test_token: u32,
     token_length: u32,
@@ -67,9 +75,11 @@ impl AppIds {
         };
         Ok(Self {
             source,
+            base_mid: next_mid,
             next_mid,
-            issued: 0,
-            last_mid_ms: 0,
+            used_buckets: 0,
+            max_now_ms: 0,
+            bucket_end_ms: [0; MID_BUCKETS],
             jitter: 0,
             test_token: 0,
             token_length: token_length
@@ -126,6 +136,20 @@ impl AppIds {
         Ok(token)
     }
 
+    const fn current_offset(&self) -> u16 {
+        self.next_mid.wrapping_sub(self.base_mid)
+    }
+
+    const fn bucket_of(&self, mid: MessageId) -> usize {
+        (mid.get().wrapping_sub(self.base_mid) >> MID_BUCKET_SHIFT) as usize
+    }
+
+    const fn bucket_needs_reuse_check(&self) -> bool {
+        let offset = self.current_offset();
+        let bucket = (offset >> MID_BUCKET_SHIFT) as usize;
+        (offset & MID_BUCKET_MASK) == 0 && (self.used_buckets & (1u8 << bucket)) != 0
+    }
+
     pub(super) fn next_for<E, S, T: crate::storage::DatagramTransport>(
         &mut self,
         engine: &crate::storage::Engine<S>,
@@ -135,25 +159,31 @@ impl AppIds {
     where
         S: crate::storage::Storage + crate::storage::PendingCons,
     {
-        if self.issued == 65_536
-            && (0..engine.capacities().tx_datagram_slots).any(|i| {
+        if self.bucket_needs_reuse_check() {
+            let target_bucket = (self.current_offset() >> MID_BUCKET_SHIFT) as usize;
+            if (0..engine.capacities().tx_datagram_slots).any(|i| {
                 engine
                     .pending_con(crate::storage::SlotId::from_index(i))
-                    .is_some()
-            })
-        {
-            return Err(super::Error::Identity(IdentityError::MessageIdExhausted));
+                    .is_some_and(|pending| self.bucket_of(pending.message_id()) == target_bucket)
+            }) {
+                return Err(super::Error::Identity(IdentityError::MessageIdExhausted));
+            }
         }
         self.next(now_ms, &mut |bytes| io.fill_random(bytes))
     }
 
-    pub(super) fn next<E>(
+    fn next<E>(
         &mut self,
         now_ms: u64,
         io_random: &mut impl FnMut(&mut [u8]) -> bool,
     ) -> Result<MessageId, super::Error<E>> {
-        if self.issued == 65_536
-            && now_ms.saturating_sub(self.last_mid_ms)
+        let offset = self.current_offset();
+        let bucket = (offset >> MID_BUCKET_SHIFT) as usize;
+        let at_start = (offset & MID_BUCKET_MASK) == 0;
+        let bit = 1u8 << bucket;
+        if at_start
+            && (self.used_buckets & bit) != 0
+            && now_ms.saturating_sub(self.bucket_end_ms[bucket])
                 < u64::from(Transmission::EXCHANGE_LIFETIME_MS)
         {
             return Err(super::Error::Identity(IdentityError::MessageIdExhausted));
@@ -161,13 +191,17 @@ impl AppIds {
         let jitter = self
             .sample_jitter(io_random)
             .map_err(super::Error::Identity)?;
-        if self.issued == 65_536 {
-            self.issued = 0;
+        let effective_now = self.max_now_ms.max(now_ms);
+        self.max_now_ms = effective_now;
+        if at_start {
+            self.used_buckets &= !bit;
+        }
+        self.bucket_end_ms[bucket] = effective_now;
+        if (offset & MID_BUCKET_MASK) == MID_BUCKET_MASK {
+            self.used_buckets |= bit;
         }
         let mid = MessageId::new(self.next_mid);
         self.next_mid = self.next_mid.wrapping_add(1);
-        self.issued += 1;
-        self.last_mid_ms = self.last_mid_ms.max(now_ms);
         // The protocol's jitter interval is at most 1000 milliseconds.
         self.jitter = jitter as u16;
         Ok(mid)
@@ -235,7 +269,8 @@ mod tests {
         }
         VALUE.store(u32::MAX, Ordering::SeqCst);
         CALLS.store(0, Ordering::SeqCst);
-        let issued = ids.issued;
+        let next_mid = ids.next_mid;
+        let used_buckets = ids.used_buckets;
         assert_eq!(
             ids.next::<()>(0, &mut |_| false),
             Err(super::super::Error::Identity(
@@ -243,15 +278,17 @@ mod tests {
             ))
         );
         assert_eq!(CALLS.load(Ordering::SeqCst), 8);
-        assert_eq!(ids.issued, issued);
+        assert_eq!(ids.next_mid, next_mid);
+        assert_eq!(ids.used_buckets, used_buckets);
     }
 
     #[test]
-    fn mid_wrap_waits_from_last_issue_and_clock_rollback_cannot_shorten_wait() {
+    fn mid_wrap_waits_from_bucket_end_and_clock_rollback_cannot_shorten_wait() {
         let mut ids = AppIds::new(Some(Source::Test), None).unwrap();
         let mut seen = [false; 65536];
         for i in 0..65536 {
-            let now = if i == 65534 { 5000 } else { 1000 };
+            // Clock jumps to 5000 inside bucket 0, then rolls back to 1000.
+            let now = if i == 8190 { 5000 } else { 1000 };
             let mid = ids.next::<()>(now, &mut |_| false).unwrap().get() as usize;
             assert!(!seen[mid]);
             seen[mid] = true;
@@ -262,6 +299,201 @@ mod tests {
                 IdentityError::MessageIdExhausted
             ))
         );
+        // Rolling the clock back below bucket_end_ms must still refuse.
+        assert_eq!(
+            ids.next::<()>(500, &mut |_| false),
+            Err(super::super::Error::Identity(
+                IdentityError::MessageIdExhausted
+            ))
+        );
         assert_eq!(ids.next::<()>(252_000, &mut |_| false).unwrap().get(), 1);
+    }
+
+    #[test]
+    fn mid_bucket_reuse_sustains_200_per_second_without_exhaustion_or_early_reuse() {
+        let mut ids = AppIds::new(Some(Source::Test), None).unwrap();
+        let mut last_used = [u32::MAX; 65536];
+        let mut now_ms = 0u32;
+        // 200 MIDs/s (5 ms spacing) for 180,000 MIDs (~15 minutes, nearly 3 full wraps).
+        for _ in 0..180_000 {
+            let mid = ids
+                .next::<()>(u64::from(now_ms), &mut |_| false)
+                .unwrap()
+                .get() as usize;
+            let prev = last_used[mid];
+            if prev != u32::MAX {
+                assert!(
+                    now_ms - prev >= Transmission::EXCHANGE_LIFETIME_MS,
+                    "MID {mid} reused after {} ms (< {})",
+                    now_ms - prev,
+                    Transmission::EXCHANGE_LIFETIME_MS
+                );
+            }
+            last_used[mid] = now_ms;
+            now_ms += 5;
+        }
+    }
+
+    #[test]
+    fn mid_bucket_reuse_handles_nonzero_wrap_clock_saturation_and_jitter_failure() {
+        let mut ok_rng = |bytes: &mut [u8]| {
+            bytes.fill(0);
+            true
+        };
+        let mut fail_rng = |_bytes: &mut [u8]| false;
+
+        // Non-zero base_mid wraps 65535 -> 0 mid-bucket (offset 5536 inside bucket 0).
+        let mut ids = AppIds::new(
+            Some(Source::Io {
+                initial_mid: 60_000,
+            }),
+            None,
+        )
+        .unwrap();
+        for i in 0..65536 {
+            let now = if i == 65535 { 500_000 } else { 1_000 };
+            let mid = ids.next::<()>(now, &mut ok_rng).unwrap();
+            assert_eq!(mid.get(), 60_000u16.wrapping_add(i as u16));
+        }
+        // Bucket 0 ended at 1_000 ms, bucket 7 jumped to 500_000 ms.
+        // Rolling raw now_ms back below bucket_end_ms[0] + 247_000 still refuses.
+        assert_eq!(
+            ids.next::<()>(247_999, &mut ok_rng),
+            Err(super::super::Error::Identity(
+                IdentityError::MessageIdExhausted
+            ))
+        );
+        // Randomness failure at bucket entry (at_start == true) leaves all state untouched.
+        let before = (
+            ids.next_mid,
+            ids.used_buckets,
+            ids.bucket_end_ms,
+            ids.max_now_ms,
+        );
+        assert_eq!(
+            ids.next::<()>(248_000, &mut fail_rng),
+            Err(super::super::Error::Identity(
+                IdentityError::RandomnessUnavailable
+            ))
+        );
+        assert_eq!(
+            (
+                ids.next_mid,
+                ids.used_buckets,
+                ids.bucket_end_ms,
+                ids.max_now_ms
+            ),
+            before
+        );
+        // Succeeding at bucket entry reuses initial_mid (60_000) and latches max_now_ms.
+        assert_eq!(ids.next::<()>(248_000, &mut ok_rng).unwrap().get(), 60_000);
+        assert_eq!(ids.bucket_end_ms[0], 500_000);
+
+        // Randomness failure at bucket end leaves used_buckets bit clear.
+        for _ in 1..8191 {
+            ids.next::<()>(500_000, &mut ok_rng).unwrap();
+        }
+        assert_eq!(ids.used_buckets & 1, 0);
+        assert_eq!(
+            ids.next::<()>(500_000, &mut fail_rng),
+            Err(super::super::Error::Identity(
+                IdentityError::RandomnessUnavailable
+            ))
+        );
+        assert_eq!(ids.used_buckets & 1, 0);
+        assert_eq!(
+            ids.next::<()>(u64::MAX, &mut ok_rng).unwrap().get(),
+            60_000u16.wrapping_add(8191)
+        );
+        assert_eq!(ids.used_buckets & 1, 1);
+        assert_eq!(ids.bucket_end_ms[0], u64::MAX);
+
+        // Saturated clock fails closed on next wrap without overflow.
+        for _ in 8192..65536 {
+            ids.next::<()>(u64::MAX, &mut ok_rng).unwrap();
+        }
+        assert_eq!(
+            ids.next::<()>(u64::MAX, &mut ok_rng),
+            Err(super::super::Error::Identity(
+                IdentityError::MessageIdExhausted
+            ))
+        );
+    }
+
+    #[test]
+    fn mid_bucket_reuse_blocks_only_pending_con_in_target_bucket() {
+        use crate::message::{Code, Message, Type};
+        use crate::storage::{Endpoint, EngineBuilder, Memory, profiles};
+
+        struct DummyIo;
+        impl crate::storage::DatagramTransport for DummyIo {
+            type Error = ();
+        }
+
+        let mut engine = EngineBuilder::new()
+            .profile::<profiles::Constrained>()
+            .block_wise(false)
+            .build(Memory::<profiles::Constrained>::new())
+            .unwrap();
+        let mut io = DummyIo;
+        let peer7 = Endpoint::v4([192, 0, 2, 1], 5683);
+        let peer0 = Endpoint::v4([192, 0, 2, 2], 5683);
+
+        let mut ids = AppIds::new(Some(Source::Test), None).unwrap();
+        let mut last_bucket0 = MessageId::new(0);
+        let mut last_bucket7 = MessageId::new(0);
+        for i in 0..65536 {
+            let now_ms = (i as u64) * 5;
+            let mid = ids.next_for::<(), _, _>(&engine, &mut io, now_ms).unwrap();
+            if i == 8191 {
+                last_bucket0 = mid;
+            }
+            if i == 65535 {
+                last_bucket7 = mid;
+            }
+        }
+        // Bucket 0 ended at t = 8191 * 5 = 40,955 ms; at t = 327,680 ms it is > 286 s old.
+        let wrap_ms = 65536 * 5;
+
+        // A live PendingCon in bucket 7 must NOT block reusing expired bucket 0.
+        let tx7 = engine.acquire_tx().unwrap();
+        engine
+            .encode_tx(
+                tx7,
+                &Message::new(Type::Confirmable, Code::GET, last_bucket7),
+            )
+            .unwrap();
+        engine
+            .record_pending_con(tx7, peer7, last_bucket7, wrap_ms - 5, 0)
+            .unwrap();
+
+        // A live PendingCon in bucket 0 MUST block reusing bucket 0 until retired.
+        let tx0 = engine.acquire_tx().unwrap();
+        engine
+            .encode_tx(
+                tx0,
+                &Message::new(Type::Confirmable, Code::GET, last_bucket0),
+            )
+            .unwrap();
+        engine
+            .record_pending_con(tx0, peer0, last_bucket0, 40_955, 0)
+            .unwrap();
+        assert_eq!(
+            ids.next_for::<(), _, _>(&engine, &mut io, wrap_ms),
+            Err(super::super::Error::Identity(
+                IdentityError::MessageIdExhausted
+            ))
+        );
+
+        // Retiring the bucket-0 PendingCon unblocks bucket 0 while bucket-7 PendingCon stays live.
+        let retired = engine.take_pending_con(last_bucket0, peer0).unwrap();
+        engine.release_tx(retired).unwrap();
+        assert_eq!(
+            ids.next_for::<(), _, _>(&engine, &mut io, wrap_ms)
+                .unwrap()
+                .get(),
+            1
+        );
+        assert!(engine.pending_con(tx7).is_some());
     }
 }

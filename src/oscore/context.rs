@@ -194,6 +194,7 @@ pub struct BoundedSecurityContext<const REQUESTS: usize, T: OwnedToken = Token> 
     sender_reserved_end: u64,
     replay_left: u64,
     replay_bits: u32,
+    live_count: u32,
     live: [Option<LiveRequest<T>>; REQUESTS],
 }
 
@@ -228,7 +229,7 @@ impl<const REQUESTS: usize, T: OwnedToken> BoundedSecurityContext<REQUESTS, T> {
     pub(crate) fn into_token_storage<K: OwnedToken>(
         self,
     ) -> Result<BoundedSecurityContext<REQUESTS, K>, Error> {
-        if self.live.iter().any(Option::is_some) {
+        if self.live_count != 0 {
             return Err(Error::Context);
         }
         Ok(BoundedSecurityContext {
@@ -243,6 +244,7 @@ impl<const REQUESTS: usize, T: OwnedToken> BoundedSecurityContext<REQUESTS, T> {
             sender_reserved_end: self.sender_reserved_end,
             replay_left: self.replay_left,
             replay_bits: self.replay_bits,
+            live_count: 0,
             live: [None; REQUESTS],
         })
     }
@@ -323,6 +325,7 @@ impl<const REQUESTS: usize, T: OwnedToken> BoundedSecurityContext<REQUESTS, T> {
             sender_reserved_end: u64::MAX,
             replay_left: 0,
             replay_bits: 0,
+            live_count: 0,
             live: [None; REQUESTS],
         })
     }
@@ -488,7 +491,7 @@ impl<const REQUESTS: usize, T: OwnedToken> BoundedSecurityContext<REQUESTS, T> {
     }
 
     pub(crate) fn has_live_requests(&self) -> bool {
-        self.live.iter().any(Option::is_some)
+        self.live_count != 0
     }
 
     /// Remember `(token, request)` for the matching response.
@@ -515,38 +518,84 @@ impl<const REQUESTS: usize, T: OwnedToken> BoundedSecurityContext<REQUESTS, T> {
             notify_no_piv: false,
             notify_number: None,
         };
-        for row in &mut self.live {
-            if row.as_ref().is_some_and(|r| r.token == token) {
-                *row = Some(binding);
-                return Ok(());
+        let mut first_free = None;
+        for (idx, row) in self.live.iter_mut().enumerate() {
+            match row {
+                Some(r) if r.token == token => {
+                    *row = Some(binding);
+                    return Ok(());
+                }
+                None if first_free.is_none() => first_free = Some(idx),
+                _ => {}
             }
         }
-        for row in &mut self.live {
-            if row.is_none() {
-                *row = Some(binding);
-                return Ok(());
-            }
-        }
-        Err(Error::Saturated)
+        let Some(idx) = first_free else {
+            return Err(Error::Saturated);
+        };
+        self.live[idx] = Some(binding);
+        self.live_count += 1;
+        Ok(())
     }
 
     // A body request replaces only the latest response binding. Its parent
     // Observe registration and notification replay history remain authoritative.
     pub(crate) fn remember_download(&mut self, token: T, request: RequestRef) -> Result<(), Error> {
-        if let Some(row) = self
-            .live
-            .iter_mut()
-            .flatten()
-            .find(|row| row.token == token && row.observe)
-        {
-            row.request = request;
-            row.response_no_piv = false;
-            return Ok(());
+        let mut first_free = None;
+        for (idx, row) in self.live.iter_mut().enumerate() {
+            match row {
+                Some(r) if r.token == token => {
+                    if r.observe {
+                        r.request = request;
+                        r.response_no_piv = false;
+                    } else {
+                        *r = LiveRequest {
+                            token,
+                            request,
+                            observe: false,
+                            observe_request: None,
+                            response_no_piv: false,
+                            notify_no_piv: false,
+                            notify_number: None,
+                        };
+                    }
+                    return Ok(());
+                }
+                None if first_free.is_none() => first_free = Some(idx),
+                _ => {}
+            }
         }
-        self.remember(token, request)
+        let Some(idx) = first_free else {
+            return Err(Error::Saturated);
+        };
+        self.live[idx] = Some(LiveRequest {
+            token,
+            request,
+            observe: false,
+            observe_request: None,
+            response_no_piv: false,
+            notify_no_piv: false,
+            notify_number: None,
+        });
+        self.live_count += 1;
+        Ok(())
     }
 
+    pub(crate) fn lookup_with_observe(&self, token: T) -> Option<(RequestRef, Option<RequestRef>)> {
+        if self.live_count == 0 {
+            return None;
+        }
+        self.live
+            .iter()
+            .flatten()
+            .find(|row| row.token == token)
+            .map(|row| (row.request, row.observe_request))
+    }
+
+    #[cfg(test)]
     pub(crate) fn observe_request(&self, token: T) -> Option<RequestRef> {
+        if self.live_count == 0 {
+            return None;
+        }
         self.live
             .iter()
             .flatten()
@@ -555,6 +604,9 @@ impl<const REQUESTS: usize, T: OwnedToken> BoundedSecurityContext<REQUESTS, T> {
     }
 
     pub(crate) fn response_without_piv_fresh(&self, token: T) -> Result<(), Error> {
+        if self.live_count == 0 {
+            return Err(Error::Context);
+        }
         let row = self
             .live
             .iter()
@@ -569,13 +621,19 @@ impl<const REQUESTS: usize, T: OwnedToken> BoundedSecurityContext<REQUESTS, T> {
     }
 
     pub(crate) fn accept_response_without_piv(&mut self, token: T) -> Result<(), Error> {
-        self.response_without_piv_fresh(token)?;
-        self.live
+        if self.live_count == 0 {
+            return Err(Error::Context);
+        }
+        let row = self
+            .live
             .iter_mut()
             .flatten()
             .find(|row| row.token == token)
-            .ok_or(Error::Context)?
-            .response_no_piv = true;
+            .ok_or(Error::Context)?;
+        if row.response_no_piv {
+            return Err(Error::Replay);
+        }
+        row.response_no_piv = true;
         Ok(())
     }
 
@@ -583,6 +641,9 @@ impl<const REQUESTS: usize, T: OwnedToken> BoundedSecurityContext<REQUESTS, T> {
     /// Observe download follow-ups retain the original registration separately.
     #[must_use]
     pub fn lookup(&self, token: T) -> Option<RequestRef> {
+        if self.live_count == 0 {
+            return None;
+        }
         self.live
             .iter()
             .find_map(|row| row.and_then(|r| (r.token == token).then_some(r.request)))
@@ -591,6 +652,9 @@ impl<const REQUESTS: usize, T: OwnedToken> BoundedSecurityContext<REQUESTS, T> {
     /// Whether this Token retains an Observe registration, including during body downloads.
     #[must_use]
     pub fn is_observe(&self, token: T) -> bool {
+        if self.live_count == 0 {
+            return false;
+        }
         self.live
             .iter()
             .any(|row| row.is_some_and(|r| r.token == token && r.observe))
@@ -598,8 +662,12 @@ impl<const REQUESTS: usize, T: OwnedToken> BoundedSecurityContext<REQUESTS, T> {
 
     /// Remove and return a request binding.
     pub fn take(&mut self, token: T) -> Option<RequestRef> {
+        if self.live_count == 0 {
+            return None;
+        }
         for row in &mut self.live {
             if row.as_ref().is_some_and(|r| r.token == token) {
+                self.live_count -= 1;
                 return row.take().map(|r| r.request);
             }
         }
@@ -608,6 +676,9 @@ impl<const REQUESTS: usize, T: OwnedToken> BoundedSecurityContext<REQUESTS, T> {
 
     /// Read-only admission check; App commits only after response ACK succeeds.
     pub(crate) fn notification_fresh(&self, token: T, piv: Option<PartialIv>) -> Result<(), Error> {
+        if self.live_count == 0 {
+            return Err(Error::Context);
+        }
         let row = self
             .live
             .iter()
@@ -631,12 +702,20 @@ impl<const REQUESTS: usize, T: OwnedToken> BoundedSecurityContext<REQUESTS, T> {
     /// IV) is not a notification for this budget — App does not call this
     /// with `None` for that ACK.
     pub fn accept_notification(&mut self, token: T, piv: Option<PartialIv>) -> Result<(), Error> {
-        self.notification_fresh(token, piv)?;
+        if self.live_count == 0 {
+            return Err(Error::Context);
+        }
         let row = self
             .live
             .iter_mut()
             .find_map(|row| row.as_mut().filter(|r| r.token == token))
             .ok_or(Error::Context)?;
+        if match piv {
+            None => row.notify_no_piv,
+            Some(piv) => row.notify_number.is_some_and(|n| piv.seq() <= n),
+        } {
+            return Err(Error::Replay);
+        }
         match piv {
             None => row.notify_no_piv = true,
             Some(piv) => row.notify_number = Some(piv.seq()),

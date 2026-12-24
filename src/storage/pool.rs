@@ -72,6 +72,7 @@ pub struct DatagramPool<const SLOTS: usize, const BYTES: usize> {
     lens: [usize; SLOTS],
     endpoints: [Option<Endpoint>; SLOTS],
     pending: [Option<PendingMark>; SLOTS],
+    pending_count: usize,
     occ: Occupancy<SLOTS>,
 }
 
@@ -84,8 +85,21 @@ impl<const SLOTS: usize, const BYTES: usize> DatagramPool<SLOTS, BYTES> {
             lens: [0; SLOTS],
             endpoints: [None; SLOTS],
             pending: [None; SLOTS],
+            pending_count: 0,
             occ: Occupancy::new(),
         }
+    }
+
+    /// Whether any occupied slot currently carries a pending-CON mark.
+    #[must_use]
+    pub const fn has_pending(&self) -> bool {
+        self.pending_count != 0
+    }
+
+    /// Number of occupied slots currently carrying a pending-CON mark.
+    #[must_use]
+    pub const fn pending_count(&self) -> usize {
+        self.pending_count
     }
 
     /// Bytes available in each slot.
@@ -232,7 +246,11 @@ impl<const SLOTS: usize, const BYTES: usize> DatagramPool<SLOTS, BYTES> {
                 SlotError::InvalidSlot
             });
         }
-        self.pending[id.index()] = Some(PendingMark::new(message_id, rto));
+        let slot = &mut self.pending[id.index()];
+        if slot.is_none() {
+            self.pending_count += 1;
+        }
+        *slot = Some(PendingMark::new(message_id, rto));
         Ok(())
     }
 
@@ -245,7 +263,9 @@ impl<const SLOTS: usize, const BYTES: usize> DatagramPool<SLOTS, BYTES> {
                 SlotError::InvalidSlot
             });
         }
-        self.pending[id.index()] = None;
+        if self.pending[id.index()].take().is_some() {
+            self.pending_count -= 1;
+        }
         Ok(())
     }
 
@@ -285,24 +305,36 @@ impl<const SLOTS: usize, const BYTES: usize> DatagramPool<SLOTS, BYTES> {
     /// Scans the configured slot count (O(n)).
     #[must_use]
     pub fn lookup_pending(&self, message_id: MessageId, endpoint: Endpoint) -> Option<SlotId> {
-        (0..SLOTS).find_map(|i| {
+        let mut remaining = self.pending_count;
+        if remaining == 0 {
+            return None;
+        }
+        for i in 0..SLOTS {
             let id = SlotId::from_index(i);
-            if self.pending_mid(id) == Some(message_id)
+            let Some(mark) = self.pending_mark(id) else {
+                continue;
+            };
+            if mark.message_id == message_id
                 && self.endpoint(id) == Some(endpoint)
-                && self.pending_rto(id).is_some_and(PendingRto::is_started)
+                && mark.rto.is_started()
             {
-                Some(id)
-            } else {
-                None
+                return Some(id);
             }
-        })
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+        None
     }
 
     fn reset(&mut self, id: SlotId) {
         let idx = id.index();
         self.lens[idx] = 0;
         self.endpoints[idx] = None;
-        self.pending[idx] = None;
+        if self.pending[idx].take().is_some() {
+            self.pending_count -= 1;
+        }
     }
 }
 
@@ -373,6 +405,8 @@ pub(crate) trait DatagramBytes {
     ) -> Result<(), SlotError>;
     fn clear_pending_mid(&mut self, id: SlotId) -> Result<(), SlotError>;
     fn lookup_pending(&self, message_id: MessageId, endpoint: Endpoint) -> Option<SlotId>;
+    fn has_pending(&self) -> bool;
+    fn pending_count(&self) -> usize;
     fn access(&mut self, id: SlotId) -> Result<Access<'_>, SlotError>;
     fn access_mut(&mut self, id: SlotId) -> Result<AccessMut<'_>, SlotError>;
 }
@@ -454,6 +488,13 @@ impl<const SLOTS: usize, const BYTES: usize> DatagramBytes for DatagramPool<SLOT
 
     fn lookup_pending(&self, message_id: MessageId, endpoint: Endpoint) -> Option<SlotId> {
         DatagramPool::lookup_pending(self, message_id, endpoint)
+    }
+
+    fn has_pending(&self) -> bool {
+        DatagramPool::has_pending(self)
+    }
+    fn pending_count(&self) -> usize {
+        DatagramPool::pending_count(self)
     }
 
     fn access(&mut self, id: SlotId) -> Result<Access<'_>, SlotError> {
@@ -558,7 +599,8 @@ impl<const SLOTS: usize, const BYTES: usize, T: OwnedToken> BodyPool<SLOTS, BYTE
     }
 
     /// Replace the sidecar on an occupied slot.
-    /// Preserves payload bytes, materializing borrowed backing before replacement.
+    /// Preserves payload bytes. A plain Q response can attach its selection
+    /// without materializing the same slot's immutable bytes.
     pub fn set_transfer(
         &mut self,
         id: SlotId,
@@ -571,8 +613,19 @@ impl<const SLOTS: usize, const BYTES: usize, T: OwnedToken> BodyPool<SLOTS, BYTE
                 SlotError::InvalidSlot
             });
         }
-        self.materialize(id.index());
-        self.transfers[id.index()] = Some(transfer.without_static_body());
+        let mut next = transfer.without_static_body();
+        if next.plain_q_snapshot()
+            && let Some(current) = self.transfers[id.index()].as_ref()
+            && current.role() == next.role()
+            && current.key() == next.key()
+            && let Some(body) = current.static_body()
+            && next.filled() == body.len()
+        {
+            next.retain_static_body(body);
+        } else {
+            self.materialize(id.index());
+        }
+        self.transfers[id.index()] = Some(next);
         Ok(())
     }
 
@@ -621,24 +674,52 @@ impl<const SLOTS: usize, const BYTES: usize, T: OwnedToken> BodyPool<SLOTS, BYTE
     /// O(n) in slot count.
     #[must_use]
     pub fn lookup(&self, key: BlockKey<T>) -> Option<SlotId> {
-        (0..SLOTS).find_map(|i| {
+        let mut remaining = self.occ.occupied_count();
+        if remaining == 0 {
+            return None;
+        }
+        for i in 0..SLOTS {
             let id = SlotId::from_index(i);
-            match self.transfer_ref(id) {
-                Some(t) if t.key() == key => Some(id),
-                _ => None,
+            if !self.occ.is_occupied(id) {
+                continue;
             }
-        })
+            if let Some(t) = self.transfers[i].as_ref()
+                && t.key() == key
+            {
+                return Some(id);
+            }
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+        None
     }
 
     /// Occupied body with the exact key and transfer role.
     #[must_use]
     pub fn lookup_role(&self, key: BlockKey<T>, role: BlockRole) -> Option<SlotId> {
-        (0..SLOTS).find_map(|i| {
+        let mut remaining = self.occ.occupied_count();
+        if remaining == 0 {
+            return None;
+        }
+        for i in 0..SLOTS {
             let id = SlotId::from_index(i);
-            self.transfer_ref(id)
-                .filter(|transfer| transfer.key() == key && transfer.role() == role)
-                .map(|_| id)
-        })
+            if !self.occ.is_occupied(id) {
+                continue;
+            }
+            if let Some(transfer) = self.transfers[i].as_ref()
+                && transfer.key() == key
+                && transfer.role() == role
+            {
+                return Some(id);
+            }
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+        None
     }
 
     /// Occupied slot with the same present Request-Tag / ETag and endpoint.
@@ -647,13 +728,26 @@ impl<const SLOTS: usize, const BYTES: usize, T: OwnedToken> BodyPool<SLOTS, BYTE
         if key.identity().is_absent() {
             return None;
         }
-        (0..SLOTS).find_map(|i| {
+        let mut remaining = self.occ.occupied_count();
+        if remaining == 0 {
+            return None;
+        }
+        for i in 0..SLOTS {
             let id = SlotId::from_index(i);
-            match self.transfer_ref(id) {
-                Some(t) if same_body_identity(t, key, role) => Some(id),
-                _ => None,
+            if !self.occ.is_occupied(id) {
+                continue;
             }
-        })
+            if let Some(t) = self.transfers[i].as_ref()
+                && same_body_identity(t, key, role)
+            {
+                return Some(id);
+            }
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+        None
     }
 
     /// Admit an incoming Block / Q-Block body: acquire a slot and write the first block.
@@ -798,7 +892,7 @@ impl<const SLOTS: usize, const BYTES: usize, T: OwnedToken> BodyPool<SLOTS, BYTE
     /// Reserve an outgoing Block2/Q-Block2 slot backed by immutable static bytes.
     ///
     /// Byte limits, occupied-slot counts and backing allocation are unchanged.
-    /// Writable access or sidecar replacement copies into that existing backing;
+    /// Writable access or incompatible sidecar replacement copies into that existing backing;
     /// ordinary reads and outgoing progress do not copy the body. Other roles
     /// are refused with [`BlockTransferError::IdentityMismatch`].
     pub fn start_outgoing_static(

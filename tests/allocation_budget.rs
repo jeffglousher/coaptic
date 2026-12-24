@@ -142,21 +142,89 @@ fn exercise<T: OwnedToken>(c: Capacities, attempts: usize) {
 
 #[test]
 fn exact_budget_and_every_allocation_failure_without_bodies() {
-    exercise::<Token>(Capacities::from_profile::<profiles::Constrained>(), 16);
-    exercise::<Token>(Capacities::from_profile::<profiles::Default>(), 20);
+    // Flattened pools use constant allocations regardless of slot count:
+    // RX dgram (4) + TX dgram (4) + dedup (3) + observe (2) + exchange (2) = 15.
+    exercise::<Token>(Capacities::from_profile::<profiles::Constrained>(), 15);
+    exercise::<Token>(Capacities::from_profile::<profiles::Default>(), 15);
 }
 
 #[test]
 fn exact_budget_and_every_allocation_failure_with_bodies() {
+    // Adding RX body (4) + TX body (4) gives 23 constant allocations.
     exercise::<Token>(
         Capacities::from_profile::<profiles::Constrained>()
             .with_block_wise::<profiles::Constrained>(),
-        24,
+        23,
     );
     exercise::<Token>(
         Capacities::from_profile::<profiles::Default>().with_block_wise::<profiles::Default>(),
-        30,
+        23,
     );
+}
+
+#[test]
+fn asymmetric_and_static_tx_body_pools_have_exact_budgets_and_refusals() {
+    use coaptic::Endpoint;
+    use coaptic::error::BlockTransferError;
+    use coaptic::storage::{BlockKey, BodySlots, SlotError};
+
+    let base = Capacities::from_profile::<profiles::Default>();
+    let rx_only = base.with_rx_bodies(2, 4 * 1024);
+    let tx_only = base.with_tx_bodies(2, 128 * 1024);
+    exercise::<Token>(rx_only, 19);
+    exercise::<Token>(tx_only, 19);
+
+    let full_tx_bytes = AllocMemory::<Token>::required_heap_bytes(tx_only).unwrap();
+    let static_tx_bytes = AllocMemory::<Token>::required_heap_bytes_static_tx(tx_only).unwrap();
+    assert_eq!(full_tx_bytes - static_tx_bytes, 2 * 128 * 1024);
+
+    // Static-only TX body pool omits the flat payload buffer allocation (18 allocs total).
+    let (result, record) = track(None, || {
+        let memory = AllocMemory::<Token>::try_new_static_tx(tx_only, static_tx_bytes)?;
+        let mut app = App::profile::<profiles::Default>()
+            .block_wise::<true>()
+            .allow_unprotected()
+            .deterministic_for_tests()
+            .bind_storage((), memory)?;
+        let engine = app.engine_mut();
+        let key = BlockKey::new(
+            Token::new(&[1]).unwrap(),
+            Endpoint::v4([127, 0, 0, 1], 5683),
+        );
+        static LARGE: [u8; 128 * 1024] = [0x5a; 128 * 1024];
+        // Static outgoing transfer succeeds without copying or allocating.
+        let id = engine.start_static_block2(key, &LARGE, 6).unwrap();
+        assert_eq!(engine.tx_body_payload(id), Some(LARGE.as_slice()));
+        assert_eq!(
+            engine.storage_mut().access_tx_body_mut(id).unwrap_err(),
+            SlotError::InvalidSlot
+        );
+        engine.release_tx_body(id).unwrap();
+        // Copying outgoing transfer refuses explicitly without allocating.
+        let copy_err = engine.start_block2(key, &[1, 2, 3, 4], 6).unwrap_err();
+        assert_eq!(copy_err, BlockTransferError::Overflow);
+        // RX body pool is absent, so incoming block assembly refuses explicitly.
+        assert_eq!(engine.capacities().rx_body_slots, None);
+        assert!(engine.storage_mut().rx_body().is_none());
+        Ok::<_, BuildError>(())
+    });
+    assert_eq!(result, Ok(()));
+    assert_eq!(record.requested, static_tx_bytes);
+    assert_eq!(record.attempts, 18);
+    assert_eq!(record.live, 0);
+
+    // Budget refusal precedes every allocation for static-only TX pools too.
+    let (err, rec) = track(None, || {
+        AllocMemory::<Token>::try_new_static_tx(tx_only, static_tx_bytes - 1).unwrap_err()
+    });
+    assert_eq!(
+        err,
+        BuildError::HeapBudgetExceeded {
+            required: static_tx_bytes,
+            limit: static_tx_bytes - 1
+        }
+    );
+    assert_eq!(rec.attempts, 0);
 }
 
 #[test]
@@ -402,25 +470,25 @@ fn scratch_limit_refuses_before_entropy_and_recovers_at_exact_limit() {
 fn zero_and_asymmetric_tables_have_exact_requests_and_recover() {
     let mut c = Capacities::from_profile::<profiles::Default>();
     c.rx_datagram_slots = 1;
-    // One RX owner needs metadata, occupied, pin and one payload request (4).
-    // Each nonempty table adds exactly metadata + occupancy (2).
+    // Each nonempty pool allocates flat payload, metadata, occupied, pin (4).
+    // Dedup allocates entries + scan + occupancy (3); observe/exchange allocate entries + occupancy (2).
     for (dedup, observe, tx, attempts) in [
         (0, 0, 0, 4),
-        (1, 0, 0, 6),
+        (1, 0, 0, 7),
         (0, 2, 0, 6),
-        (0, 0, 3, 12),
-        (1, 2, 3, 16),
-        (3, 1, 1, 14),
+        (0, 0, 3, 10),
+        (1, 2, 3, 15),
+        (3, 1, 1, 15),
     ] {
         c.dedup_entries = dedup;
         c.observe_entries = observe;
         c.tx_datagram_slots = tx;
         exercise::<Token>(c, attempts);
-        // Asymmetric real body pools retain both pin arrays: 4 + 6 requests.
+        // Each nonempty body pool adds flat payload, metadata, occupied, pin (4 + 4 = 8).
         let mut bodies = c.with_block_wise::<profiles::Default>();
         bodies.rx_body_slots = Some(1);
         bodies.tx_body_slots = Some(3);
-        exercise::<Token>(bodies, attempts + 10);
+        exercise::<Token>(bodies, attempts + 8);
     }
     c.rx_datagram_slots = 0;
     c.tx_datagram_slots = 0;
@@ -438,6 +506,6 @@ fn zero_and_asymmetric_tables_have_exact_requests_and_recover() {
 fn selected_token_layout_has_exact_requests_and_failure_recovery() {
     exercise::<coaptic::message::extended::Token<32>>(
         Capacities::from_profile::<profiles::Default>().with_block_wise::<profiles::Default>(),
-        30,
+        23,
     );
 }

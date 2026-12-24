@@ -493,6 +493,42 @@ fn unrecognized_critical_option_is_bad_option() {
     assert_eq!(app.engine_mut().tx_occupied(), 0);
 }
 
+#[test]
+fn unrecognized_critical_non_is_reset_and_next_request_recovers() {
+    let peer = Endpoint::v4([192, 0, 2, 1], 5683);
+    let mid = MessageId::new(91);
+    let options = [
+        Opt::uri_path("sensors"),
+        Opt::uri_path("temp"),
+        Opt::new(OptionNumber::new(65003), &[]),
+    ];
+    let request = Message::new(Type::NonConfirmable, Code::GET, mid)
+        .with_token(Token::from_checked(b"probe"))
+        .with_options(&options);
+    let mut wire = [0; 256];
+    let len = encode(&request, &mut wire).unwrap();
+    let mut app = app_with_site(Loopback {
+        inbox: Some((peer, wire, len)),
+        last_send: None,
+    });
+
+    app.poll(0).unwrap();
+    let (dest, sent, len) = app.transport().last_send.unwrap();
+    assert_eq!(dest, peer);
+    assert_eq!(len, 4);
+    let reset = decode(&sent[..len]).unwrap();
+    assert_eq!(reset.ty(), Type::Reset);
+    assert_eq!(reset.code(), Code::EMPTY);
+    assert_eq!(reset.message_id(), mid);
+    assert_eq!(app.engine_mut().rx_occupied(), 0);
+    assert_eq!(app.engine_mut().tx_occupied(), 0);
+
+    let (wire, len) = encode_req_extra(Code::GET, &["sensors", "temp"], &[], &[]);
+    app.transport_mut().inbox = Some((peer, wire, len));
+    app.poll(1).unwrap();
+    assert_eq!(last_reply(&app).code, Code::CONTENT);
+}
+
 #[cfg(feature = "oscore")]
 #[test]
 fn protected_unknown_critical_option_replays_the_authenticated_refusal() {
@@ -1012,7 +1048,7 @@ fn separate_classic_block_refuses_a_full_body_pool_then_retries_held_wire_bytes(
     {
         let work = app.engine().work_metrics();
         assert_eq!(work.body_snapshot_bytes, 0);
-        assert_eq!(work.block_tx_staged_bytes, (LARGE.len() - 1024) as u64);
+        assert_eq!(work.block_tx_staged_bytes, 0);
     }
 }
 
@@ -1923,7 +1959,7 @@ fn discovery_uri_empty_catalog_needs_no_scratch() {
 }
 
 #[test]
-fn discovery_uri_wire_reply_ignores_unsupported_unicast_filter() {
+fn discovery_uri_wire_reply_applies_query_filters() {
     let peer = Endpoint::v4([192, 0, 2, 1], 5683);
     let query = [Opt::uri_query("rt=missing")];
     let (wire, n) = encode_req_extra(Code::GET, &[".well-known", "core"], &query, &[]);
@@ -1943,7 +1979,27 @@ fn discovery_uri_wire_reply_ignores_unsupported_unicast_filter() {
     let parsed = last_reply(&app);
     assert_eq!(parsed.code, Code::CONTENT);
     assert_eq!(parsed.content_format, Some(ContentFormat::LINK_FORMAT));
-    assert_eq!(&parsed.payload[..parsed.payload_len], b"</a%2Fb>,</>");
+    assert!(parsed.payload[..parsed.payload_len].is_empty());
+
+    let query = [Opt::uri_query("href=/a%2F*")];
+    let (mut wire, n) = encode_req_extra(Code::GET, &[".well-known", "core"], &query, &[]);
+    wire[2..4].copy_from_slice(&0x1002u16.to_be_bytes());
+    app.io.inbox = Some((peer, wire, n));
+    app.poll(1).unwrap();
+    let parsed = last_reply(&app);
+    assert_eq!(parsed.code, Code::CONTENT);
+    assert_eq!(parsed.content_format, Some(ContentFormat::LINK_FORMAT));
+    assert_eq!(&parsed.payload[..parsed.payload_len], b"</a%2Fb>");
+
+    let query = [Opt::uri_query("href=/")];
+    let (mut wire, n) = encode_req_extra(Code::GET, &[".well-known", "core"], &query, &[]);
+    wire[2..4].copy_from_slice(&0x1003u16.to_be_bytes());
+    app.io.inbox = Some((peer, wire, n));
+    app.poll(2).unwrap();
+    let parsed = last_reply(&app);
+    assert_eq!(parsed.code, Code::CONTENT);
+    assert_eq!(parsed.content_format, Some(ContentFormat::LINK_FORMAT));
+    assert_eq!(&parsed.payload[..parsed.payload_len], b"</>");
 }
 
 #[test]
@@ -2740,6 +2796,212 @@ fn block1_incomplete_is_continue() {
 }
 
 #[test]
+fn block1_option_storage_refusal_does_not_advertise_a_body_limit() {
+    let query = core::str::from_utf8(&[b'x'; 250]).unwrap();
+    let block = BlockValue::from_size(0, true, 16).unwrap().encode();
+    let opts = [
+        Opt::uri_path("leds"),
+        Opt::uri_path("0"),
+        Opt::uri_query(query),
+        Opt::uri_query(query),
+        Opt::block1(&block),
+    ];
+    let request = Message::new(Type::Confirmable, Code::PUT, MessageId::new(17))
+        .with_token(Token::from_checked(&[7]))
+        .with_options(&opts)
+        .with_payload(&[3; 16]);
+    let mut wire = [0; WIRE];
+    let n = encode(&request, &mut wire).unwrap();
+    let mut app = App::profile::<profiles::Default>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .route(LED_PATH, put(put_body))
+        .allow_unprotected()
+        .bind(WideLoopback {
+            inbox: Some((Endpoint::v4([192, 0, 2, 1], 5683), wire, n)),
+            ..WideLoopback::default()
+        })
+        .unwrap();
+    app.poll(0).unwrap();
+    let reply = last_wide(&app);
+    assert_eq!(reply.code(), Code::REQUEST_ENTITY_TOO_LARGE);
+    assert!(reply.block1().is_none());
+    assert!(reply.size1().is_none());
+}
+
+#[cfg(feature = "oscore")]
+#[test]
+fn protected_block1_limit_is_in_the_authenticated_reply() {
+    use crate::oscore::{DeriveParams, SecurityContext};
+    let context = |sender, recipient| {
+        SecurityContext::derive(DeriveParams {
+            master_secret: &[3; 16],
+            master_salt: &[],
+            sender_id: sender,
+            recipient_id: recipient,
+            id_context: &[],
+        })
+        .unwrap()
+    };
+    let mut client = context(&[1], &[2]);
+    let peer = Endpoint::v4([192, 0, 2, 1], 5683);
+    let mut app = App::profile::<profiles::WithRxBody<profiles::Constrained, 1, 1024>>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .route(LED_PATH, put(put_body))
+        .allow_unprotected()
+        .bind(Loopback::default())
+        .unwrap();
+    app.set_oscore(&mut Some(context(&[2], &[1]))).unwrap();
+    let token = Token::from_checked(&[7]);
+    for num in 0..=16u16 {
+        let block = BlockValue::from_size(u32::from(num), num < 16, 64)
+            .unwrap()
+            .encode();
+        let opts = [
+            Opt::uri_path("leds"),
+            Opt::uri_path("0"),
+            Opt::block1(&block),
+        ];
+        let request = Message::new(Type::Confirmable, Code::PUT, MessageId::new(17 + num))
+            .with_token(token)
+            .with_options(&opts)
+            .with_payload(&[3; 64]);
+        let mut wire = [0; 256];
+        let n = client.protect_request(&request, &mut wire).unwrap();
+        app.transport_mut().inbox = Some((peer, wire, n));
+        app.transport_mut().last_send = None;
+        app.poll(u64::from(num)).unwrap();
+        let (_, packet, len) = app.transport().last_send.unwrap();
+        let outer = decode(&packet[..len]).unwrap();
+        assert!(outer.oscore().is_some());
+        assert!(outer.size1().is_none());
+        let mut scratch = [0; 256];
+        let reply = client
+            .unprotect_response(&outer, client.lookup(token).unwrap(), &mut scratch)
+            .unwrap();
+        if num < 16 {
+            assert_eq!(reply.code(), Code::CONTINUE);
+            assert!(reply.size1().is_none());
+        } else {
+            assert_eq!(reply.code(), Code::REQUEST_ENTITY_TOO_LARGE);
+            assert!(reply.block1().is_none());
+            assert_eq!(reply.size1(), Some(Ok(1024)));
+        }
+    }
+    assert!(
+        app.engine()
+            .rx_body_transfer(crate::storage::SlotId::from_index(0))
+            .is_none()
+    );
+}
+
+#[test]
+fn block1_known_limit_advertises_the_receive_body_size() {
+    type Profile = profiles::WithRxBody<profiles::Constrained, 1, 1024>;
+    let mut app = App::profile::<Profile>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .route(LED_PATH, put(put_body))
+        .allow_unprotected()
+        .bind(Loopback {
+            inbox: None,
+            last_send: None,
+        })
+        .expect("bind");
+    let peer = Endpoint::v4([192, 0, 2, 1], 5683);
+    for num in (0..=16u16).chain([16]) {
+        let mid = 0x1070 + num;
+        let more = num < 16;
+        let (wire, n) =
+            encode_req_block1(Code::PUT, LED_PATH, &[7; 64], u32::from(num), more, 64, mid);
+        app.transport_mut().inbox = Some((peer, wire, n));
+        app.transport_mut().last_send = None;
+        app.poll(u64::from(mid)).expect("poll");
+        let (to, packet, len) = app.transport().last_send.expect("reply");
+        let reply = decode(&packet[..len]).expect("decode");
+        assert_eq!(to, peer);
+        assert_eq!(reply.message_id(), MessageId::new(mid));
+        assert_eq!(reply.ty(), Type::Acknowledgement);
+        if more {
+            assert_eq!(reply.code(), Code::CONTINUE);
+            assert!(reply.size1().is_none());
+        } else {
+            assert_eq!(reply.code(), Code::REQUEST_ENTITY_TOO_LARGE);
+            assert!(reply.block1().is_none());
+            assert_eq!(reply.size1(), Some(Ok(1024)));
+        }
+    }
+    let next = Endpoint::v4([192, 0, 2, 2], 5683);
+    for (num, more, code) in [(0, true, Code::CONTINUE), (1, false, Code::CHANGED)] {
+        let mid = 0x1100 + num;
+        let (wire, n) =
+            encode_req_block1(Code::PUT, LED_PATH, &[9; 16], u32::from(num), more, 16, mid);
+        app.transport_mut().inbox = Some((next, wire, n));
+        app.transport_mut().last_send = None;
+        app.poll(u64::from(mid)).unwrap();
+        let (to, bytes, len) = app.transport().last_send.unwrap();
+        let reply = decode(&bytes[..len]).unwrap();
+        assert_eq!(to, next);
+        assert_eq!(reply.code(), code);
+        if !more {
+            assert_eq!(reply.payload(), &[9; 32]);
+        }
+    }
+}
+
+#[test]
+fn block1_full_pool_preserves_the_owner_and_admits_the_refused_peer_after_release() {
+    let first = Endpoint::v4([192, 0, 2, 1], 5683);
+    let second = Endpoint::v4([192, 0, 2, 2], 5683);
+    let mut app = App::profile::<profiles::Constrained>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .route(&["leds", "0"], put(put_body))
+        .allow_unprotected()
+        .bind(Loopback {
+            inbox: None,
+            last_send: None,
+        })
+        .expect("bind");
+
+    for (index, (peer, value, num, more, expected)) in [
+        (first, 1, 0, true, Code::CONTINUE),
+        (second, 2, 0, true, Code::REQUEST_ENTITY_TOO_LARGE),
+        (second, 3, 1, false, Code::REQUEST_ENTITY_INCOMPLETE),
+        (first, 2, 1, false, Code::CHANGED),
+        (second, 4, 0, true, Code::CONTINUE),
+        (second, 5, 1, false, Code::CHANGED),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mid = 0x1040 + index as u16;
+        let (wire, n) = encode_req_block1(Code::PUT, LED_PATH, &[value; 16], num, more, 16, mid);
+        app.transport_mut().inbox = Some((peer, wire, n));
+        app.transport_mut().last_send = None;
+        app.poll(index as u64).expect("poll");
+        let (to, packet, len) = app.transport().last_send.expect("reply");
+        let reply = decode(&packet[..len]).expect("decode");
+        assert_eq!(to, peer);
+        assert_eq!(reply.ty(), Type::Acknowledgement);
+        assert_eq!(reply.message_id(), MessageId::new(mid));
+        assert_eq!(reply.token(), Token::new(&[0xA1]).expect("token"));
+        assert_eq!(reply.code(), expected);
+        if expected == Code::REQUEST_ENTITY_TOO_LARGE {
+            assert!(reply.block1().is_none());
+            assert!(reply.size1().is_none());
+        }
+        if expected == Code::CHANGED {
+            assert_eq!(reply.payload().len(), 32);
+            assert_eq!(&reply.payload()[..16], &[value - 1; 16]);
+            assert_eq!(&reply.payload()[16..], &[value; 16]);
+        }
+    }
+    assert_eq!(app.metrics().saturated, 1);
+}
+
+#[test]
 fn block1_acked_num_retransmit_is_continue() {
     let peer = Endpoint::v4([192, 0, 2, 1], 5683);
     let payload = [0xABu8; 16];
@@ -3033,6 +3295,93 @@ fn qblock1_complete_exposes_body() {
 }
 
 #[test]
+fn qblock1_full_pool_refusal_preserves_the_admitted_upload_and_allows_reuse() {
+    let first = Endpoint::v4([192, 0, 2, 1], 5683);
+    let second = Endpoint::v4([192, 0, 2, 2], 5683);
+    let mut app = App::profile::<profiles::Constrained>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .route(LED_PATH, put(put_body))
+        .allow_unprotected()
+        .bind(Loopback::default())
+        .unwrap();
+
+    for (step, (peer, num, value, expected)) in [
+        (first, 0, 1, Code::EMPTY),
+        (second, 0, 3, Code::REQUEST_ENTITY_TOO_LARGE),
+        (first, 1, 2, Code::CHANGED),
+        (second, 0, 3, Code::EMPTY),
+        (second, 1, 4, Code::CHANGED),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mid = 0x1040 + step as u16;
+        let (wire, len) = encode_block_req(q_block1(&[value; 16], num, num == 0, mid, 32));
+        app.transport_mut().inbox = Some((peer, wire, len));
+        app.poll(step as u64).unwrap();
+        let (dest, wire, len) = app.transport_mut().last_send.take().unwrap();
+        let reply = decode(&wire[..len]).unwrap();
+        assert_eq!(dest, peer);
+        assert_eq!(reply.ty(), Type::Acknowledgement);
+        assert_eq!(reply.message_id(), MessageId::new(mid));
+        assert_eq!(reply.code(), expected);
+        assert!(reply.q_block1().is_none());
+        assert!(reply.size1().is_none());
+        if expected == Code::CHANGED {
+            assert_eq!(reply.payload().len(), 32);
+            assert_eq!(&reply.payload()[..16], &[value - 1; 16]);
+            assert_eq!(&reply.payload()[16..], &[value; 16]);
+        }
+    }
+    assert_eq!(app.metrics().saturated, 1);
+}
+
+#[test]
+fn qblock1_rejects_known_oversize_before_requiring_a_body_slot() {
+    type Profile = profiles::WithRxBody<profiles::Constrained, 1, 1024>;
+    let too_large = Endpoint::v4([192, 0, 2, 1], 5683);
+    let acceptable = Endpoint::v4([192, 0, 2, 2], 5683);
+    let mut app = App::profile::<Profile>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .route(LED_PATH, put(put_body))
+        .allow_unprotected()
+        .bind(Loopback::default())
+        .unwrap();
+
+    for (step, (peer, num, size, expected)) in [
+        (too_large, 0, 1040, Code::REQUEST_ENTITY_TOO_LARGE),
+        (acceptable, 0, 32, Code::EMPTY),
+        (acceptable, 1, 32, Code::CHANGED),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mid = 0x1050 + step as u16;
+        let (wire, len) = encode_block_req(q_block1(&[5; 16], num, num == 0, mid, size));
+        app.transport_mut().inbox = Some((peer, wire, len));
+        app.poll(step as u64).unwrap();
+        let (dest, wire, len) = app.transport_mut().last_send.take().unwrap();
+        let reply = decode(&wire[..len]).unwrap();
+        assert_eq!(dest, peer);
+        assert_eq!(reply.ty(), Type::Acknowledgement);
+        assert_eq!(reply.message_id(), MessageId::new(mid));
+        assert_eq!(reply.code(), expected);
+        assert!(reply.q_block1().is_none());
+        if expected == Code::REQUEST_ENTITY_TOO_LARGE {
+            assert_eq!(reply.size1(), Some(Ok(1024)));
+        } else {
+            assert!(reply.size1().is_none());
+        }
+        if expected == Code::CHANGED {
+            assert_eq!(reply.payload(), &[5; 32]);
+        }
+    }
+    assert_eq!(app.metrics().saturated, 0);
+}
+
+#[test]
 fn qblock1_holes_are_request_entity_incomplete() {
     let peer = Endpoint::v4([192, 0, 2, 1], 5683);
     let first = [0x11u8; 16];
@@ -3189,6 +3538,55 @@ impl Default for WideLoopback {
             send_lens: [0; 4],
             send_n: 0,
         }
+    }
+}
+
+struct QWideLoopback {
+    inbox: Option<(Endpoint, [u8; WIRE], usize)>,
+    sends: [[u8; WIRE]; 16],
+    send_lens: [usize; 16],
+    send_n: usize,
+}
+
+impl Default for QWideLoopback {
+    fn default() -> Self {
+        Self {
+            inbox: None,
+            sends: [[0; WIRE]; 16],
+            send_lens: [0; 16],
+            send_n: 0,
+        }
+    }
+}
+
+impl crate::storage::DatagramTransport for QWideLoopback {
+    type Error = &'static str;
+}
+
+impl DatagramIo for QWideLoopback {
+    fn recv(&mut self, buf: &mut [u8]) -> Result<Option<(usize, Endpoint)>, Self::Error> {
+        let Some((ep, bytes, n)) = self.inbox.take() else {
+            return Ok(None);
+        };
+        if n > buf.len() {
+            return Err("short buf");
+        }
+        buf[..n].copy_from_slice(&bytes[..n]);
+        Ok(Some((n, ep)))
+    }
+
+    fn send(&mut self, _dest: Endpoint, bytes: &[u8]) -> Result<usize, Self::Error> {
+        if bytes.len() > WIRE {
+            return Err("too long");
+        }
+        if self.send_n >= self.sends.len() {
+            return Err("send log full");
+        }
+        let i = self.send_n;
+        self.sends[i][..bytes.len()].copy_from_slice(bytes);
+        self.send_lens[i] = bytes.len();
+        self.send_n += 1;
+        Ok(bytes.len())
     }
 }
 
@@ -3797,6 +4195,54 @@ fn observe_register_notify_deregister() {
         .notify(30, &["sensors", "temp"], Response::content(b"obs-2"))
         .expect("notify after deregister");
     assert_eq!(sent, 0);
+}
+
+#[test]
+fn cancellation_preserves_shared_peer_non_deadline() {
+    let peer = Endpoint::v4([192, 0, 2, 1], 5683);
+    let mut app = App::profile::<profiles::Default>()
+        .deterministic_for_tests()
+        .block_wise::<false>()
+        .route("x", get(get_obs).observe(obs_snapshot))
+        .allow_unprotected()
+        .bind(WideLoopback::default())
+        .unwrap();
+    for token in [1, 2] {
+        let (wire, n) = encode_nstart_wire(
+            Code::GET,
+            &["x"],
+            &[Opt::observe_register()],
+            100 + u16::from(token),
+            token,
+        );
+        app.transport_mut().inbox = Some((peer, wire, n));
+        app.poll(u64::from(token)).unwrap();
+    }
+    app.transport_mut().send_n = 0;
+    let content = || Response::content(b"value").content_format(ContentFormat::TEXT_PLAIN);
+    assert_eq!(app.notify(10, &["x"], content()).unwrap(), 1);
+    let sent = last_wide(&app);
+    assert_eq!(sent.ty(), Type::NonConfirmable);
+    let token = sent.token();
+    let mid = sent.message_id();
+    let (wire, n) = encode_wide_token(Code::GET, &["x"], &[Opt::observe_deregister()], 103, token);
+    app.transport_mut().inbox = Some((peer, wire, n));
+    app.poll(11).unwrap();
+    assert!(
+        app.engine
+            .lookup_observe(ObserveKey::new(token, peer))
+            .is_none()
+    );
+    assert_eq!(app.signal(&["x"]), 1);
+    let due = 10 + u64::from(ObserveTransmission::NON_TIMEOUT_MS);
+    assert_eq!(app.next_poll_at(12), Some(due));
+    assert_eq!(app.notify(due - 1, &["x"], content()).unwrap(), 0);
+    let mut wire = [0; WIRE];
+    let n = encode(&Message::new(Type::Reset, Code::EMPTY, mid), &mut wire).unwrap();
+    app.transport_mut().inbox = Some((peer, wire, n));
+    app.poll(due - 1).unwrap();
+    assert_eq!(app.notify(due, &["x"], content()).unwrap(), 1);
+    assert_ne!(last_wide(&app).token(), token);
 }
 
 #[test]
@@ -7097,7 +7543,163 @@ fn qblock1_bad_size_never_dispatches_and_valid_retry_completes_once() {
 }
 
 #[test]
-fn qblock2_without_etag_is_refused_before_sending_or_retaining_body() {
+fn qblock2_full_body_preference_accepts_an_untagged_small_response() {
+    let peer = Endpoint::v4([192, 0, 2, 1], 5683);
+    let q = BlockValue::from_size(0, true, 16).unwrap().encode();
+    let (wire, n) = encode_wide(Code::GET, &["temp"], &[Opt::q_block2(&q)], 0x1200);
+    let mut app = App::profile::<profiles::Default>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .route(&["temp"], get(get_temp))
+        .allow_unprotected()
+        .bind(WideLoopback {
+            inbox: Some((peer, wire, n)),
+            ..WideLoopback::default()
+        })
+        .unwrap();
+    app.poll(0).unwrap();
+    assert_eq!(app.transport().send_n, 1);
+    let reply = decode(&app.transport().sends[0][..app.transport().send_lens[0]]).unwrap();
+    assert_eq!(reply.code(), Code::CONTENT);
+    assert_eq!(reply.payload(), b"21.5");
+    assert_eq!(reply.message_id(), MessageId::new(0x1200));
+    assert!(reply.q_block2().next().is_none());
+    assert_eq!(app.engine.tx_occupied(), 0);
+}
+
+#[test]
+fn qblock2_full_body_preference_preserves_separate_delivery() {
+    let peer = Endpoint::v4([192, 0, 2, 1], 5683);
+    let q = BlockValue::from_size(0, true, 16).unwrap().encode();
+    let (wire, n) = encode_wide(Code::GET, &["temp"], &[Opt::q_block2(&q)], 0x1200);
+    let mut app = App::profile::<profiles::Default>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .route(&["temp"], get(get_separate))
+        .allow_unprotected()
+        .bind(WideLoopback {
+            inbox: Some((peer, wire, n)),
+            ..WideLoopback::default()
+        })
+        .unwrap();
+    app.poll(0).unwrap();
+    let io = app.transport();
+    assert_eq!(io.send_n, 2);
+    let ack = decode(&io.sends[0][..io.send_lens[0]]).unwrap();
+    assert!(ack.is_empty_ack());
+    assert_eq!(ack.message_id(), MessageId::new(0x1200));
+    let reply = decode(&io.sends[1][..io.send_lens[1]]).unwrap();
+    assert_eq!(reply.ty(), Type::Confirmable);
+    assert_ne!(reply.message_id(), ack.message_id());
+    assert_eq!(reply.token(), Token::new(&[0xa1]).unwrap());
+    assert_eq!(reply.payload(), b"separate-payload");
+    assert!(reply.q_block2().next().is_none());
+}
+
+#[test]
+fn qblock2_full_body_preference_requires_block_support_before_dispatch() {
+    let peer = Endpoint::v4([192, 0, 2, 1], 5683);
+    let q = BlockValue::from_size(0, true, 16).unwrap().encode();
+    let (wire, n) = encode_wide(Code::POST, &["upload"], &[Opt::q_block2(&q)], 0x1200);
+    let mut app = App::profile::<profiles::Default>()
+        .deterministic_for_tests()
+        .block_wise::<false>()
+        .route(
+            &["upload"],
+            post(|_| panic!("unsupported Q option reached the handler")),
+        )
+        .allow_unprotected()
+        .bind(WideLoopback {
+            inbox: Some((peer, wire, n)),
+            ..WideLoopback::default()
+        })
+        .unwrap();
+    app.poll(0).unwrap();
+    let io = app.transport();
+    assert_eq!(io.send_n, 1);
+    let reply = decode(&io.sends[0][..io.send_lens[0]]).unwrap();
+    assert_eq!(reply.code(), Code::BAD_OPTION);
+
+    let mut non = [0u8; WIRE];
+    let options = [Opt::uri_path("upload"), Opt::q_block2(&q)];
+    let msg = Message::new(Type::NonConfirmable, Code::POST, MessageId::new(0x1201))
+        .with_options(&options);
+    let n = encode(&msg, &mut non).unwrap();
+    app.transport_mut().inbox = Some((peer, non, n));
+    app.poll(1).unwrap();
+    assert_eq!(
+        app.transport().send_n,
+        1,
+        "unsupported NON is silently ignored"
+    );
+    assert_eq!(app.engine_mut().rx_occupied(), 0);
+}
+
+#[test]
+fn qblock2_full_body_preference_on_upload_keeps_the_final_ack() {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn accept(req: Request<'_>) -> Response<'static> {
+        assert_eq!(req.body().unwrap(), b"AAAAAAAAAAAAAAAAREST");
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        Response::created()
+    }
+
+    let peer = Endpoint::v4([192, 0, 2, 1], 5683);
+    let mut app = App::profile::<profiles::Default>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .route(&["upload"], post(accept))
+        .allow_unprotected()
+        .bind(Loopback {
+            inbox: None,
+            last_send: None,
+        })
+        .unwrap();
+    let q2 = BlockValue::from_size(0, true, 16).unwrap().encode();
+    let size = encode_uint(20);
+    for (step, num) in [0u32, 1, 1].into_iter().enumerate() {
+        let q1 = BlockValue::from_size(num, num == 0, 16).unwrap().encode();
+        let opts = [
+            Opt::uri_path("upload"),
+            Opt::q_block1(&q1),
+            Opt::q_block2(&q2),
+            Opt::size1(&size),
+            Opt::request_tag(b"upload-1"),
+        ];
+        let mid = MessageId::new(0x1300 + num as u16);
+        let token = Token::new(&[0xa1 + num as u8]).unwrap();
+        let msg = Message::new(Type::Confirmable, Code::POST, mid)
+            .with_token(token)
+            .with_options(&opts)
+            .with_payload(if num == 0 {
+                b"AAAAAAAAAAAAAAAA"
+            } else {
+                b"REST"
+            });
+        let mut wire = [0u8; 256];
+        let n = encode(&msg, &mut wire).unwrap();
+        app.transport_mut().inbox = Some((peer, wire, n));
+        app.transport_mut().last_send = None;
+        app.poll(step as u64).unwrap();
+        let (_, bytes, n) = app.transport().last_send.unwrap();
+        let reply = decode(&bytes[..n]).unwrap();
+        assert_eq!(reply.ty(), Type::Acknowledgement);
+        assert_eq!(reply.message_id(), mid);
+        assert_eq!(
+            reply.code(),
+            if num == 0 { Code::EMPTY } else { Code::CREATED }
+        );
+        if num != 0 {
+            assert_eq!(reply.token(), token);
+        }
+        assert!(reply.payload().is_empty());
+        assert!(reply.q_block2().next().is_none());
+        assert_eq!(CALLS.load(Ordering::SeqCst), usize::from(num != 0));
+    }
+}
+
+#[test]
+fn qblock2_transfer_without_etag_is_refused_before_sending_or_retaining_body() {
     use crate::error::BlockTransferError;
     use crate::storage::SlotId;
     fn no_tag(_: Request<'_>) -> Response<'static> {
@@ -7106,9 +7708,17 @@ fn qblock2_without_etag_is_refused_before_sending_or_retaining_body() {
     fn small_no_tag(_: Request<'_>) -> Response<'static> {
         Response::content(b"small")
     }
-    for handler in [no_tag as fn(Request<'_>) -> Response<'static>, small_no_tag] {
+    fn one_over(_: Request<'_>) -> Response<'static> {
+        Response::content(b"0123456789abcdefg")
+    }
+    for (handler, whole, size) in [
+        (no_tag as fn(Request<'_>) -> Response<'static>, false, 1024),
+        (small_no_tag, false, 1024),
+        (no_tag, true, 1024),
+        (one_over, true, 16),
+    ] {
         let peer = Endpoint::v4([192, 0, 2, 1], 5683);
-        let q = BlockValue::from_size(0, false, 1024).unwrap().encode();
+        let q = BlockValue::from_size(0, whole, size).unwrap().encode();
         let (wire, n) = encode_wide(Code::GET, &["large"], &[Opt::q_block2(&q)], 0x1200);
         let mut app = App::profile::<profiles::Default>()
             .deterministic_for_tests()
@@ -7564,6 +8174,106 @@ fn client_snapshot_retains_location_max_age_echo_and_unknown_options() {
 }
 
 #[test]
+fn client_rejects_reserved_location_extensions_without_delivering_a_reply() {
+    let peer = Endpoint::v4([192, 0, 2, 2], 5683);
+    let locations: [&[Opt<'_>]; 4] = [
+        &[],
+        &[Opt::location_path("created")],
+        &[Opt::location_query("view=full")],
+        &[
+            Opt::location_path("created"),
+            Opt::location_query("view=full"),
+        ],
+    ];
+    for ty in [
+        Type::Acknowledgement,
+        Type::Confirmable,
+        Type::NonConfirmable,
+    ] {
+        for reserved in [128, 132, 136, 140] {
+            for location in locations {
+                let mut app = App::profile::<profiles::Constrained>()
+                    .deterministic_for_tests()
+                    .block_wise::<false>()
+                    .allow_unprotected()
+                    .bind(Loopback::default())
+                    .unwrap();
+                let call = app.post("new").to(peer).send(0).unwrap();
+                let (_, sent, len) = app.transport_mut().last_send.take().unwrap();
+                let request = decode(&sent[..len]).unwrap();
+                let mut wire = [0; 256];
+                let mid = if ty == Type::Acknowledgement {
+                    request.message_id()
+                } else {
+                    let ack = crate::message::empty_ack(request.message_id());
+                    let len = encode(&ack, &mut wire).unwrap();
+                    app.transport_mut().inbox = Some((peer, wire, len));
+                    app.poll(1).unwrap();
+                    MessageId::new(request.message_id().get().wrapping_add(1))
+                };
+                let mut options = OptionsBuilder::<3>::new();
+                for option in location {
+                    options.push(*option).unwrap();
+                }
+                options
+                    .push(Opt::new(OptionNumber::new(reserved), &[]))
+                    .unwrap();
+                let reply = Message::new(ty, Code::CREATED, mid)
+                    .with_token(call.token())
+                    .with_options(options.as_slice())
+                    .with_payload(b"first");
+                let len = encode(&reply, &mut wire).unwrap();
+                app.transport_mut().inbox = Some((peer, wire, len));
+                app.poll(2).unwrap();
+
+                if location.is_empty() {
+                    assert_eq!(
+                        app.take_response(call).unwrap().unwrap().payload(),
+                        b"first"
+                    );
+                    continue;
+                }
+                assert!(
+                    app.take_response(call).is_none(),
+                    "{ty:?} option {reserved}"
+                );
+                match ty {
+                    Type::Confirmable => {
+                        let (dest, bytes, len) = app.transport_mut().last_send.take().unwrap();
+                        assert_eq!(dest, peer);
+                        assert_eq!(len, 4);
+                        let reset = decode(&bytes[..len]).unwrap();
+                        assert_eq!(reset.ty(), Type::Reset);
+                        assert_eq!(reset.code(), Code::EMPTY);
+                        assert_eq!(reset.message_id(), mid);
+                    }
+                    _ => assert!(app.transport().last_send.is_none()),
+                }
+                assert_eq!(app.engine_mut().tx_occupied(), 0);
+
+                let valid = Message::new(
+                    Type::Confirmable,
+                    Code::CREATED,
+                    MessageId::new(mid.get().wrapping_add(1)),
+                )
+                .with_token(call.token())
+                .with_options(location)
+                .with_payload(b"valid");
+                let len = encode(&valid, &mut wire).unwrap();
+                app.transport_mut().inbox = Some((peer, wire, len));
+                app.poll(3).unwrap();
+                assert_eq!(
+                    app.take_response(call).unwrap().unwrap().payload(),
+                    b"valid"
+                );
+                assert_eq!(app.engine_mut().rx_occupied(), 0);
+                assert_eq!(app.engine_mut().tx_occupied(), 0);
+            }
+        }
+    }
+}
+
+#[test]
 fn client_metadata_byte_count_and_location_bounds_refuse_without_partial_reply() {
     for mode in 0..8 {
         let peer = Endpoint::v4([192, 0, 2, 2], 5683);
@@ -7749,9 +8459,10 @@ fn block2_retains_first_fragment_metadata_and_never_exposes_partial_reply() {
     let call = app.get("value").to(peer).observe().send(0).unwrap();
     for num in 0..2 {
         let index = app.transport().send_n - 1;
-        let mid = decode(&app.transport().sends[index][..app.transport().send_lens[index]])
-            .unwrap()
-            .message_id();
+        let request =
+            decode(&app.transport().sends[index][..app.transport().send_lens[index]]).unwrap();
+        assert_eq!(request.token() == call.token(), num == 0);
+        let mid = request.message_id();
         let block = BlockValue::from_size(num, num == 0, 16).unwrap().encode();
         let mut options = OptionsBuilder::<8>::new();
         options.push(Opt::etag(b"body")).unwrap();
@@ -7765,7 +8476,7 @@ fn block2_retains_first_fragment_metadata_and_never_exposes_partial_reply() {
         }
         options.push(Opt::block2(&block)).unwrap();
         let msg = Message::new(Type::Acknowledgement, Code::CONTENT, mid)
-            .with_token(call.token())
+            .with_token(request.token())
             .with_options(options.as_slice())
             .with_payload(if num == 0 {
                 b"abcdefghijklmnop"
@@ -8310,6 +9021,7 @@ fn stale_observe_block_zero_cannot_replace_incomplete_representation() {
         .bind(RecordIo::default())
         .unwrap();
     let call = app.get("value").observe().to(peer).non().send(0).unwrap();
+    let mut continuation = None;
     for (step, sequence, number, tag, payload) in [
         (0, Some(10), 0, b"a", &b"abcdefghijklmnop"[..]),
         (1, Some(9), 0, b"b", &b"XXXXXXXXXXXXXXXX"[..]),
@@ -8328,11 +9040,19 @@ fn stale_observe_block_zero_cannot_replace_incomplete_representation() {
         opts.push(Opt::max_age(&age)).unwrap();
         opts.push(Opt::block2(&block)).unwrap();
         let message = Message::new(
-            Type::NonConfirmable,
+            if step == 1 {
+                Type::Confirmable
+            } else {
+                Type::NonConfirmable
+            },
             Code::CONTENT,
             MessageId::new(100 + step),
         )
-        .with_token(call.token())
+        .with_token(if number == 0 {
+            call.token()
+        } else {
+            continuation.expect("follow-up GET")
+        })
         .with_options(opts.as_slice())
         .with_payload(payload);
         let mut wire = [0; 256];
@@ -8340,15 +9060,32 @@ fn stale_observe_block_zero_cannot_replace_incomplete_representation() {
         app.transport_mut().inbox = Some((peer, wire, n));
         let sends = app.transport().sent_n;
         app.poll(u64::from(step)).unwrap();
+        if step == 0 {
+            let (dest, bytes, len) = app.transport().sent[sends].expect("follow-up GET");
+            let request = crate::message::decode(&bytes[..len]).unwrap();
+            assert_eq!(dest, peer);
+            assert_eq!(request.code(), Code::GET);
+            assert_eq!(
+                request.block2(),
+                Some(Ok(BlockValue::from_size(1, false, 16).unwrap()))
+            );
+            assert!(request.observe().is_none());
+            assert_ne!(request.token(), call.token(), "RFC 7959 section 3.4");
+            continuation = Some(request.token());
+        }
         if step < 2 {
             assert!(app.take_response(call).is_none());
         }
         if step == 1 {
             assert_eq!(
                 app.transport().sent_n,
-                sends,
+                sends + 1,
                 "stale notification must not launch a replacement download"
             );
+            let (_, bytes, len) = app.transport().sent[sends].unwrap();
+            let ack = decode(&bytes[..len]).unwrap();
+            assert!(ack.is_empty_ack());
+            assert_eq!(ack.message_id(), message.message_id());
         }
     }
     let response = app.take_response(call).unwrap().unwrap();
@@ -8356,6 +9093,310 @@ fn stale_observe_block_zero_cannot_replace_incomplete_representation() {
     assert_eq!(response.observe_seq(), Some(10));
     assert_eq!(response.received_at_ms(), Some(0));
     assert_eq!(app.engine.tx_occupied(), 0);
+}
+
+#[test]
+fn observe_block2_separate_exchange_retires_with_its_owner() {
+    use crate::message::{empty_rst, encode_uint};
+    use crate::storage::{ExchangeKey, Storage};
+    let peer = Endpoint::v4([192, 0, 2, 2], 5683);
+    for action in ["reset", "cancel", "newer"] {
+        let mut app = App::profile::<profiles::Default>()
+            .deterministic_for_tests()
+            .block_wise::<true>()
+            .allow_unprotected()
+            .bind(RecordIo::default())
+            .unwrap();
+        let call = app.get("value").observe().to(peer).send(0).unwrap();
+        let (_, request, n) = app.transport().sent[0].unwrap();
+        let mid = decode(&request[..n]).unwrap().message_id();
+        let first = BlockValue::from_size(0, true, 16).unwrap().encode();
+        let options = [
+            Opt::etag(b"a"),
+            Opt::observe_register(),
+            Opt::block2(&first),
+        ];
+        app.transport_mut().inject(
+            peer,
+            &Message::new(Type::Acknowledgement, Code::CONTENT, mid)
+                .with_token(call.token())
+                .with_options(&options)
+                .with_payload(b"abcdefghijklmnop"),
+        );
+        app.poll(1).unwrap();
+        let (_, bytes, n) = app.transport().sent[1].expect("continuation");
+        let get = decode(&bytes[..n]).unwrap();
+        let key = ExchangeKey::new(get.token(), peer);
+        assert_ne!(get.token(), call.token());
+        assert!(app.engine.lookup_exchange(key).is_some());
+        assert!(app.take_response(call).is_none());
+        match action {
+            "reset" => {
+                app.transport_mut()
+                    .inject(peer, &empty_rst(get.message_id()));
+                app.poll(2).unwrap();
+                assert_eq!(
+                    app.take_response(call).unwrap().unwrap_err(),
+                    crate::CallFailure::Reset
+                );
+            }
+            "cancel" => {
+                assert!(app.cancel(call));
+                assert_eq!(
+                    app.take_response(call).unwrap().unwrap_err(),
+                    crate::CallFailure::Cancelled
+                );
+            }
+            _ => {
+                let seq = encode_uint(1);
+                let next = [Opt::observe(&seq)];
+                app.transport_mut().inject(
+                    peer,
+                    &Message::new(Type::Confirmable, Code::CONTENT, MessageId::new(100))
+                        .with_token(call.token())
+                        .with_options(&next)
+                        .with_payload(b"new"),
+                );
+                app.poll(2).unwrap();
+                let (_, bytes, n) = app.transport().sent[2].expect("notify ACK");
+                assert!(decode(&bytes[..n]).unwrap().is_empty_ack());
+                let response = app.take_response(call).expect("new observation").unwrap();
+                assert_eq!(response.payload(), b"new");
+                assert_eq!(response.observe_seq(), Some(1));
+            }
+        }
+        assert!(app.engine.lookup_exchange(key).is_none());
+        assert_eq!(app.engine.tx_occupied(), 0);
+        assert!(app.engine_mut().storage_mut().rx_body().unwrap().is_empty());
+        let last = BlockValue::from_size(1, false, 16).unwrap().encode();
+        let options = [Opt::etag(b"a"), Opt::block2(&last)];
+        app.transport_mut().inject(
+            peer,
+            &Message::new(Type::Acknowledgement, Code::CONTENT, get.message_id())
+                .with_token(get.token())
+                .with_options(&options)
+                .with_payload(b"stale"),
+        );
+        app.poll(3).unwrap();
+        assert!(app.take_response(call).is_none());
+        assert!(app.engine_mut().storage_mut().rx_body().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn newer_observe_block_zero_replaces_one_slot_assembly_without_mixing_versions() {
+    use crate::storage::Storage;
+    let peer = Endpoint::v4([192, 0, 2, 2], 5683);
+    for tags in [
+        [None, None],
+        [Some(b"a"), Some(b"a")],
+        [Some(b"a"), Some(b"b")],
+    ] {
+        let mut app = App::profile::<profiles::Constrained>()
+            .deterministic_for_tests()
+            .block_wise::<true>()
+            .allow_unprotected()
+            .bind(RecordIo::default())
+            .unwrap();
+        let call = app.get("value").observe().to(peer).non().send(0).unwrap();
+        let first = BlockValue::from_size(0, true, 16).unwrap().encode();
+        let mut tokens = [call.token(); 2];
+        for (turn, tag) in tags.iter().enumerate() {
+            let seq = encode_uint(1 + turn as u32);
+            let mut opts = OptionsBuilder::<3>::new();
+            if let Some(tag) = tag {
+                opts.push(Opt::etag(*tag)).unwrap();
+            }
+            opts.push(Opt::observe(&seq)).unwrap();
+            opts.push(Opt::block2(&first)).unwrap();
+            let body = if turn == 0 {
+                b"0123456789abcdef"
+            } else {
+                b"abcdefghijklmnop"
+            };
+            app.transport_mut().inject(
+                peer,
+                &Message::new(
+                    Type::NonConfirmable,
+                    Code::CONTENT,
+                    MessageId::new(10 + turn as u16),
+                )
+                .with_token(call.token())
+                .with_options(opts.as_slice())
+                .with_payload(body),
+            );
+            app.poll(1 + turn as u64).unwrap();
+            assert!(app.take_response(call).is_none());
+            let (_, wire, n) = app.transport().sent[1 + turn].expect("each version needs a GET");
+            let request = decode(&wire[..n]).unwrap();
+            assert_eq!(request.code(), Code::GET);
+            tokens[turn] = request.token();
+            assert_ne!(tokens[turn], call.token());
+        }
+        assert_ne!(tokens[0], tokens[1]);
+        let last = BlockValue::from_size(1, false, 16).unwrap().encode();
+        for (turn, token) in tokens.iter().enumerate() {
+            let mut opts = OptionsBuilder::<2>::new();
+            if let Some(tag) = tags[turn] {
+                opts.push(Opt::etag(tag)).unwrap();
+            }
+            opts.push(Opt::block2(&last)).unwrap();
+            app.transport_mut().inject(
+                peer,
+                &Message::new(
+                    Type::NonConfirmable,
+                    Code::CONTENT,
+                    MessageId::new(12 + turn as u16),
+                )
+                .with_token(*token)
+                .with_options(opts.as_slice())
+                .with_payload(if turn == 0 { b"old" } else { b"q" }),
+            );
+            app.poll(3 + turn as u64).unwrap();
+            if turn == 0 {
+                assert!(app.take_response(call).is_none());
+            }
+        }
+        let response = app.take_response(call).unwrap().unwrap();
+        assert_eq!(response.observe_seq(), Some(2));
+        assert_eq!(response.body(), Some(&b"abcdefghijklmnopq"[..]));
+        assert!(app.engine_mut().storage_mut().rx_body().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn notification_mid_does_not_acknowledge_an_unrelated_request() {
+    let mut app = record_client();
+    let peer = Endpoint::v4([192, 0, 2, 2], 5683);
+    let observe = app.get("obs").observe().to(peer).non().send(0).unwrap();
+    app.transport_mut().inject(
+        peer,
+        &Message::new(Type::NonConfirmable, Code::CONTENT, MessageId::new(33))
+            .with_token(observe.token())
+            .with_options(&[Opt::observe_register()])
+            .with_payload(b"one"),
+    );
+    app.poll(1).unwrap();
+    assert!(app.take_response(observe).unwrap().is_ok());
+    let other = app.get("other").to(peer).send(2).unwrap();
+    let (_, bytes, len) = app.transport().sent[1].unwrap();
+    let request = decode(&bytes[..len]).unwrap();
+    assert_eq!(request.token(), other.token());
+    let mid = request.message_id();
+    let pending = app.engine.lookup_pending_con(mid, peer).unwrap();
+    let deadline = app
+        .engine
+        .pending_con(pending)
+        .unwrap()
+        .rto()
+        .next_timeout_ms()
+        .unwrap();
+    let seq = encode_uint(1);
+    app.transport_mut().inject(
+        peer,
+        &Message::new(Type::Confirmable, Code::CONTENT, mid)
+            .with_token(observe.token())
+            .with_options(&[Opt::observe(&seq)])
+            .with_payload(b"two"),
+    );
+    app.poll(3).unwrap();
+    assert_eq!(
+        app.take_response(observe).unwrap().unwrap().payload(),
+        b"two"
+    );
+    assert_eq!(app.engine.lookup_pending_con(mid, peer), Some(pending));
+    app.poll(deadline).unwrap();
+    let (_, retry, n) = app.transport().sent[3].expect("unrelated request retransmission");
+    assert_eq!(&retry[..n], &bytes[..len]);
+    assert!(app.cancel(other));
+}
+
+#[test]
+fn observe_block2_after_registration_lifetime_uses_its_own_timeout() {
+    use crate::message::{Transmission, encode_uint};
+    use crate::storage::{ExchangeKey, Storage};
+    let peer = Endpoint::v4([192, 0, 2, 2], 5683);
+    let lifetime = u64::from(Transmission::NON_LIFETIME_MS);
+    for answer in [true, false] {
+        let mut app = App::profile::<profiles::Default>()
+            .deterministic_for_tests()
+            .block_wise::<true>()
+            .allow_unprotected()
+            .bind(RecordIo::default())
+            .unwrap();
+        let call = app.get("value").observe().to(peer).non().send(0).unwrap();
+        app.transport_mut().inject(
+            peer,
+            &Message::new(Type::NonConfirmable, Code::CONTENT, MessageId::new(10))
+                .with_token(call.token())
+                .with_options(&[Opt::observe_register()])
+                .with_payload(b"initial"),
+        );
+        app.poll(1).unwrap();
+        assert_eq!(
+            app.take_response(call).unwrap().unwrap().payload(),
+            b"initial"
+        );
+        let now = lifetime + 1;
+        let seq = encode_uint(1);
+        let first = BlockValue::from_size(0, true, 16).unwrap().encode();
+        let opts = [Opt::etag(b"v"), Opt::observe(&seq), Opt::block2(&first)];
+        app.transport_mut().inject(
+            peer,
+            &Message::new(Type::NonConfirmable, Code::CONTENT, MessageId::new(11))
+                .with_token(call.token())
+                .with_options(&opts)
+                .with_payload(b"abcdefghijklmnop"),
+        );
+        app.poll(now).unwrap();
+        let (_, wire, n) = app.transport().sent[1].expect("late follow-up");
+        let token = decode(&wire[..n]).unwrap().token();
+        assert_ne!(token, call.token());
+        let last = BlockValue::from_size(1, false, 16).unwrap().encode();
+        let opts = [Opt::etag(b"v"), Opt::block2(&last)];
+        app.transport_mut().inject(
+            peer,
+            &Message::new(Type::NonConfirmable, Code::CONTENT, MessageId::new(12))
+                .with_token(call.token())
+                .with_options(&opts)
+                .with_payload(b"wrong exchange"),
+        );
+        app.poll(now + 1).unwrap();
+        assert!(app.take_response(call).is_none());
+        assert!(
+            app.engine
+                .lookup_exchange(ExchangeKey::new(token, peer))
+                .is_some()
+        );
+        if answer {
+            app.transport_mut().inject(
+                peer,
+                &Message::new(Type::NonConfirmable, Code::CONTENT, MessageId::new(13))
+                    .with_token(token)
+                    .with_options(&opts)
+                    .with_payload(b"q"),
+            );
+            app.poll(now + 2).unwrap();
+            assert_eq!(
+                app.take_response(call).unwrap().unwrap().body(),
+                Some(&b"abcdefghijklmnopq"[..])
+            );
+        } else {
+            app.poll(now + lifetime - 1).unwrap();
+            assert!(app.take_response(call).is_none());
+            app.poll(now + lifetime).unwrap();
+            assert_eq!(
+                app.take_response(call).unwrap().unwrap_err(),
+                crate::CallFailure::TimedOut
+            );
+        }
+        assert!(
+            app.engine
+                .lookup_exchange(ExchangeKey::new(token, peer))
+                .is_none()
+        );
+        assert!(app.engine_mut().storage_mut().rx_body().unwrap().is_empty());
+    }
 }
 
 #[test]
@@ -15396,6 +16437,43 @@ fn supersession_mid_exhaustion_refuses_and_retained_block2_can_shrink() {
 }
 
 #[test]
+fn observe_snapshot_matches_repeated_custom_cache_keys_across_tokens() {
+    const KEY: OptionNumber = OptionNumber::new(65000);
+    let mut wire = [0; 96];
+    let token = Token::new(b"owner").unwrap();
+    let opts = [
+        Opt::uri_path("obs"),
+        Opt::new(KEY, b"a"),
+        Opt::new(KEY, b"b"),
+    ];
+    let get = Message::con(Code::GET, MessageId::new(1), token).with_options(&opts);
+    let n = encode(&get, &mut wire).unwrap();
+    let retained = super::DeferredSelection::from_request(&decode(&wire[..n]).unwrap()).unwrap();
+    for (first, second, matches) in [(b"a", b"b", true), (b"b", b"a", false), (b"a", b"c", false)] {
+        let opts = [
+            Opt::uri_path("obs"),
+            Opt::new(KEY, first),
+            Opt::new(KEY, second),
+        ];
+        let follow = Message::con(Code::GET, MessageId::new(2), Token::new(b"next").unwrap())
+            .with_options(&opts);
+        let n = encode(&follow, &mut wire).unwrap();
+        let parsed = decode(&wire[..n]).unwrap();
+        assert!(!retained.matches_parts(&parsed, &[]));
+        assert_eq!(
+            super::DeferredSelection::matches_selection(
+                retained.bytes.get(..usize::from(retained.len)),
+                token.as_bytes(),
+                &parsed,
+                &[],
+                super::DeferredSelection::selects,
+            ),
+            matches
+        );
+    }
+}
+
+#[test]
 fn deferred_selection_preserves_get_validator_behavior() {
     let with_tag = [Opt::etag(b"v1"), Opt::uri_path("select")];
     let no_tag = [Opt::uri_path("select")];
@@ -15555,7 +16633,10 @@ fn deferred_selection_borrowed_match_agrees_with_serialized_identity() {
     let too_large = [Opt::new(OptionNumber::URI_QUERY, &value)];
     let request = request.with_options(&fits);
     let stored = selection(&request, &[]);
-    assert_eq!(stored.len, super::client::RESPONSE_OPTION_BYTES);
+    assert_eq!(
+        usize::from(stored.len),
+        super::client::RESPONSE_OPTION_BYTES
+    );
     check(&stored, &request, &[], true);
     check(&stored, &request.with_options(&too_large), &[], false);
 }
@@ -15567,7 +16648,7 @@ fn deferred_selection_borrowed_match_refuses_invalid_retained_prefix() {
     let n = encode(&message, &mut wire).unwrap();
     let parsed = decode(&wire[..n]).unwrap();
     let stored = super::DeferredSelection::from_request(&parsed).unwrap();
-    for len in [0, 3, super::client::RESPONSE_OPTION_BYTES + 1] {
+    for len in [0u16, 3, super::client::RESPONSE_OPTION_BYTES as u16 + 1] {
         let mut invalid = stored;
         invalid.len = len;
         assert!(!invalid.matches_parts(&parsed, &[]));
@@ -15582,7 +16663,7 @@ fn deferred_selection_borrowed_match_refuses_invalid_retained_prefix() {
     invalid.bytes[3] = 1; // Admission always canonicalizes the MID to zero.
     assert!(!invalid.matches_parts(&parsed, &[]));
     let mut invalid = stored;
-    invalid.bytes[invalid.len] = 0xf0; // Reserved option delta.
+    invalid.bytes[usize::from(invalid.len)] = 0xf0; // Reserved option delta.
     invalid.len += 1;
     assert!(!invalid.matches_parts(&parsed, &[]));
 }
@@ -17417,4 +18498,769 @@ fn allocated_expiry_refresh_tracks_the_existing_walk_and_pin_release() {
         DedupExpiry::Skip
     );
     assert_eq!(engine.tx_occupied(), 1);
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn static_only_tx_serves_static_block2_deferred_and_observe_and_refuses_copies() {
+    use crate::error::BlockTransferError;
+    use crate::storage::{AllocMemory, Capacities, ObserveSlots};
+
+    static BODY: [u8; 2000] = [b'S'; 2000];
+    static BODY2: [u8; 1800] = [b'T'; 1800];
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    fn static_body(_: Request<'_>) -> Response<'static> {
+        Response::content(&BODY).etag(b"s-v1")
+    }
+    fn observe_body() -> Response<'static> {
+        if NEXT.load(Ordering::SeqCst) == 0 {
+            Response::content(&BODY).etag(b"s-v1")
+        } else {
+            Response::content(&BODY2).etag(b"s-v2")
+        }
+    }
+    fn copied_body(_: Request<'_>) -> Response<'static> {
+        Response::new(Code::CONTENT)
+            .payload_copy_full(&BODY)
+            .etag(b"copy-v1")
+    }
+
+    let peer = Endpoint::v4([192, 0, 2, 1], 5683);
+    let caps =
+        Capacities::from_profile::<profiles::Default>().with_block_wise::<profiles::Default>();
+    let bind = |handler: fn(Request<'_>) -> Response<'static>| {
+        let memory = AllocMemory::<Token>::try_new_static_tx(caps, usize::MAX).unwrap();
+        App::profile::<profiles::Default>()
+            .deterministic_for_tests()
+            .deferred::<1>()
+            .block_wise::<true>()
+            .route("large", get(handler).observe(observe_body))
+            .allow_unprotected()
+            .bind_storage(WideLoopback::default(), memory)
+            .unwrap()
+    };
+
+    let block = BlockValue::from_size(0, false, 1024).unwrap().encode();
+    let (wire, n) = encode_wide(Code::GET, &["large"], &[Opt::block2(&block)], 0x4100);
+    let mut app = bind(static_body);
+    app.transport_mut().inbox = Some((peer, wire, n));
+    app.poll(0).unwrap();
+    let first = decode(&app.transport().sends[0][..app.transport().send_lens[0]]).unwrap();
+    assert_eq!(first.code(), Code::CONTENT);
+    assert_eq!(first.payload().len(), 1024);
+    assert_eq!(
+        &app.transport().sends[0]
+            [app.transport().send_lens[0] - 1024..app.transport().send_lens[0]],
+        &BODY[..1024]
+    );
+
+    // Immediate GET can encode a borrowed range without occupying a TX body
+    // slot. Snapshotting paths below still refuse a non-`'static` body.
+    let mut app = bind(copied_body);
+    app.transport_mut().inbox = Some((peer, wire, n));
+    app.poll(0).unwrap();
+
+    let mut app = bind(static_body);
+    app.transport_mut().inbox = Some((peer, wire, n));
+    let mut handle = None;
+    app.poll_with(0, |_, candidate| {
+        handle = candidate;
+        Response::deferred()
+    })
+    .unwrap();
+    app.complete(handle.unwrap(), Response::content(&BODY).etag(b"s-v1"), 1)
+        .unwrap();
+    let i = app.transport().send_n - 1;
+    let deferred = decode(&app.transport().sends[i][..app.transport().send_lens[i]]).unwrap();
+    assert_eq!(deferred.code(), Code::CONTENT);
+    assert_eq!(deferred.payload().len(), 1024);
+
+    let mut app = bind(copied_body);
+    app.transport_mut().inbox = Some((peer, wire, n));
+    let mut handle = None;
+    app.poll_with(0, |_, candidate| {
+        handle = candidate;
+        Response::deferred()
+    })
+    .unwrap();
+    assert_eq!(
+        app.complete(
+            handle.unwrap(),
+            Response::new(Code::CONTENT)
+                .payload_copy_full(&BODY)
+                .etag(b"copy-v1"),
+            1,
+        ),
+        Err(Error::Block(BlockTransferError::Overflow))
+    );
+
+    let q = BlockValue::from_size(0, true, 1024).unwrap().encode();
+    let (q_wire, q_n) = encode_wide(Code::GET, &["large"], &[Opt::q_block2(&q)], 0x4101);
+    let mut app = bind(static_body);
+    app.transport_mut().inbox = Some((peer, q_wire, q_n));
+    let mut handle = None;
+    app.poll_with(0, |_, candidate| {
+        handle = candidate;
+        Response::deferred()
+    })
+    .unwrap();
+    app.complete(handle.unwrap(), Response::content(&BODY).etag(b"s-v1"), 1)
+        .unwrap();
+    assert!(app.transport().send_n >= 2);
+
+    let extra = [Opt::observe_register()];
+    let (obs_wire, obs_n) = encode_wide(Code::GET, &["large"], &extra, 0x4102);
+    let mut app = bind(static_body);
+    app.transport_mut().inbox = Some((peer, obs_wire, obs_n));
+    app.poll(0).unwrap();
+    app.transport_mut().send_n = 0;
+    assert_eq!(
+        app.notify(10, &["large"], Response::content(&BODY).etag(b"s-v1"))
+            .unwrap(),
+        1
+    );
+    let note = decode(&app.transport().sends[0][..app.transport().send_lens[0]]).unwrap();
+    assert_eq!(note.code(), Code::CONTENT);
+    assert_eq!(note.payload().len(), 1024);
+
+    let mut app = bind(static_body);
+    app.transport_mut().inbox = Some((peer, obs_wire, obs_n));
+    app.poll(0).unwrap();
+    app.transport_mut().send_n = 0;
+    assert_eq!(
+        app.notify(
+            10,
+            &["large"],
+            Response::new(Code::CONTENT)
+                .payload_copy_full(&BODY)
+                .etag(b"copy-v1"),
+        ),
+        Err(Error::Block(BlockTransferError::Overflow))
+    );
+
+    let q = BlockValue::from_size(0, true, 1024).unwrap().encode();
+    let (q_wire, q_n) = encode_wide(Code::GET, &["large"], &[Opt::q_block2(&q)], 0x4103);
+    let mut app = bind(static_body);
+    app.transport_mut().inbox = Some((peer, q_wire, q_n));
+    let mut handle = None;
+    app.poll_with(0, |_, candidate| {
+        handle = candidate;
+        Response::deferred()
+    })
+    .unwrap();
+    app.complete(handle.unwrap(), Response::content(b"").etag(b"s-v1"), 1)
+        .unwrap();
+    assert!(app.transport().send_n >= 2);
+
+    let mut app = bind(static_body);
+    app.transport_mut().inbox = Some((peer, q_wire, q_n));
+    let mut handle = None;
+    app.poll_with(0, |_, candidate| {
+        handle = candidate;
+        Response::deferred()
+    })
+    .unwrap();
+    app.complete(
+        handle.unwrap(),
+        Response::new(Code::CONTENT)
+            .payload_borrowed(&[])
+            .etag(b"s-v1"),
+        1,
+    )
+    .unwrap();
+    assert!(app.transport().send_n >= 2);
+
+    let extra = [Opt::observe_register()];
+    let (obs_wire, obs_n) = encode_wide(Code::GET, &["large"], &extra, 0x4104);
+    let mut app = bind(static_body);
+    app.transport_mut().inbox = Some((peer, obs_wire, obs_n));
+    app.poll(0).unwrap();
+    app.transport_mut().send_n = 0;
+    let sent = app
+        .notify_confirmable(1, &["large"], Response::content(&BODY).etag(b"s-v1"))
+        .unwrap();
+    assert_eq!(sent, 1);
+    let first = decode(&app.transport().sends[0][..app.transport().send_lens[0]]).unwrap();
+    assert_eq!(first.ty(), Type::Confirmable);
+    let mid = first.message_id();
+    let token = first.token();
+    let key = ObserveKey::new(token, peer);
+    let observe_id = app.engine.lookup_observe(key).unwrap();
+    NEXT.store(1, Ordering::SeqCst);
+    app.engine
+        .storage_mut()
+        .update_observe_interest(observe_id, |row| {
+            row.mark_due();
+            Some(())
+        });
+    let slot = app.engine.lookup_pending_con(mid, peer).unwrap();
+    let due = app
+        .engine
+        .pending_con(slot)
+        .unwrap()
+        .rto()
+        .next_timeout_ms()
+        .unwrap();
+    app.transport_mut().send_n = 0;
+    app.poll(due).unwrap();
+    let replaced = decode(&app.transport().sends[0][..app.transport().send_lens[0]]).unwrap();
+    assert_eq!(replaced.code(), Code::CONTENT);
+    assert_ne!(replaced.message_id(), mid);
+    assert_eq!(replaced.payload().len(), 1024);
+    assert_eq!(replaced.etag().next(), Some(&b"s-v2"[..]));
+    let _ = replaced;
+    let body_id = app
+        .engine
+        .lookup_tx_body(
+            BlockKey::new(token, peer)
+                .with_identity(crate::storage::BodyTag::new(b"s-v2").unwrap()),
+        )
+        .unwrap();
+    assert_eq!(
+        app.engine.tx_body_payload(body_id).unwrap().as_ptr(),
+        BODY2.as_ptr()
+    );
+    NEXT.store(0, Ordering::SeqCst);
+
+    let mut app = bind(static_body);
+    app.transport_mut().inbox = Some((peer, obs_wire, obs_n));
+    app.poll(0).unwrap();
+    app.transport_mut().send_n = 0;
+    app.notify_confirmable(1, &["large"], Response::content(&BODY).etag(b"s-v1"))
+        .unwrap();
+    let first = decode(&app.transport().sends[0][..app.transport().send_lens[0]]).unwrap();
+    let mid = first.message_id();
+    let key = ObserveKey::new(first.token(), peer);
+    let row = app
+        .engine
+        .observe_interest(app.engine.lookup_observe(key).unwrap())
+        .unwrap();
+    assert_eq!(app.engine.mark_observe_resource_deleted(row.resource()), 1);
+    let slot = app.engine.lookup_pending_con(mid, peer).unwrap();
+    let due = app
+        .engine
+        .pending_con(slot)
+        .unwrap()
+        .rto()
+        .next_timeout_ms()
+        .unwrap();
+    app.transport_mut().send_n = 0;
+    app.poll(due).unwrap();
+    let terminal = decode(&app.transport().sends[0][..app.transport().send_lens[0]]).unwrap();
+    assert_eq!(terminal.code(), Code::NOT_FOUND);
+    assert_ne!(terminal.message_id(), mid);
+}
+
+#[test]
+fn one_slot_observe_registration_serves_distinct_token_block2_followup() {
+    static BODY: [u8; 849] = [b'V'; 849];
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn series(_: Request<'_>) -> Response<'static> {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        Response::content(&BODY).etag(b"v1")
+    }
+    fn snapshot() -> Response<'static> {
+        Response::content(&BODY).etag(b"v1")
+    }
+    fn borrowed(_: Request<'_>) -> Response<'static> {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        Response::new(Code::CONTENT)
+            .payload_copy_full(&BODY)
+            .etag(b"v1")
+    }
+
+    let peer = Endpoint::v4([192, 0, 2, 1], 5683);
+    let first_token = Token::new(&[0xCB, 0x07, 0xE7, 0x47, 0x6E, 0x00, 0x00, 0x60]).unwrap();
+    let next_token = Token::new(&[0xCB, 0x07, 0xE7, 0x47, 0x6E, 0x00, 0x01, 0xB6]).unwrap();
+    let block0 = BlockValue::from_size(0, false, 128).unwrap().encode();
+    let block1 = BlockValue::from_size(1, false, 128).unwrap().encode();
+
+    for handler in [series as fn(Request<'_>) -> Response<'static>, borrowed] {
+        CALLS.store(0, Ordering::SeqCst);
+        let mut app = App::profile::<profiles::Constrained>()
+            .deterministic_for_tests()
+            .block_wise::<true>()
+            .route("series", get(handler).observe(snapshot))
+            .allow_unprotected()
+            .bind(WideLoopback::default())
+            .unwrap();
+        let (wire, n) = encode_wide_token(
+            Code::GET,
+            &["series"],
+            &[Opt::observe_register(), Opt::block2(&block0)],
+            0x7103,
+            first_token,
+        );
+        app.transport_mut().inbox = Some((peer, wire, n));
+        app.poll(0).unwrap();
+        let registered = decode(&app.transport().sends[0][..app.transport().send_lens[0]]).unwrap();
+        assert_eq!(registered.code(), Code::CONTENT);
+        assert_eq!(registered.token(), first_token);
+        assert_eq!(registered.observe().and_then(Result::ok), Some(0));
+        assert_eq!(registered.payload(), &BODY[..128]);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(app.engine.tx_body_occupied_hint(), Some(1));
+
+        app.transport_mut().send_n = 0;
+        let (wire, n) = encode_wide_token(
+            Code::GET,
+            &["series"],
+            &[Opt::block2(&block1)],
+            0x7104,
+            next_token,
+        );
+        app.transport_mut().inbox = Some((peer, wire, n));
+        app.poll(1).unwrap();
+        assert_eq!(app.transport().send_n, 1);
+        let follow = decode(&app.transport().sends[0][..app.transport().send_lens[0]]).unwrap();
+        assert_eq!(follow.code(), Code::CONTENT);
+        assert_eq!(follow.token(), next_token);
+        assert!(follow.observe().is_none());
+        assert_eq!(follow.etag().next(), Some(&b"v1"[..]));
+        assert_eq!(follow.payload(), &BODY[128..256]);
+        assert_eq!(
+            CALLS.load(Ordering::SeqCst),
+            1,
+            "distinct-token Block2 follow-up must reuse the retained Observe body"
+        );
+
+        let foreign = Endpoint::v4([192, 0, 2, 9], 5683);
+        app.transport_mut().send_n = 0;
+        let (wire, n) = encode_wide_token(
+            Code::GET,
+            &["series"],
+            &[Opt::block2(&block1)],
+            0x7201,
+            Token::new(b"foreign1").unwrap(),
+        );
+        app.transport_mut().inbox = Some((foreign, wire, n));
+        let isolated = app.poll(20);
+        assert!(
+            isolated.is_err() || CALLS.load(Ordering::SeqCst) > 1,
+            "a different peer must not reuse the retained Observe body"
+        );
+        if app.transport().send_n > 0 {
+            assert!(CALLS.load(Ordering::SeqCst) > 1);
+        }
+        CALLS.store(1, Ordering::SeqCst);
+
+        for (index, num) in (2u32..).enumerate() {
+            let start = (num as usize) * 128;
+            if start >= BODY.len() {
+                break;
+            }
+            let end = (start + 128).min(BODY.len());
+            let block = BlockValue::from_size(num, false, 128).unwrap().encode();
+            let token = Token::new(&[0xCB, 0x07, 0xE7, 0x47, 0x6E, 0x00, num as u8, 0xC0]).unwrap();
+            app.transport_mut().send_n = 0;
+            let (wire, n) = encode_wide_token(
+                Code::GET,
+                &["series"],
+                &[Opt::block2(&block)],
+                0x7105 + index as u16,
+                token,
+            );
+            app.transport_mut().inbox = Some((peer, wire, n));
+            app.poll(2 + index as u64).unwrap();
+            let parsed = decode(&app.transport().sends[0][..app.transport().send_lens[0]]).unwrap();
+            assert_eq!(parsed.code(), Code::CONTENT);
+            assert_eq!(parsed.token(), token);
+            assert!(parsed.observe().is_none());
+            assert_eq!(parsed.payload(), &BODY[start..end]);
+        }
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    }
+}
+
+fn encode_wide_non(
+    path: &[&str],
+    extra: &[Opt<'_>],
+    mid: u16,
+    token: Token,
+) -> ([u8; WIRE], usize) {
+    let mut opts = OptionsBuilder::<8>::new();
+    for segment in path {
+        opts.push(Opt::uri_path(segment)).expect("path");
+    }
+    for opt in extra {
+        opts.push(*opt).expect("extra");
+    }
+    let msg = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(mid))
+        .with_token(token)
+        .with_options(opts.as_slice());
+    let mut buf = [0u8; WIRE];
+    let n = encode(&msg, &mut buf).expect("encode");
+    (buf, n)
+}
+
+#[test]
+fn plain_q_continue_resumes_the_original_stream_and_releases_one_slot() {
+    static BODY: [u8; 997] = [0x51; 997];
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn download(request: Request<'_>) -> Response<'static> {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        let reply = if request.token().as_bytes() == b"static" {
+            Response::content(&BODY)
+        } else {
+            Response::new(Code::CONTENT).payload_borrowed(&BODY)
+        };
+        reply.etag(b"body").max_age(42)
+    }
+
+    let peer = Endpoint::v4([192, 0, 2, 1], 5683);
+    let mut app = App::profile::<profiles::Constrained>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .route("download", get(download))
+        .allow_unprotected()
+        .bind(QWideLoopback::default())
+        .unwrap();
+    let mut mid = 100u16;
+    for (name, size) in [(b"static".as_slice(), 64u16), (b"borrowed", 32)] {
+        let owner = Token::new(name).unwrap();
+        CALLS.store(0, Ordering::SeqCst);
+        let mut received = 0;
+        while received < BODY.len() {
+            let num = received / usize::from(size);
+            let selector = BlockValue::from_size(num as u32, true, size)
+                .unwrap()
+                .encode();
+            let token = if num == 0 {
+                owner
+            } else {
+                Token::new(&mid.to_be_bytes()).unwrap()
+            };
+            let (wire, n) = encode_wide_non(&["download"], &[Opt::q_block2(&selector)], mid, token);
+            app.transport_mut().inbox = Some((peer, wire, n));
+            app.transport_mut().send_n = 0;
+            let outcome = app.poll(u64::from(mid));
+            assert_eq!(CALLS.load(Ordering::SeqCst), 1, "NUM {num}, {outcome:?}");
+            outcome.unwrap();
+            mid += 1;
+            let count = (BODY.len() - received).div_ceil(usize::from(size)).min(10);
+            assert_eq!(app.transport().send_n, count);
+            for i in 0..count {
+                let msg =
+                    decode(&app.transport().sends[i][..app.transport().send_lens[i]]).unwrap();
+                let q = msg.q_block2().next().unwrap().unwrap();
+                let end = (received + usize::from(size)).min(BODY.len());
+                assert_eq!(msg.token(), owner);
+                assert!(msg.observe().is_none());
+                assert_eq!(msg.etag().next(), Some(&b"body"[..]));
+                assert_eq!(msg.max_age().and_then(Result::ok), Some(42));
+                assert_eq!(msg.size2().and_then(Result::ok), Some(BODY.len() as u32));
+                assert_eq!(q.num() as usize, num + i);
+                assert_eq!(q.more(), end < BODY.len());
+                assert_eq!(msg.payload(), &BODY[received..end]);
+                received = end;
+            }
+            assert_eq!(
+                app.engine.tx_body_occupied_hint(),
+                Some(usize::from(received < BODY.len()))
+            );
+        }
+    }
+}
+
+#[test]
+fn plain_q_continue_preserves_repairs_and_expires_abandoned_streams() {
+    static BODY: [u8; 705] = [b'P'; 705];
+    fn download(_: Request<'_>) -> Response<'static> {
+        Response::content(&BODY).etag(b"p")
+    }
+    let peer = Endpoint::v4([192, 0, 2, 1], 5683);
+    let other = Endpoint::v4([192, 0, 2, 2], 5683);
+    let owner = Token::new(b"owner").unwrap();
+    let mut app = App::profile::<profiles::Constrained>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .route("item", get(download))
+        .allow_unprotected()
+        .bind(QWideLoopback::default())
+        .unwrap();
+    let mut mid = 0u16;
+    let request = |mid: u16, num, more, token, tag: &[u8]| {
+        let q = BlockValue::from_size(num, more, 32).unwrap().encode();
+        encode_wide_non(
+            &["item"],
+            &[Opt::q_block2(&q), Opt::request_tag(tag)],
+            mid,
+            token,
+        )
+    };
+    let (wire, n) = request(mid, 0, true, owner, b"A");
+    app.transport_mut().inbox = Some((peer, wire, n));
+    app.poll(0).unwrap();
+    assert_eq!(app.transport().send_n, 10);
+    let id = crate::storage::SlotId::from_index(0);
+    let initial = app.engine.tx_body_transfer(id).unwrap();
+    for (source, tag) in [(other, b"A"), (peer, b"B")] {
+        mid += 1;
+        let (wire, n) = request(mid, 10, true, Token::new(b"other").unwrap(), tag);
+        app.transport_mut().send_n = 0;
+        app.transport_mut().inbox = Some((source, wire, n));
+        assert_eq!(
+            app.poll(u64::from(mid)),
+            Err(Error::Block(crate::error::BlockTransferError::Saturated))
+        );
+        assert_eq!(app.transport().send_n, 0);
+        assert_eq!(app.engine.tx_body_transfer(id), Some(initial));
+    }
+    for (num, more, count) in [(3, false, 1), (10, true, 10), (10, true, 10), (8, true, 2)] {
+        mid += 1;
+        let fresh = Token::new(&mid.to_be_bytes()).unwrap();
+        let (wire, n) = request(mid, num, more, fresh, b"A");
+        app.transport_mut().send_n = 0;
+        app.transport_mut().inbox = Some((peer, wire, n));
+        app.poll(u64::from(mid)).unwrap();
+        assert_eq!(app.transport().send_n, count);
+        for i in 0..count {
+            let msg = decode(&app.transport().sends[i][..app.transport().send_lens[i]]).unwrap();
+            assert_eq!(msg.token(), if num == 10 { owner } else { fresh });
+            assert!(msg.observe().is_none());
+            assert_eq!(
+                msg.q_block2().next().unwrap().unwrap().num(),
+                num + i as u32
+            );
+        }
+        assert_eq!(
+            app.engine.tx_body_transfer(id).unwrap().window_base(),
+            if num == 3 { 0 } else { 10 }
+        );
+    }
+    // Only opening the next window at t=4 advances the inactivity deadline.
+    // Duplicate Continue and missing-block repair do not keep a slot forever.
+    let due = 4 + u64::from(Transmission::EXCHANGE_LIFETIME_MS);
+    app.poll(due - 1).unwrap();
+    assert_eq!(app.engine.tx_body_occupied_hint(), Some(1));
+    app.poll(due).unwrap();
+    assert_eq!(app.engine.tx_body_occupied_hint(), Some(0));
+    let (wire, n) = request(mid + 1, 0, true, owner, b"B");
+    app.transport_mut().send_n = 0;
+    app.transport_mut().inbox = Some((peer, wire, n));
+    app.poll(due + 1).unwrap();
+    assert_eq!(app.transport().send_n, 10);
+}
+
+#[test]
+fn plain_q_continue_refuses_ambiguous_streams_until_an_owner_finishes() {
+    static BODY: [u8; 341] = [b'x'; 341];
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn download(_: Request<'_>) -> Response<'static> {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        Response::content(&BODY).etag(b"v")
+    }
+    let peer = Endpoint::v4([192, 0, 2, 1], 5683);
+    let mut app = App::profile::<profiles::WithTxBody<profiles::Constrained, 2, 1024>>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .route("item", get(download))
+        .allow_unprotected()
+        .bind(QWideLoopback::default())
+        .unwrap();
+    let a = Token::new(b"a").unwrap();
+    let b = Token::new(b"b").unwrap();
+    let c = Token::new(b"c").unwrap();
+    for (mid, token, num, slots) in [
+        (1, a, 0, 1),
+        (2, b, 0, 2),
+        (3, c, 10, 2),
+        (4, b, 10, 1),
+        (5, c, 10, 0),
+    ] {
+        let q = BlockValue::from_size(num, true, 32).unwrap().encode();
+        let (wire, n) = encode_wide_non(&["item"], &[Opt::q_block2(&q)], mid, token);
+        app.transport_mut().inbox = Some((peer, wire, n));
+        app.transport_mut().send_n = 0;
+        app.poll(u64::from(mid)).unwrap();
+        assert_eq!(app.engine.tx_body_occupied_hint(), Some(slots));
+        let msg = decode(&app.transport().sends[0][..app.transport().send_lens[0]]).unwrap();
+        if mid == 3 {
+            assert_eq!(msg.code(), Code::BAD_REQUEST);
+            assert!(msg.q_block2().next().is_none());
+        } else {
+            assert_eq!(msg.token(), if mid == 5 { a } else { token });
+            assert_eq!(msg.q_block2().next().unwrap().unwrap().num(), num);
+        }
+    }
+    assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn one_slot_q_observe_continue_reuses_body_and_keeps_observe() {
+    static BODY: [u8; 997] = [b'Q'; 997];
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn series(_: Request<'_>) -> Response<'static> {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        Response::content(&BODY).etag(b"v0")
+    }
+    fn snapshot() -> Response<'static> {
+        Response::content(&BODY).etag(b"v0")
+    }
+
+    let peer = Endpoint::v4([192, 0, 2, 1], 5683);
+    let first = Token::new(b"token-a").unwrap();
+    let next = Token::new(b"token-b").unwrap();
+    let q0 = BlockValue::from_size(0, true, 64).unwrap().encode();
+    let q10 = BlockValue::from_size(10, true, 64).unwrap().encode();
+
+    CALLS.store(0, Ordering::SeqCst);
+    let mut app = App::profile::<profiles::Constrained>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .route("series", get(series).observe(snapshot))
+        .allow_unprotected()
+        .bind(QWideLoopback::default())
+        .unwrap();
+    let (wire, n) = encode_wide_non(
+        &["series"],
+        &[Opt::observe_register(), Opt::q_block2(&q0)],
+        0x8100,
+        first,
+    );
+    app.transport_mut().inbox = Some((peer, wire, n));
+    app.poll(0).unwrap();
+
+    let mut seen = [false; 10];
+    let mut now = 0u64;
+    for _ in 0..20 {
+        for i in 0..app.transport().send_n {
+            let parsed = decode(&app.transport().sends[i][..app.transport().send_lens[i]]).unwrap();
+            let block = parsed.q_block2().next().unwrap().unwrap();
+            assert_eq!(parsed.token(), first);
+            assert_eq!(parsed.observe().and_then(Result::ok), Some(0));
+            seen[block.num() as usize] = true;
+        }
+        app.transport_mut().send_n = 0;
+        if seen.iter().all(|got| *got) {
+            break;
+        }
+        now = app.next_poll_at(now).unwrap_or(now + 1).max(now + 1);
+        app.poll(now).unwrap();
+    }
+    assert!(
+        seen.iter().all(|got| *got),
+        "first Q window must deliver blocks 0-9"
+    );
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(app.engine.tx_body_occupied_hint(), Some(1));
+
+    let (wire, n) = encode_wide_non(&["series"], &[Opt::q_block2(&q10)], 0x8101, next);
+    app.transport_mut().inbox = Some((peer, wire, n));
+    app.poll(now + 1).unwrap();
+    assert!(
+        app.transport().send_n > 0,
+        "Continue must reply from the retained body"
+    );
+    let mut continued = [false; 6];
+    now += 1;
+    for _ in 0..12 {
+        for i in 0..app.transport().send_n {
+            let follow = decode(&app.transport().sends[i][..app.transport().send_lens[i]]).unwrap();
+            let block = follow.q_block2().next().unwrap().unwrap();
+            assert!((10..16).contains(&block.num()));
+            assert_eq!(follow.token(), first);
+            assert_eq!(follow.observe().and_then(Result::ok), Some(0));
+            let start = block.num() as usize * 64;
+            let end = (start + 64).min(BODY.len());
+            assert_eq!(follow.payload(), &BODY[start..end]);
+            continued[block.num() as usize - 10] = true;
+        }
+        app.transport_mut().send_n = 0;
+        if continued.iter().all(|got| *got) {
+            break;
+        }
+        now = app.next_poll_at(now).unwrap_or(now + 1).max(now + 1);
+        app.poll(now).unwrap();
+    }
+    assert!(
+        continued.iter().all(|got| *got),
+        "Continue must deliver blocks 10-15 on the observation token"
+    );
+    assert_eq!(
+        CALLS.load(Ordering::SeqCst),
+        1,
+        "distinct-token Q-Block2 Continue must reuse the retained Observe body"
+    );
+}
+
+#[test]
+fn one_slot_q_observe_repair_reuses_notification_body_without_observe() {
+    static BODY0: [u8; 849] = [b'A'; 849];
+    static BODY1: [u8; 849] = [b'B'; 849];
+    static VERSION: AtomicUsize = AtomicUsize::new(0);
+    fn series(_: Request<'_>) -> Response<'static> {
+        if VERSION.load(Ordering::SeqCst) == 0 {
+            Response::content(&BODY0).etag(b"v0")
+        } else {
+            Response::content(&BODY1).etag(b"v1")
+        }
+    }
+    fn snapshot() -> Response<'static> {
+        if VERSION.load(Ordering::SeqCst) == 0 {
+            Response::content(&BODY0).etag(b"v0")
+        } else {
+            Response::content(&BODY1).etag(b"v1")
+        }
+    }
+
+    let peer = Endpoint::v4([192, 0, 2, 1], 5683);
+    let token = Token::new(b"repair-a").unwrap();
+    let repair = Token::new(b"repair-b").unwrap();
+    let q0 = BlockValue::from_size(0, true, 256).unwrap().encode();
+    let q1 = BlockValue::from_size(1, false, 256).unwrap().encode();
+
+    VERSION.store(0, Ordering::SeqCst);
+    let mut app = App::profile::<profiles::Constrained>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .route("series", get(series).observe(snapshot))
+        .allow_unprotected()
+        .bind(QWideLoopback::default())
+        .unwrap();
+    let (wire, n) = encode_wide_non(
+        &["series"],
+        &[Opt::observe_register(), Opt::q_block2(&q0)],
+        0x8200,
+        token,
+    );
+    app.transport_mut().inbox = Some((peer, wire, n));
+    app.poll(0).unwrap();
+    assert_eq!(app.transport().send_n, 4);
+    app.transport_mut().send_n = 0;
+
+    VERSION.store(1, Ordering::SeqCst);
+    let notify_at = 3_200u64;
+    app.notify(
+        notify_at,
+        &["series"],
+        Response::content(&BODY1).etag(b"v1"),
+    )
+    .unwrap();
+    let mut now = notify_at;
+    let mut seen = 0usize;
+    for _ in 0..12 {
+        seen += app.transport().send_n;
+        app.transport_mut().send_n = 0;
+        if seen >= 4 {
+            break;
+        }
+        now = app.next_poll_at(now).unwrap_or(now + 1).max(now + 1);
+        app.poll(now).unwrap();
+    }
+    assert!(
+        seen >= 4,
+        "notification must deliver the four changed blocks"
+    );
+    assert_eq!(app.engine.tx_body_occupied_hint(), Some(1));
+
+    let (wire, n) = encode_wide_non(&["series"], &[Opt::q_block2(&q1)], 0x8201, repair);
+    app.transport_mut().inbox = Some((peer, wire, n));
+    app.poll(now + 1).unwrap();
+    assert_eq!(app.transport().send_n, 1);
+    let parsed = decode(&app.transport().sends[0][..app.transport().send_lens[0]]).unwrap();
+    assert_eq!(parsed.token(), repair);
+    assert!(parsed.observe().is_none());
+    assert_eq!(parsed.etag().next(), Some(&b"v1"[..]));
+    assert_eq!(parsed.payload(), &BODY1[256..512]);
 }
