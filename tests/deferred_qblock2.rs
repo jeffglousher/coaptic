@@ -746,11 +746,21 @@ fn plain_q_unstored_key_does_not_hide_a_distinct_complete_owner() {
 
 #[test]
 fn plain_q_original_token_rejects_a_changed_selection_before_redispatch() {
+    original_token_selection(false);
+}
+
+#[cfg(feature = "oscore")]
+#[test]
+fn protected_q_original_token_rejects_a_changed_selection_before_redispatch() {
+    original_token_selection(true);
+}
+
+fn original_token_selection(protected: bool) {
     static FULL: [u8; 12288] = [0x37; 12288];
     // First only the extra response options fail to fit, then the key itself.
     for width in [242, 255] {
         let mut server = fixed();
-        let mut peer = Peer::new(&mut server, false);
+        let mut peer = Peer::new(&mut server, protected);
         let owner = Token::new(b"origin").unwrap();
         let field = "x".repeat(width);
         let different = format!("{}y", &field[1..]);
@@ -778,7 +788,7 @@ fn plain_q_original_token_rejects_a_changed_selection_before_redispatch() {
                     })
                     .unwrap();
                 for index in num..num + count {
-                    let frame = server.transport_mut().take().unwrap();
+                    let frame = peer.open(server.transport_mut().take().unwrap());
                     let reply = decode(&frame.bytes[..frame.len]).unwrap();
                     assert_eq!(reply.token(), owner);
                     if wrong {
@@ -799,18 +809,26 @@ fn plain_q_original_token_rejects_a_changed_selection_before_redispatch() {
 
 #[test]
 fn plain_q_unavailable_snapshot_refuses_changed_restart() {
-    check_unavailable_reply(0, Code::SERVICE_UNAVAILABLE);
+    check_unavailable_reply(false, 0, Code::SERVICE_UNAVAILABLE);
 }
 
 #[test]
 fn plain_q_unavailable_snapshot_preserves_separate_error() {
-    check_unavailable_reply(10, Code::NOT_FOUND);
+    check_unavailable_reply(false, 10, Code::NOT_FOUND);
 }
 
-fn check_unavailable_reply(num: u32, expected: Code) {
+#[cfg(feature = "oscore")]
+#[test]
+fn protected_q_unavailable_snapshot_preserves_errors_and_recovery() {
+    check_unavailable_reply(true, 0, Code::SERVICE_UNAVAILABLE);
+    check_unavailable_reply(true, 10, Code::SERVICE_UNAVAILABLE);
+    check_unavailable_reply(true, 10, Code::NOT_FOUND);
+}
+
+fn check_unavailable_reply(protected: bool, num: u32, expected: Code) {
     static FULL: [u8; 12288] = [0x37; 12288];
     let mut server = fixed();
-    let mut peer = Peer::new(&mut server, false);
+    let mut peer = Peer::new(&mut server, protected);
     let owner = Token::new(b"stream").unwrap();
     let field = "x".repeat(242);
     without_allocating(|| {
@@ -840,7 +858,7 @@ fn check_unavailable_reply(num: u32, expected: Code) {
                 })
                 .unwrap();
             for index in start..start + count {
-                let frame = server.transport_mut().take().unwrap();
+                let frame = peer.open(server.transport_mut().take().unwrap());
                 let reply = decode(&frame.bytes[..frame.len]).unwrap();
                 assert_eq!(reply.token(), owner);
                 if mid == 2 {
@@ -998,11 +1016,27 @@ fn plain_q_continue_keeps_immediate_response_options() {
 
 #[test]
 fn deferred_plain_q_admission_depends_on_encoded_bytes() {
+    deferred_plain_q_admission(false);
+}
+
+#[cfg(feature = "oscore")]
+#[test]
+fn protected_q_deferred_admission_keeps_request_tag_in_the_key() {
+    deferred_plain_q_admission(true);
+}
+
+fn deferred_plain_q_admission(protected: bool) {
     let mut server = fixed();
-    let mut peer = Peer::new(&mut server, false);
+    let mut peer = Peer::new(&mut server, protected);
     let long = "q".repeat(246);
+    // Leave room for the path and Q-Block2 in the protected option table.
+    let short_fields = if protected { 14 } else { 25 };
     without_allocating(|| {
-        for (mid, count, field) in [(1u16, 3, &long[..200]), (2, 2, long.as_str()), (3, 25, "x")] {
+        for (mid, count, field) in [
+            (1u16, 3, &long[..200]),
+            (2, 2, long.as_str()),
+            (3, short_fields, "x"),
+        ] {
             let mut opts = coaptic::message::OptionsBuilder::<32>::new();
             let q = BlockValue::from_size(0, true, 1024).unwrap().encode();
             opts.push(Opt::uri_path("object")).unwrap();
@@ -1028,7 +1062,7 @@ fn deferred_plain_q_admission_depends_on_encoded_bytes() {
                 .unwrap();
             if mid != 3 {
                 assert!(handle.is_none(), "mid={mid}");
-                let frame = server.transport_mut().take().unwrap();
+                let frame = peer.open(server.transport_mut().take().unwrap());
                 let msg = decode(&frame.bytes[..frame.len]).unwrap();
                 assert_eq!(msg.code(), Code::SERVICE_UNAVAILABLE);
                 assert_eq!(msg.token(), token);
