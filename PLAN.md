@@ -37,7 +37,10 @@ fresh-token Continue can resume a unique retained response with one TX
 slot. A repair uses its own token. Cross-token matching requires a complete
 selection and retained reply metadata. Long selections can leave too little
 room for Location and Echo options. An immediate response now retains the
-remaining header bytes after its payload in the same TX slot. If the full
+remaining header bytes after its payload in the same TX slot. Plain GET
+selections stream their options in order. When the selection exceeds the
+inline bound, byte-backed slots can hold the entire key after the payload
+and keep the response options inline. If the full
 snapshot still cannot fit, the original token can use the handler and body
 identity check. A retained selection still counts toward ambiguity even
 without a complete reply. A fresh token receives 4.00 for multiple matching

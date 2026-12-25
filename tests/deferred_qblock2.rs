@@ -437,8 +437,70 @@ fn plain_q_large_selection_keeps_original_token_download() {
 
 #[test]
 fn plain_q_long_selections_keep_distinct_replies_in_occupied_slots() {
-    for protected in [false, cfg!(feature = "oscore")] {
-        long_q_selections(fixed(), protected);
+    check_plain_q_selection(2, 242);
+    check_plain_q_selection(2, 245);
+}
+
+#[test]
+fn plain_q_many_options_keep_distinct_replies() {
+    check_plain_q_selection(14, 1);
+    check_plain_q_selection(24, 1);
+    check_plain_q_selection(25, 1);
+}
+
+#[test]
+#[cfg(feature = "oscore")]
+fn protected_q_option_capacity_refuses_before_dispatch_then_recovers() {
+    let mut server = fixed();
+    let mut peer = Peer::new(&mut server, true);
+    without_allocating(|| {
+        for (mid, count) in [(1u16, 15usize), (2, 24), (3, 25), (4, 14)] {
+            let token = Token::new(&mid.to_be_bytes()).unwrap();
+            let q = BlockValue::from_size(0, true, 64).unwrap().encode();
+            let mut opts = coaptic::message::OptionsBuilder::<32>::new();
+            opts.push(Opt::uri_path("object")).unwrap();
+            for _ in 0..count {
+                opts.push(Opt::uri_query("q")).unwrap();
+            }
+            opts.push(Opt::q_block2(&q)).unwrap();
+            let message = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(mid))
+                .with_token(token)
+                .with_options(opts.as_slice());
+            server.transport_mut().incoming = Some(peer.encode(&message));
+            let mut calls = 0;
+            server
+                .poll_with(u64::from(mid), |_, _| {
+                    calls += 1;
+                    Response::content(b"ok")
+                })
+                .unwrap();
+            if count + 2 > 16 {
+                assert_eq!(calls, 0);
+                assert!(server.transport_mut().take().is_none());
+            } else {
+                assert_eq!(calls, 1);
+                let frame = peer.open(server.transport_mut().take().unwrap());
+                let reply = decode(&frame.bytes[..frame.len]).unwrap();
+                assert_eq!(reply.token(), token);
+                assert_eq!(reply.payload(), b"ok");
+            }
+            peer.context.as_mut().unwrap().take(token).unwrap();
+        }
+    });
+}
+
+#[test]
+fn plain_q_large_keys_keep_distinct_replies() {
+    check_plain_q_selection(3, 200);
+}
+
+fn check_plain_q_selection(count: usize, width: usize) {
+    // The fixed OSCORE profile admits 16 options including path and Q-Block2.
+    for protected in [false, true] {
+        if protected && (!cfg!(feature = "oscore") || count + 2 > 16) {
+            continue;
+        }
+        long_q_selections(fixed(), protected, count, width);
         #[cfg(feature = "alloc")]
         {
             let resources = Resources::<Buffers>::new()
@@ -450,15 +512,20 @@ fn plain_q_long_selections_keep_distinct_replies_in_occupied_slots() {
                 .deterministic_for_tests()
                 .bind(Io::default())
                 .unwrap();
-            long_q_selections(server, protected);
+            long_q_selections(server, protected, count, width);
         }
     }
 }
 
-fn long_q_selections<S: AppStorage<Token = Token>>(mut server: Server<S>, protected: bool) {
+fn long_q_selections<S: AppStorage<Token = Token>>(
+    mut server: Server<S>,
+    protected: bool,
+    count: usize,
+    width: usize,
+) {
     let mut peer = Peer::new(&mut server, protected);
-    let prefix = "q".repeat(242);
-    let fields = [prefix.clone(), format!("{}r", &prefix[..241])];
+    let prefix = "q".repeat(width);
+    let fields = [prefix.clone(), format!("{}r", &prefix[..width - 1])];
     let owners = [
         Token::new(b"stream-A").unwrap(),
         Token::new(b"stream-B").unwrap(),
@@ -482,15 +549,16 @@ fn long_q_selections<S: AppStorage<Token = Token>>(mut server: Server<S>, protec
                 Token::new(&mid.to_be_bytes()).unwrap()
             };
             let block = BlockValue::from_size(start, more, 64).unwrap().encode();
-            let options = [
-                Opt::uri_path("object"),
-                Opt::uri_query(&prefix),
-                Opt::uri_query(&fields[stream]),
-                Opt::q_block2(&block),
-            ];
+            let mut options = coaptic::message::OptionsBuilder::<32>::new();
+            options.push(Opt::uri_path("object")).unwrap();
+            for _ in 1..count {
+                options.push(Opt::uri_query(&prefix)).unwrap();
+            }
+            options.push(Opt::uri_query(&fields[stream])).unwrap();
+            options.push(Opt::q_block2(&block)).unwrap();
             let request = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(mid))
                 .with_token(token)
-                .with_options(&options);
+                .with_options(options.as_slice());
             server.transport_mut().incoming = Some(peer.encode(&request));
             let bytes = &BODY[stream..stream + 1344];
             let name = ["first", "second"][stream];
@@ -513,7 +581,9 @@ fn long_q_selections<S: AppStorage<Token = Token>>(mut server: Server<S>, protec
             assert!(calls <= 2, "continuation re-entered the handler");
             let count = if more { (21 - start).min(10) } else { 1 };
             for num in start..start + count {
-                let frame = peer.open(server.transport_mut().take().expect("selected block"));
+                let frame = peer.open(server.transport_mut().take().unwrap_or_else(|| {
+                    panic!("missing block {num}, mid={mid}, protected={protected}, calls={calls}")
+                }));
                 let msg = decode(&frame.bytes[..frame.len]).unwrap();
                 assert_eq!(msg.token(), if more { owner } else { token });
                 assert!(msg.location_path().eq([Ok("source"), Ok(name)]));
@@ -540,7 +610,14 @@ fn long_q_selections<S: AppStorage<Token = Token>>(mut server: Server<S>, protec
 
 #[test]
 fn plain_q_full_body_still_counts_when_selecting_an_owner() {
-    for (reverse, width) in [(false, 242), (true, 242), (false, 246), (true, 246)] {
+    for (reverse, width) in [
+        (false, 242),
+        (true, 242),
+        (false, 246),
+        (true, 246),
+        (false, 255),
+        (true, 255),
+    ] {
         full_q_owner(fixed(), reverse, width, false);
         #[cfg(feature = "alloc")]
         {
@@ -627,7 +704,9 @@ fn full_q_owner<S: AppStorage<Token = Token>>(
                     "MID {mid}, width {width}, reverse {reverse}"
                 );
                 if token == c {
-                    let code = if mid == 3 {
+                    // If the full key itself could not be kept, storage is
+                    // unavailable and we cannot assert an exact collision.
+                    let code = if mid == 3 && width != 255 {
                         Code::BAD_REQUEST
                     } else {
                         Code::SERVICE_UNAVAILABLE
@@ -646,8 +725,9 @@ fn full_q_owner<S: AppStorage<Token = Token>>(
             assert!(server.transport_mut().take().is_none());
         }
         assert_eq!(
-            calls, 3,
-            "only the full owner's exact token needs redispatch"
+            calls,
+            if static_only && width == 255 { 4 } else { 3 },
+            "only exact owners lacking a complete snapshot need redispatch"
         );
         let one = server.engine_mut().acquire_tx_body().unwrap();
         let two = server.engine_mut().acquire_tx_body().unwrap();

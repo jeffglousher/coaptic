@@ -473,6 +473,50 @@ impl DeferredSelection {
         number != crate::message::OptionNumber::Q_BLOCK2
     }
 
+    // Plain GET keys have no payload and the transfer already owns the token.
+    // Stream the ordered options directly, without a second option-count bound.
+    fn plain_q_key(options: crate::message::Options<'_>, out: &mut [u8]) -> Option<u16> {
+        let n = crate::message::encode_iter(
+            out,
+            Type::NonConfirmable,
+            Code::GET,
+            MessageId::new(0),
+            crate::message::Token::EMPTY,
+            options.filter(|o| Self::plain_q_option(Code::GET, o.number())),
+            &[],
+        )
+        .ok()?;
+        u16::try_from(n).ok()
+    }
+
+    fn plain_q(options: crate::message::Options<'_>) -> Option<Self> {
+        let mut bytes = [0; client::RESPONSE_OPTION_BYTES];
+        let len = Self::plain_q_key(options, &mut bytes)?;
+        Some(Self { bytes, len })
+    }
+
+    fn for_plain_body(
+        options: crate::message::Options<'_>,
+        storage: &mut impl BodySlots,
+        id: SlotId,
+    ) -> Option<Self> {
+        if let Some(key) = Self::plain_q(options.clone()) {
+            return Some(key);
+        }
+        // A complete datagram is never empty. Zero inline key length means
+        // the whole key is length-prefixed in this slot's spare bytes and
+        // all inline bytes are available to the bounded response header.
+        let (size, spare) = storage
+            .tx_body_spare_mut(id)?
+            .split_first_chunk_mut::<2>()?;
+        let len = Self::plain_q_key(options, spare)?;
+        size.copy_from_slice(&len.to_be_bytes());
+        Some(Self {
+            bytes: [0; client::RESPONSE_OPTION_BYTES],
+            len: 0,
+        })
+    }
+
     // Preserve the complete canonical selection. Only the reply header may
     // extend into unused bytes of this response's own body slot.
     fn retain_header(
@@ -4622,11 +4666,7 @@ where
     {
         let matches = selected_snapshot == Some(body)
             || snapshot_matches(
-                &transfer,
-                expected.bytes.get(..usize::from(expected.len)),
-                &parsed,
-                assembled.payload(engine, parsed.payload()),
-                &meta,
+                engine, body, &transfer, &expected, &parsed, assembled, &meta,
             );
         let header_len = usize::from(transfer.plain_q_header_len());
         let header = if matches && header_len != 0 {
@@ -6766,33 +6806,51 @@ fn plain_q_header<'a, S: BodySlots>(
     ParsedMessage::from_retained_header(&bytes[..len]).ok()
 }
 
-fn snapshot_matches<K: OwnedToken>(
-    transfer: &crate::storage::BlockTransfer<K>,
-    encoded: Option<&[u8]>,
-    parsed: &ParsedMessage<'_, K>,
-    payload: &[u8],
-    meta: &SendResponse<'_, K>,
+fn plain_q_options<'a, K: OwnedToken>(
+    _transfer: &crate::storage::BlockTransfer<K>,
+    meta: &SendResponse<'a, K>,
+) -> Option<crate::message::Options<'a>> {
+    #[cfg(feature = "oscore")]
+    if _transfer.oscore_request.as_ref().map(|(_, req)| req.kid())
+        != meta.oscore.as_ref().map(|req| req.kid())
+    {
+        return None;
+    }
+    meta.q_request?.plain_get.clone()
+}
+
+fn snapshot_matches<S: BodySlots>(
+    engine: &mut Engine<S>,
+    body: SlotId,
+    transfer: &crate::storage::BlockTransfer<S::Token>,
+    selection: &crate::storage::ObserveSelection,
+    parsed: &ParsedMessage<'_, S::Token>,
+    assembled: InboundBody,
+    meta: &SendResponse<'_, S::Token>,
 ) -> bool {
     let q = transfer.role() == BlockRole::OutgoingQBlock2;
     if q != meta.q_block2.is_some() {
         return false;
     }
     let plain = q && transfer.q_observe_sequence().is_none();
-    if plain {
-        if meta
-            .q_request
-            .and_then(|request| request.plain_get.as_ref())
-            .is_none()
-        {
-            return false;
-        }
-        #[cfg(feature = "oscore")]
-        if transfer.oscore_request.as_ref().map(|(_, req)| req.kid())
-            != meta.oscore.as_ref().map(|req| req.kid())
-        {
-            return false;
-        }
+    if plain && plain_q_options(transfer, meta).is_none() {
+        return false;
     }
+    let (encoded, payload) = if plain && selection.len == 0 {
+        let Some((size, spare)) = engine
+            .storage_mut()
+            .tx_body_spare_mut(body)
+            .and_then(|bytes| bytes.split_first_chunk::<2>())
+        else {
+            return false;
+        };
+        (spare.get(..usize::from(u16::from_be_bytes(*size))), &[][..])
+    } else {
+        (
+            selection.bytes.get(..usize::from(selection.len)),
+            assembled.payload(engine, parsed.payload()),
+        )
+    };
     let owner = transfer.token();
     DeferredSelection::matches_selection(
         encoded,
@@ -6820,8 +6878,8 @@ fn retained_snapshot<
 ) -> RetainedSnapshot {
     let peer = meta.dest;
     let range = tx_body_slots_to_scan(engine);
-    let payload = assembled.payload(engine, parsed.payload());
     let mut matching = RetainedSnapshot::NotSelected;
+    let mut unresolved = None;
     let role = if meta.q_block2.is_some() {
         BlockRole::OutgoingQBlock2
     } else {
@@ -6844,13 +6902,7 @@ fn retained_snapshot<
             continue;
         }
         let candidate = if let Some(selection) = transfer.observe_selection() {
-            if !snapshot_matches(
-                &transfer,
-                selection.bytes.get(..usize::from(selection.len)),
-                parsed,
-                payload,
-                meta,
-            ) {
+            if !snapshot_matches(engine, id, &transfer, &selection, parsed, assembled, meta) {
                 continue;
             }
             if transfer.notification_metadata().is_some() {
@@ -6858,13 +6910,20 @@ fn retained_snapshot<
             } else {
                 RetainedSnapshot::Unavailable
             }
+        } else if transfer.plain_q_snapshot() {
+            // A body with insufficient spare bytes can hide another owner
+            // only for a key too large to fit inline. Check once per request.
+            if let Some(options) = plain_q_options(&transfer, meta) {
+                unresolved.get_or_insert_with(|| DeferredSelection::plain_q(options).is_none());
+            }
+            continue;
         } else if deferred.rows.iter().flatten().any(|row| {
             row.completed
                 && (row.observe.is_some() || row.q_selectors.plain_stream)
                 && row.meta.dest == peer
                 && row.meta.token == transfer.token()
                 && row.snapshot.as_ref().is_some_and(|snap| snap.0 == id)
-                && row.matches_followup(parsed, payload, meta)
+                && row.matches_followup(parsed, assembled.payload(engine, parsed.payload()), meta)
         }) {
             RetainedSnapshot::Selected(id)
         } else {
@@ -6876,7 +6935,11 @@ fn retained_snapshot<
             RetainedSnapshot::Ambiguous
         };
     }
-    matching
+    if unresolved == Some(true) && !matches!(matching, RetainedSnapshot::Ambiguous) {
+        RetainedSnapshot::Unavailable
+    } else {
+        matching
+    }
 }
 
 fn response_transfer_for<S: Storage + BodySlots>(
@@ -7240,7 +7303,9 @@ where
     {
         let mut transfer = engine.tx_body_transfer(id).expect("started Q body");
         let mut header_len = 0;
-        if let Some(mut selection) = meta.plain_q_selection() {
+        if let Some(mut selection) = request.plain_get.clone().and_then(|options| {
+            DeferredSelection::for_plain_body(options, engine.storage_mut(), id)
+        }) {
             // Retain the complete key even when only the original token can
             // use the handler and body-identity check to reconstruct a reply.
             let retained = if response.has_locations() || response.echo_option().is_some() {
@@ -7259,10 +7324,10 @@ where
                 );
             }
             transfer.retain_observe_selection(Some(selection.stored()));
-            #[cfg(feature = "oscore")]
-            {
-                transfer.oscore_request = meta.oscore.map(|request| (meta.token, request));
-            }
+        }
+        #[cfg(feature = "oscore")]
+        {
+            transfer.oscore_request = meta.oscore.map(|request| (meta.token, request));
         }
         transfer.remember_plain_q(
             now_ms.saturating_add(u64::from(Transmission::EXCHANGE_LIFETIME_MS)),
@@ -9358,16 +9423,7 @@ impl<K: OwnedToken> SendResponse<'_, K> {
         {
             return None;
         }
-        DeferredSelection::encode_selection(
-            Code::GET,
-            // The transfer or deferred row already owns the token. An equal
-            // request must have the same storage cost for every owner.
-            crate::message::Token::EMPTY,
-            request.plain_get.clone()?,
-            &[],
-            DeferredSelection::plain_q_option,
-        )
-        .ok()
+        DeferredSelection::plain_q(request.plain_get.clone()?)
     }
 
     fn q_continue(&self) -> bool {
