@@ -473,6 +473,26 @@ impl DeferredSelection {
         number != crate::message::OptionNumber::Q_BLOCK2
     }
 
+    // FNV-1a over the same ordered option numbers, lengths and values used
+    // for exact matching. Only inequality is conclusive. A collision leaves
+    // the owner unresolved and can never authorize a reply.
+    fn plain_q_exclusion(options: crate::message::Options<'_>) -> u32 {
+        let mut hash = 0x811c_9dc5u32;
+        for opt in options.filter(|o| Self::plain_q_option(Code::GET, o.number())) {
+            for byte in opt
+                .number()
+                .get()
+                .to_be_bytes()
+                .into_iter()
+                .chain((opt.value().len() as u64).to_be_bytes())
+                .chain(opt.value().iter().copied())
+            {
+                hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
+            }
+        }
+        hash
+    }
+
     // Plain GET keys have no payload and the transfer already owns the token.
     // Stream the ordered options directly, without a second option-count bound.
     fn plain_q_key(options: crate::message::Options<'_>, out: &mut [u8]) -> Option<u16> {
@@ -5238,6 +5258,38 @@ where
             dedup_closed,
         )
     };
+    // An exact owner can need handler metadata when its entire snapshot
+    // could not fit. A changed representation fails the identity check
+    // before any block is issued. Refuse it without advancing the old body.
+    let outcome = if matches!(
+        &outcome,
+        Err(Error::Block(BlockTransferError::IdentityMismatch))
+    ) && response.code().is_success()
+        && meta.q_block2.is_some()
+        && response_transfer_for(engine, BlockKey::new(meta.token, peer)).is_some_and(
+            |(_, transfer)| {
+                transfer.plain_q_snapshot()
+                    && transfer.notification_metadata().is_none()
+                    && plain_q_options(&transfer, &meta).is_some()
+            },
+        ) {
+        send_response(
+            engine,
+            io,
+            ids,
+            SendResponse {
+                q_block2: None,
+                q_request: None,
+                ..meta
+            },
+            &Response::service_unavailable(),
+            now_ms,
+            oscore,
+            dedup_closed,
+        )
+    } else {
+        outcome
+    };
     let retained = retain_q_observe_selection(engine, BlockKey::new(meta.token, peer), |engine| {
         // Terminal Q bodies can outlive the observer. Even a failed send must
         // update their selection; invalid paths still clear it as before.
@@ -6347,7 +6399,9 @@ where
         );
     }
     let key = BlockKey::new(meta.token, meta.dest);
-    if let Some(body) = ResponseContinuation::find(engine, key) {
+    if response.code().is_success()
+        && let Some(body) = ResponseContinuation::find(engine, key)
+    {
         let ty = match meta.ty {
             Type::Confirmable if acknowledged => Type::Confirmable,
             Type::Confirmable => Type::Acknowledgement,
@@ -6905,7 +6959,8 @@ fn retained_snapshot<
     let peer = meta.dest;
     let range = tx_body_slots_to_scan(engine);
     let mut matching = RetainedSnapshot::NotSelected;
-    let mut unresolved = None;
+    let mut unresolved = false;
+    let mut exclusion = None;
     let role = if meta.q_block2.is_some() {
         BlockRole::OutgoingQBlock2
     } else {
@@ -6936,11 +6991,16 @@ fn retained_snapshot<
             } else {
                 RetainedSnapshot::Unavailable
             }
-        } else if transfer.plain_q_snapshot() {
-            // A body with insufficient spare bytes can hide another owner
-            // only for a key too large to fit inline. Check once per request.
-            if let Some(options) = plain_q_options(&transfer, meta) {
-                unresolved.get_or_insert_with(|| DeferredSelection::plain_q(options).is_none());
+        } else if let Some(omitted) = transfer.plain_q_exclusion() {
+            // Only an oversized request could have lost its key. Check once
+            // per request, even when more than one owner lacks a complete key.
+            if !unresolved && let Some(options) = plain_q_options(&transfer, meta) {
+                let incoming = exclusion.get_or_insert_with(|| {
+                    DeferredSelection::plain_q(options.clone())
+                        .is_none()
+                        .then(|| DeferredSelection::plain_q_exclusion(options))
+                });
+                unresolved = *incoming == Some(omitted);
             }
             continue;
         } else if deferred.rows.iter().flatten().any(|row| {
@@ -6961,7 +7021,7 @@ fn retained_snapshot<
             RetainedSnapshot::Ambiguous
         };
     }
-    if unresolved == Some(true) && !matches!(matching, RetainedSnapshot::Ambiguous) {
+    if unresolved && !matches!(matching, RetainedSnapshot::Ambiguous) {
         RetainedSnapshot::Unavailable
     } else {
         matching
@@ -7320,7 +7380,7 @@ where
     if !selective
         && meta.ty == Type::NonConfirmable
         && let Some(request) = meta.q_request
-        && request.plain_get.is_some()
+        && let Some(options) = request.plain_get.clone()
         && response.payload().len()
             > usize::from(request.first.size())
                 * usize::from(crate::storage::BlockTransfer::MAX_PAYLOADS)
@@ -7329,9 +7389,10 @@ where
     {
         let mut transfer = engine.tx_body_transfer(id).expect("started Q body");
         let mut header_len = 0;
-        if let Some(mut selection) = request.plain_get.clone().and_then(|options| {
-            DeferredSelection::for_plain_body(options, engine.storage_mut(), id)
-        }) {
+        let mut exclusion = None;
+        if let Some(mut selection) =
+            DeferredSelection::for_plain_body(options.clone(), engine.storage_mut(), id)
+        {
             // Retain the complete key even when only the original token can
             // use the handler and body-identity check to reconstruct a reply.
             let retained = if response.has_locations() || response.echo_option().is_some() {
@@ -7348,6 +7409,8 @@ where
                 );
             }
             transfer.retain_observe_selection(Some(selection.stored()));
+        } else {
+            exclusion = Some(DeferredSelection::plain_q_exclusion(options));
         }
         #[cfg(feature = "oscore")]
         {
@@ -7356,6 +7419,7 @@ where
         transfer.remember_plain_q(
             now_ms.saturating_add(u64::from(Transmission::EXCHANGE_LIFETIME_MS)),
             header_len,
+            exclusion,
         );
         engine.storage_mut().set_tx_body_transfer(id, transfer)?;
     }
@@ -7615,6 +7679,7 @@ fn advance_q_response<S: Storage + BodySlots, E>(
         transfer.remember_plain_q(
             now_ms.saturating_add(u64::from(Transmission::EXCHANGE_LIFETIME_MS)),
             transfer.plain_q_header_len(),
+            transfer.plain_q_exclusion(),
         );
         engine.storage_mut().set_tx_body_transfer(id, transfer)?;
     } else {

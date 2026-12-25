@@ -521,6 +521,9 @@ enum QControl {
     Continue { trigger: u32, ack: u32 },
     Notification(crate::message::MessageId),
     Plain { deadline: u64, header_len: u16 },
+    // The full request could not be retained. A different check value
+    // rules out this owner, but equality cannot identify a representation.
+    Unkeyed { deadline: u64, exclusion: u32 },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1276,13 +1279,31 @@ impl<T: OwnedToken> BlockTransfer<T> {
 
     // A stalled ordinary NON response must also return its slot. Keep this
     // deadline distinct from a notification's sequence and retry state.
-    pub(crate) fn remember_plain_q(&mut self, deadline: u64, header_len: u16) {
+    pub(crate) fn remember_plain_q(
+        &mut self,
+        deadline: u64,
+        header_len: u16,
+        exclusion: Option<u32>,
+    ) {
         debug_assert_eq!(self.role, BlockRole::OutgoingQBlock2);
         debug_assert!(self.q_observe_sequence().is_none());
-        self.q.as_mut().expect("outgoing Q window").control = QControl::Plain {
-            deadline,
-            header_len,
+        self.q.as_mut().expect("outgoing Q window").control = match exclusion {
+            Some(exclusion) => QControl::Unkeyed {
+                deadline,
+                exclusion,
+            },
+            None => QControl::Plain {
+                deadline,
+                header_len,
+            },
         };
+    }
+
+    pub(crate) fn plain_q_exclusion(&self) -> Option<u32> {
+        match self.q?.control {
+            QControl::Unkeyed { exclusion, .. } => Some(exclusion),
+            _ => None,
+        }
     }
 
     pub(crate) fn plain_q_header_len(&self) -> u16 {
@@ -1299,7 +1320,7 @@ impl<T: OwnedToken> BlockTransfer<T> {
         matches!(
             self.q,
             Some(QWindow {
-                control: QControl::Plain { .. },
+                control: QControl::Plain { .. } | QControl::Unkeyed { .. },
                 ..
             })
         ) && matches!(self.q_receive, BodyRetention::None)
@@ -1307,7 +1328,7 @@ impl<T: OwnedToken> BlockTransfer<T> {
 
     pub(crate) const fn terminal_deadline(&self) -> Option<u64> {
         if let Some(QWindow {
-            control: QControl::Plain { deadline: due, .. },
+            control: QControl::Plain { deadline: due, .. } | QControl::Unkeyed { deadline: due, .. },
             ..
         }) = self.q
         {

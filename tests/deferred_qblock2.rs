@@ -671,6 +671,142 @@ fn plain_q_full_snapshot_survives_a_changed_handler() {
 }
 
 #[test]
+fn plain_q_unstored_key_does_not_hide_a_distinct_complete_owner() {
+    static FULL: [u8; 12288] = [0x67; 12288];
+    let common = "q".repeat(255);
+    let distinct = format!("{}r", &common[1..]);
+    let a = Token::new(b"full").unwrap();
+    let b = Token::new(b"stored").unwrap();
+    for reverse in [false, true] {
+        let mut server = fixed();
+        let mut peer = Peer::new(&mut server, false);
+        let (first, second) = if reverse { (b, a) } else { (a, b) };
+        let mut calls = 0;
+        without_allocating(|| {
+            for (mid, owner, num, more, fresh) in [
+                (1u16, first, 0, true, false),
+                (2, second, 0, true, false),
+                (3, b, 3, false, true),
+                (4, a, 10, true, true),
+                (5, b, 10, true, true),
+                (6, a, 10, true, false),
+            ] {
+                let token = if fresh {
+                    Token::new(&mid.to_be_bytes()).unwrap()
+                } else {
+                    owner
+                };
+                let block = BlockValue::from_size(num, more, 1024).unwrap().encode();
+                let options = [
+                    Opt::uri_path("object"),
+                    Opt::uri_query(&common),
+                    Opt::uri_query(if owner == a { &common } else { &distinct }),
+                    Opt::q_block2(&block),
+                ];
+                let msg = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(mid))
+                    .with_token(token)
+                    .with_options(&options);
+                server.transport_mut().incoming = Some(peer.encode(&msg));
+                let body = if owner == a { &FULL[..] } else { &BODY[..] };
+                server
+                    .poll_with(u64::from(mid), |_, _| {
+                        calls += 1;
+                        Response::content(body).etag(owner.as_bytes())
+                    })
+                    .unwrap();
+                let count = if num == 0 {
+                    10
+                } else if mid == 6 {
+                    2
+                } else {
+                    1
+                };
+                for index in num..num + count {
+                    let frame = server.transport_mut().take().unwrap();
+                    let reply = decode(&frame.bytes[..frame.len]).unwrap();
+                    if mid == 4 {
+                        assert_eq!(reply.code(), Code::SERVICE_UNAVAILABLE);
+                        assert_eq!(reply.token(), token);
+                        assert!(reply.q_block2().next().is_none());
+                        continue;
+                    }
+                    assert_eq!(reply.code(), Code::CONTENT, "mid={mid}, reverse={reverse}");
+                    assert_eq!(reply.token(), if more { owner } else { token });
+                    assert_eq!(reply.etag().next(), Some(owner.as_bytes()));
+                    assert_eq!(reply.q_block2().next().unwrap().unwrap().num(), index);
+                    let start = index as usize * 1024;
+                    assert_eq!(reply.payload(), &body[start..start + 1024]);
+                }
+                assert!(server.transport_mut().take().is_none());
+            }
+            assert_eq!(calls, 3, "only the unkeyed original needs redispatch");
+        });
+    }
+}
+
+#[test]
+fn plain_q_unavailable_snapshot_refuses_changed_restart() {
+    check_unavailable_reply(0, Code::SERVICE_UNAVAILABLE);
+}
+
+#[test]
+fn plain_q_unavailable_snapshot_preserves_separate_error() {
+    check_unavailable_reply(10, Code::NOT_FOUND);
+}
+
+fn check_unavailable_reply(num: u32, expected: Code) {
+    static FULL: [u8; 12288] = [0x37; 12288];
+    let mut server = fixed();
+    let mut peer = Peer::new(&mut server, false);
+    let owner = Token::new(b"stream").unwrap();
+    let field = "x".repeat(242);
+    without_allocating(|| {
+        for (mid, start, count) in [(1u16, 0, 10), (2, num, 1), (3, 10, 2)] {
+            let block = BlockValue::from_size(start, true, 1024).unwrap().encode();
+            let options = [
+                Opt::uri_path("object"),
+                Opt::uri_query(&field),
+                Opt::uri_query(&field),
+                Opt::q_block2(&block),
+            ];
+            let msg = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(mid))
+                .with_token(owner)
+                .with_options(&options);
+            server.transport_mut().incoming = Some(peer.encode(&msg));
+            server
+                .poll_with(u64::from(mid), |_, _| {
+                    if mid != 2 {
+                        Response::content(&FULL)
+                            .etag(b"old")
+                            .location_path("retained-location")
+                    } else if expected == Code::NOT_FOUND {
+                        Response::not_found().separate()
+                    } else {
+                        Response::content(&BODY).etag(b"new")
+                    }
+                })
+                .unwrap();
+            for index in start..start + count {
+                let frame = server.transport_mut().take().unwrap();
+                let reply = decode(&frame.bytes[..frame.len]).unwrap();
+                assert_eq!(reply.token(), owner);
+                if mid == 2 {
+                    assert_eq!(reply.code(), expected);
+                    assert!(reply.q_block2().next().is_none());
+                    assert!(reply.payload().is_empty());
+                } else {
+                    assert_eq!(reply.code(), Code::CONTENT);
+                    assert_eq!(reply.etag().next(), Some(&b"old"[..]));
+                    assert_eq!(reply.q_block2().next().unwrap().unwrap().num(), index);
+                    assert_eq!(reply.payload(), &FULL[..1024]);
+                }
+            }
+            assert!(server.transport_mut().take().is_none());
+        }
+    });
+}
+
+#[test]
 fn plain_q_full_body_still_counts_when_selecting_an_owner() {
     for (reverse, width) in [
         (false, 242),
@@ -722,6 +858,7 @@ fn full_q_owner<S: AppStorage<Token = Token>>(
             (4, b, 10),
             (5, c, 10),
             (6, a, 10),
+            (7, a, 10),
         ] {
             let q = BlockValue::from_size(num, true, 1024).unwrap().encode();
             let opts = [
@@ -742,6 +879,9 @@ fn full_q_owner<S: AppStorage<Token = Token>>(
             server
                 .poll_with(u64::from(mid), |_, _| {
                     calls += 1;
+                    if mid == 6 {
+                        return Response::content(&BODY).etag(b"changed");
+                    }
                     let reply = Response::content(bytes).etag(token.as_bytes());
                     if static_only && token == b {
                         reply
@@ -752,7 +892,7 @@ fn full_q_owner<S: AppStorage<Token = Token>>(
                 .unwrap();
             let count = if num == 0 {
                 10
-            } else if token == a {
+            } else if token == a && mid != 6 {
                 2
             } else {
                 1
@@ -765,7 +905,7 @@ fn full_q_owner<S: AppStorage<Token = Token>>(
                     token,
                     "MID {mid}, width {width}, reverse {reverse}"
                 );
-                if token == c {
+                if token == c || mid == 6 {
                     // If the full key itself could not be kept, storage is
                     // unavailable and we cannot assert an exact collision.
                     let code = if mid == 3 && width != 255 {
@@ -788,7 +928,7 @@ fn full_q_owner<S: AppStorage<Token = Token>>(
         }
         assert_eq!(
             calls,
-            if static_only && width == 255 { 4 } else { 3 },
+            if static_only && width == 255 { 5 } else { 4 },
             "only exact owners lacking a complete snapshot need redispatch"
         );
         let one = server.engine_mut().acquire_tx_body().unwrap();
@@ -801,6 +941,55 @@ fn full_q_owner<S: AppStorage<Token = Token>>(
 #[test]
 fn plain_q_continue_keeps_immediate_response_options() {
     plain_q_followups(false);
+}
+
+#[test]
+fn deferred_plain_q_admission_depends_on_encoded_bytes() {
+    let mut server = fixed();
+    let mut peer = Peer::new(&mut server, false);
+    let long = "q".repeat(200);
+    without_allocating(|| {
+        for (mid, count, field) in [(1u16, 3, long.as_str()), (2, 25, "x")] {
+            let mut opts = coaptic::message::OptionsBuilder::<32>::new();
+            let q = BlockValue::from_size(0, true, 1024).unwrap().encode();
+            opts.push(Opt::uri_path("object")).unwrap();
+            for _ in 0..count {
+                opts.push(Opt::uri_query(field)).unwrap();
+            }
+            opts.push(Opt::q_block2(&q)).unwrap();
+            let token = Token::new(&mid.to_be_bytes()).unwrap();
+            let msg = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(mid))
+                .with_token(token)
+                .with_options(opts.as_slice());
+            server.transport_mut().incoming = Some(peer.encode(&msg));
+            let mut handle = None;
+            server
+                .poll_with(u64::from(mid), |_, candidate| {
+                    handle = candidate;
+                    Response::deferred()
+                })
+                .unwrap();
+            if mid == 1 {
+                assert!(handle.is_none());
+                let frame = server.transport_mut().take().unwrap();
+                let msg = decode(&frame.bytes[..frame.len]).unwrap();
+                assert_eq!(msg.code(), Code::SERVICE_UNAVAILABLE);
+                assert_eq!(msg.token(), token);
+            } else {
+                assert!(server.transport_mut().take().is_none());
+                server
+                    .complete(
+                        handle.expect("short options fit the deferred key"),
+                        Response::content(&BODY)
+                            .etag(b"snapshot")
+                            .content_format(ContentFormat::OCTET_STREAM),
+                        3,
+                    )
+                    .unwrap();
+                packets(&mut server, &peer, 0, 10, 6);
+            }
+        }
+    });
 }
 
 #[test]
