@@ -344,7 +344,11 @@ impl<K: OwnedToken, Snap: response::DeferredSnapshotSlot> DeferredRow<K, Snap> {
         }
         DeferredSelection::matches_selection(
             self.selection.bytes.get(..usize::from(self.selection.len)),
-            self.meta.token.as_bytes(),
+            if plain {
+                &[]
+            } else {
+                self.meta.token.as_bytes()
+            },
             parsed,
             payload,
             if plain {
@@ -4574,9 +4578,14 @@ where
     let selected_snapshot = match snapshot {
         RetainedSnapshot::Selected(id) => Some(id),
         RetainedSnapshot::NotSelected => None,
-        RetainedSnapshot::Ambiguous => {
-            // The continuation cannot identify which representation to read.
-            // Leave both snapshots in place and do not dispatch a new handler.
+        RetainedSnapshot::Ambiguous | RetainedSnapshot::Unavailable => {
+            // Never redispatch a fresh token that matches an occupied stream
+            // without a unique, complete reply. Keep the original owners live.
+            let refusal = if matches!(snapshot, RetainedSnapshot::Ambiguous) {
+                Response::bad_request()
+            } else {
+                Response::service_unavailable()
+            };
             let outcome = send_response(
                 engine,
                 io,
@@ -4587,7 +4596,7 @@ where
                     q_request: None,
                     ..meta
                 },
-                &Response::bad_request(),
+                &refusal,
                 now_ms,
                 oscore,
                 dedup_closed,
@@ -6733,6 +6742,7 @@ fn tx_body_slots_to_scan<S: Storage>(engine: &mut Engine<S>) -> core::ops::Range
 enum RetainedSnapshot {
     NotSelected,
     Selected(SlotId),
+    Unavailable,
     Ambiguous,
 }
 
@@ -6783,9 +6793,10 @@ fn snapshot_matches<K: OwnedToken>(
             return false;
         }
     }
+    let owner = transfer.token();
     DeferredSelection::matches_selection(
         encoded,
-        transfer.token().as_bytes(),
+        if plain { &[] } else { owner.as_bytes() },
         parsed,
         payload,
         if plain {
@@ -6832,31 +6843,38 @@ fn retained_snapshot<
         if matches!(matching, RetainedSnapshot::Ambiguous) {
             continue;
         }
-        let matched = if let Some(selection) = transfer.observe_selection() {
-            snapshot_matches(
+        let candidate = if let Some(selection) = transfer.observe_selection() {
+            if !snapshot_matches(
                 &transfer,
                 selection.bytes.get(..usize::from(selection.len)),
                 parsed,
                 payload,
                 meta,
-            )
-        } else {
-            deferred.rows.iter().flatten().any(|row| {
-                row.completed
-                    && (row.observe.is_some() || row.q_selectors.plain_stream)
-                    && row.meta.dest == peer
-                    && row.meta.token == transfer.token()
-                    && row.snapshot.as_ref().is_some_and(|snap| snap.0 == id)
-                    && row.matches_followup(parsed, payload, meta)
-            })
-        };
-        if matched {
-            matching = if matches!(matching, RetainedSnapshot::Selected(_)) {
-                RetainedSnapshot::Ambiguous
-            } else {
+            ) {
+                continue;
+            }
+            if transfer.notification_metadata().is_some() {
                 RetainedSnapshot::Selected(id)
-            };
-        }
+            } else {
+                RetainedSnapshot::Unavailable
+            }
+        } else if deferred.rows.iter().flatten().any(|row| {
+            row.completed
+                && (row.observe.is_some() || row.q_selectors.plain_stream)
+                && row.meta.dest == peer
+                && row.meta.token == transfer.token()
+                && row.snapshot.as_ref().is_some_and(|snap| snap.0 == id)
+                && row.matches_followup(parsed, payload, meta)
+        }) {
+            RetainedSnapshot::Selected(id)
+        } else {
+            continue;
+        };
+        matching = if matches!(matching, RetainedSnapshot::NotSelected) {
+            candidate
+        } else {
+            RetainedSnapshot::Ambiguous
+        };
     }
     matching
 }
@@ -7222,32 +7240,34 @@ where
     {
         let mut transfer = engine.tx_body_transfer(id).expect("started Q body");
         let mut header_len = 0;
-        // A full selection is optional for same-token transfers. If the
-        // complete snapshot cannot fit, keep the original handler and
-        // body-identity check. Never publish a partial key or response.
-        let selection = meta.plain_q_selection().and_then(|mut selection| {
-            if response.has_locations() || response.echo_option().is_some() {
-                let header = deferred_reply_metadata(response, meta, now_ms).ok()?;
-                header_len = selection.retain_header(&header, engine.storage_mut(), id)?;
+        if let Some(mut selection) = meta.plain_q_selection() {
+            // Retain the complete key even when only the original token can
+            // use the handler and body-identity check to reconstruct a reply.
+            let retained = if response.has_locations() || response.echo_option().is_some() {
+                deferred_reply_metadata(response, meta, now_ms)
+                    .ok()
+                    .and_then(|header| selection.retain_header(&header, engine.storage_mut(), id))
+            } else {
+                Some(0)
+            };
+            if let Some(len) = retained {
+                header_len = len;
+                transfer.remember_notification(
+                    response.code(),
+                    response.format(),
+                    response.max_age_secs(),
+                );
             }
-            Some(selection)
-        });
-        transfer.remember_plain_q(
-            now_ms.saturating_add(u64::from(Transmission::EXCHANGE_LIFETIME_MS)),
-            header_len,
-        );
-        if let Some(selection) = selection {
-            transfer.remember_notification(
-                response.code(),
-                response.format(),
-                response.max_age_secs(),
-            );
             transfer.retain_observe_selection(Some(selection.stored()));
             #[cfg(feature = "oscore")]
             {
                 transfer.oscore_request = meta.oscore.map(|request| (meta.token, request));
             }
         }
+        transfer.remember_plain_q(
+            now_ms.saturating_add(u64::from(Transmission::EXCHANGE_LIFETIME_MS)),
+            header_len,
+        );
         engine.storage_mut().set_tx_body_transfer(id, transfer)?;
     }
     let outcome = if selective {
@@ -9340,7 +9360,9 @@ impl<K: OwnedToken> SendResponse<'_, K> {
         }
         DeferredSelection::encode_selection(
             Code::GET,
-            self.token,
+            // The transfer or deferred row already owns the token. An equal
+            // request must have the same storage cost for every owner.
+            crate::message::Token::EMPTY,
             request.plain_get.clone()?,
             &[],
             DeferredSelection::plain_q_option,

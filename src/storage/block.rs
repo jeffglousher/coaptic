@@ -1463,7 +1463,9 @@ impl<T: OwnedToken> BlockTransfer<T> {
     }
 
     pub(crate) fn observe_selection(&self) -> Option<super::ObserveSelection> {
-        if self.notification.is_none()
+        // A plain stream can own a complete selection even when its reply
+        // metadata did not fit. It still counts during ambiguity checks.
+        if (self.notification.is_none() && !self.plain_q_snapshot())
             || !matches!(
                 self.role,
                 BlockRole::OutgoingBlock2 | BlockRole::OutgoingQBlock2

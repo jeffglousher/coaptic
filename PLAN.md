@@ -39,7 +39,9 @@ selection and retained reply metadata. Long selections can leave too little
 room for Location and Echo options. An immediate response now retains the
 remaining header bytes after its payload in the same TX slot. If the full
 snapshot still cannot fit, the original token can use the handler and body
-identity check.
+identity check. A retained selection still counts toward ambiguity even
+without a complete reply. A fresh token receives 4.00 for multiple matching
+owners or 5.03 when the only match lacks response metadata.
 Acknowledging a new window extends an
 ordinary stream's inactivity deadline. Deferred replies keep their configured
 deadline. The local controls cover one and two owners, ambiguity, static and

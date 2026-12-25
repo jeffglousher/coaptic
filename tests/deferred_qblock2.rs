@@ -539,6 +539,124 @@ fn long_q_selections<S: AppStorage<Token = Token>>(mut server: Server<S>, protec
 }
 
 #[test]
+fn plain_q_full_body_still_counts_when_selecting_an_owner() {
+    for (reverse, width) in [(false, 242), (true, 242), (false, 246), (true, 246)] {
+        full_q_owner(fixed(), reverse, width, false);
+        #[cfg(feature = "alloc")]
+        {
+            use coaptic::storage::{AllocMemory, Capacities};
+            let capacities = Capacities::from_profile::<Buffers>().with_block_wise::<Buffers>();
+            let budget = AllocMemory::<Token>::required_heap_bytes_static_tx(capacities).unwrap();
+            let memory = AllocMemory::try_new_static_tx(capacities, budget).unwrap();
+            let server = App::profile::<Buffers>()
+                .routes::<1>()
+                .block_wise::<true>()
+                .deferred::<2>()
+                .allow_unprotected()
+                .deterministic_for_tests()
+                .bind_storage(Io::default(), memory)
+                .unwrap();
+            full_q_owner(server, reverse, width, true);
+        }
+    }
+}
+
+fn full_q_owner<S: AppStorage<Token = Token>>(
+    mut server: Server<S>,
+    reverse: bool,
+    width: usize,
+    static_only: bool,
+) {
+    static FULL: [u8; 12288] = [0x7c; 12288];
+    let mut peer = Peer::new(&mut server, false);
+    let a = Token::new(b"stream-A").unwrap();
+    let b = Token::new(b"b").unwrap();
+    let c = Token::new(b"continue").unwrap();
+    let field = "x".repeat(width);
+    let (first, second) = if reverse { (b, a) } else { (a, b) };
+    let mut calls = 0;
+    without_allocating(|| {
+        for (mid, token, num) in [
+            (1u16, first, 0),
+            (2, second, 0),
+            (3, c, 10),
+            (4, b, 10),
+            (5, c, 10),
+            (6, a, 10),
+        ] {
+            let q = BlockValue::from_size(num, true, 1024).unwrap().encode();
+            let opts = [
+                Opt::uri_path("object"),
+                Opt::uri_query(&field),
+                Opt::uri_query(&field),
+                Opt::q_block2(&q),
+            ];
+            let request = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(mid))
+                .with_token(token)
+                .with_options(&opts);
+            server.transport_mut().incoming = Some(peer.encode(&request));
+            let bytes = if token == a {
+                FULL.as_slice()
+            } else {
+                BODY.as_slice()
+            };
+            server
+                .poll_with(u64::from(mid), |_, _| {
+                    calls += 1;
+                    let reply = Response::content(bytes).etag(token.as_bytes());
+                    if static_only && token == b {
+                        reply
+                    } else {
+                        reply.location_path("retained")
+                    }
+                })
+                .unwrap();
+            let count = if num == 0 {
+                10
+            } else if token == a {
+                2
+            } else {
+                1
+            };
+            for index in num..num + count {
+                let frame = server.transport_mut().take().expect("response");
+                let msg = decode(&frame.bytes[..frame.len]).unwrap();
+                assert_eq!(
+                    msg.token(),
+                    token,
+                    "MID {mid}, width {width}, reverse {reverse}"
+                );
+                if token == c {
+                    let code = if mid == 3 {
+                        Code::BAD_REQUEST
+                    } else {
+                        Code::SERVICE_UNAVAILABLE
+                    };
+                    assert_eq!(msg.code(), code);
+                    assert!(msg.q_block2().next().is_none());
+                    assert!(msg.payload().is_empty());
+                } else {
+                    let offset = index as usize * 1024;
+                    assert_eq!(msg.payload(), &bytes[offset..offset + 1024]);
+                    let location = (!static_only || token == a).then_some(Ok("retained"));
+                    assert_eq!(msg.location_path().next(), location);
+                    assert_eq!(msg.etag().next(), Some(token.as_bytes()));
+                }
+            }
+            assert!(server.transport_mut().take().is_none());
+        }
+        assert_eq!(
+            calls, 3,
+            "only the full owner's exact token needs redispatch"
+        );
+        let one = server.engine_mut().acquire_tx_body().unwrap();
+        let two = server.engine_mut().acquire_tx_body().unwrap();
+        server.engine_mut().release_tx_body(one).unwrap();
+        server.engine_mut().release_tx_body(two).unwrap();
+    });
+}
+
+#[test]
 fn plain_q_continue_keeps_immediate_response_options() {
     plain_q_followups(false);
 }
