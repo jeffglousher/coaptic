@@ -469,17 +469,25 @@ impl DeferredSelection {
         number != crate::message::OptionNumber::Q_BLOCK2
     }
 
-    // The canonical request occupies the prefix. Use the zeroed remainder
-    // for a length-prefixed reply header only when scalar metadata isn't enough.
-    fn retain_header(&mut self, header: &client::ReplyHeader) -> Result<(), ResponseError> {
+    // Preserve the complete canonical selection. Only the reply header may
+    // extend into unused bytes of this response's own body slot.
+    fn retain_header(
+        &mut self,
+        header: &client::ReplyHeader,
+        storage: &mut impl BodySlots,
+        body: SlotId,
+    ) -> Option<u16> {
         let bytes = header.encoded();
         let tail = &mut self.bytes[usize::from(self.len)..];
-        let Some(space) = tail.get_mut(..2 + bytes.len()) else {
-            return Err(ResponseError::DeferredMetadataBounds);
-        };
-        space[..2].copy_from_slice(&(bytes.len() as u16).to_be_bytes());
-        space[2..].copy_from_slice(bytes);
-        Ok(())
+        let (inline, extra) = bytes.split_at(tail.len().min(bytes.len()));
+        if !extra.is_empty() {
+            storage
+                .tx_body_spare_mut(body)?
+                .get_mut(..extra.len())?
+                .copy_from_slice(extra);
+        }
+        tail[..inline.len()].copy_from_slice(inline);
+        Some(bytes.len() as u16)
     }
 
     #[cfg(test)]
@@ -4598,7 +4606,7 @@ where
         && let Some((body, transfer)) = selected_snapshot
             .and_then(|id| engine.tx_body_transfer(id).map(|transfer| (id, transfer)))
             .or_else(|| response_transfer_for(engine, BlockKey::new(meta.token, peer)))
-        && let (Some(expected), Some((code, format, age))) = (
+        && let (Some(mut expected), Some((code, format, age))) = (
             transfer.observe_selection(),
             transfer.notification_metadata(),
         )
@@ -4611,6 +4619,12 @@ where
                 assembled.payload(engine, parsed.payload()),
                 &meta,
             );
+        let header_len = usize::from(transfer.plain_q_header_len());
+        let header = if matches && header_len != 0 {
+            plain_q_header(&mut expected, engine.storage_mut(), body, header_len)
+        } else {
+            None
+        };
         let outcome = if !matches {
             send_response(
                 engine,
@@ -4627,6 +4641,8 @@ where
                 oscore,
                 dedup_closed,
             )
+        } else if header_len != 0 && header.is_none() {
+            Err(Error::Response(ResponseError::DeferredMetadataBounds))
         } else {
             let response = Response::new(code)
                 .retain_format(format)
@@ -4635,8 +4651,8 @@ where
                 Some(tag) => response.etag(tag),
                 None => response,
             };
-            let response = if transfer.plain_q_snapshot() {
-                restore_plain_q_options(&expected, response)
+            let response = if let Some(header) = header {
+                client::ReplyHeader::apply_options(response, header)
             } else {
                 response
             };
@@ -6720,21 +6736,24 @@ enum RetainedSnapshot {
     Ambiguous,
 }
 
-fn restore_plain_q_options<'a, K: OwnedToken>(
-    selection: &'a crate::storage::ObserveSelection,
-    response: Response<'a, K>,
-) -> Response<'a, K> {
-    let tail = &selection.bytes[usize::from(selection.len)..];
-    let [hi, lo, rest @ ..] = tail else {
-        return response;
-    };
-    let len = usize::from(u16::from_be_bytes([*hi, *lo]));
-    if len == 0 {
-        return response;
+fn plain_q_header<'a, S: BodySlots>(
+    selection: &'a mut crate::storage::ObserveSelection,
+    storage: &mut S,
+    body: SlotId,
+    len: usize,
+) -> Option<ParsedMessage<'a, S::Token>> {
+    let start = usize::from(selection.len);
+    let bytes = &mut selection.bytes;
+    let inline = bytes.len() - start;
+    if len <= inline {
+        return ParsedMessage::from_retained_header(&bytes[start..start + len]).ok();
     }
-    let header =
-        ParsedMessage::<K>::from_retained_header(&rest[..len]).expect("retained reply header");
-    client::ReplyHeader::apply_options(response, header)
+    // Matching has finished. Reuse the local selection copy, leaving the
+    // stored key intact and ending the borrow of storage before sending.
+    let extra = storage.tx_body_spare_mut(body)?.get(..len - inline)?;
+    bytes.copy_within(start.., 0);
+    bytes.get_mut(inline..len)?.copy_from_slice(extra);
+    ParsedMessage::from_retained_header(&bytes[..len]).ok()
 }
 
 fn snapshot_matches<K: OwnedToken>(
@@ -7202,19 +7221,21 @@ where
         && response.code().is_success()
     {
         let mut transfer = engine.tx_body_transfer(id).expect("started Q body");
-        transfer.expire_plain_q_at(
-            now_ms.saturating_add(u64::from(Transmission::EXCHANGE_LIFETIME_MS)),
-        );
-        // A full selection is optional for same-token transfers. If either
-        // component exceeds the shared bound, keep the original handler and
+        let mut header_len = 0;
+        // A full selection is optional for same-token transfers. If the
+        // complete snapshot cannot fit, keep the original handler and
         // body-identity check. Never publish a partial key or response.
         let selection = meta.plain_q_selection().and_then(|mut selection| {
             if response.has_locations() || response.echo_option().is_some() {
                 let header = deferred_reply_metadata(response, meta, now_ms).ok()?;
-                selection.retain_header(&header).ok()?;
+                header_len = selection.retain_header(&header, engine.storage_mut(), id)?;
             }
             Some(selection)
         });
+        transfer.remember_plain_q(
+            now_ms.saturating_add(u64::from(Transmission::EXCHANGE_LIFETIME_MS)),
+            header_len,
+        );
         if let Some(selection) = selection {
             transfer.remember_notification(
                 response.code(),
@@ -7482,8 +7503,9 @@ fn advance_q_response<S: Storage + BodySlots, E>(
 ) -> Result<(), Error<E>> {
     if transfer.plain_q_snapshot() {
         transfer.ack_q_window(num).map_err(Error::Block)?;
-        transfer.expire_plain_q_at(
+        transfer.remember_plain_q(
             now_ms.saturating_add(u64::from(Transmission::EXCHANGE_LIFETIME_MS)),
+            transfer.plain_q_header_len(),
         );
         engine.storage_mut().set_tx_body_transfer(id, transfer)?;
     } else {

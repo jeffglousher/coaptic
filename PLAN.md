@@ -1,6 +1,6 @@
 # Project plan
 
-Updated 2026-12-24 UTC. Full-time adoption depends on predictable timing under
+Updated 2026-12-25 UTC. Full-time adoption depends on predictable timing under
 changing load, followed by CPU per verified completion, equivalent blockwise
 memory and sustained stability. Track implementation and comparison work in
 [#650](https://github.com/jeffglousher/coaptic/issues/650) and remaining device
@@ -35,16 +35,21 @@ unchanged.
 The current batch addresses ordinary NON GET Q-Block2 continuations. A
 fresh-token Continue can resume a unique retained response with one TX
 slot. A repair uses its own token. Cross-token matching requires a complete
-selection and retained reply metadata. If they exceed the fixed bounds,
-the original token can still use the handler and body identity check.
+selection and retained reply metadata. Long selections can leave too little
+room for Location and Echo options. An immediate response now retains the
+remaining header bytes after its payload in the same TX slot. If the full
+snapshot still cannot fit, the original token can use the handler and body
+identity check.
 Acknowledging a new window extends an
 ordinary stream's inactivity deadline. Deferred replies keep their configured
 deadline. The local controls cover one and two owners, ambiguity, static and
 borrowed bodies, deferred completion, option retention, OSCORE, repair,
 repeated requests, expiry and slot reuse.
 
-Next, verify both network directions and the original one-slot failure on
-the integrated revision. Keep unresolved peer and adapter cases visible.
+The independent suite confirmed the original one-slot recovery on #881.
+Next, recheck concurrent long-query downloads with fresh continuation tokens,
+repeated Location options and both TX slots occupied. Verify both network
+directions and keep unresolved peer and adapter cases visible.
 Qualification and comparative leadership remain open. After correctness,
 measure changing-load timing and jitter before CPU, memory and sustained
 stability under [#650](https://github.com/jeffglousher/coaptic/issues/650).
