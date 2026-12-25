@@ -515,6 +515,12 @@ impl DeferredSelection {
         Some(Self { bytes, len })
     }
 
+    fn omitted_key(options: crate::message::Options<'_>) -> Option<u32> {
+        Self::plain_q(options.clone())
+            .is_none()
+            .then(|| Self::plain_q_exclusion(options))
+    }
+
     fn for_plain_body(
         options: crate::message::Options<'_>,
         storage: &mut impl BodySlots,
@@ -4665,16 +4671,47 @@ where
     } else {
         RetainedSnapshot::NotSelected
     };
+    let owner = if matches!(snapshot, RetainedSnapshot::NotSelected)
+        && (meta.block2.is_some() || meta.q_block2.is_some())
+        && options.observe.is_none()
+    {
+        response_transfer_for(engine, BlockKey::new(meta.token, peer))
+    } else {
+        None
+    };
+    // Even if the handler must reconstruct missing reply options, a known
+    // selection mismatch must not consume or advance this token's body.
+    let mut retry_plain = false;
+    let snapshot = if let Some((id, transfer)) = owner.as_ref()
+        && transfer.plain_q_snapshot()
+        && transfer.notification_metadata().is_none()
+    {
+        retry_plain = true;
+        let matches = if let Some(key) = transfer.observe_selection() {
+            snapshot_matches(engine, *id, transfer, &key, &parsed, assembled, &meta)
+        } else {
+            plain_q_options(transfer, &meta)
+                .and_then(DeferredSelection::omitted_key)
+                .is_some_and(|value| Some(value) == transfer.plain_q_exclusion())
+        };
+        if matches {
+            snapshot
+        } else {
+            RetainedSnapshot::WrongSelection
+        }
+    } else {
+        snapshot
+    };
     let selected_snapshot = match snapshot {
         RetainedSnapshot::Selected(id) => Some(id),
         RetainedSnapshot::NotSelected => None,
-        RetainedSnapshot::Ambiguous | RetainedSnapshot::Unavailable => {
-            // Never redispatch a fresh token that matches an occupied stream
-            // without a unique, complete reply. Keep the original owners live.
-            let refusal = if matches!(snapshot, RetainedSnapshot::Ambiguous) {
-                Response::bad_request()
-            } else {
+        RetainedSnapshot::Ambiguous
+        | RetainedSnapshot::WrongSelection
+        | RetainedSnapshot::Unavailable => {
+            let refusal = if matches!(snapshot, RetainedSnapshot::Unavailable) {
                 Response::service_unavailable()
+            } else {
+                Response::bad_request()
             };
             let outcome = send_response(
                 engine,
@@ -4700,11 +4737,9 @@ where
     };
     // A terminal notification has no observer row, but its body still owns the
     // exact selection and response metadata until the last requested block.
-    if (meta.block2.is_some() || meta.q_block2.is_some())
-        && options.observe.is_none()
-        && let Some((body, transfer)) = selected_snapshot
-            .and_then(|id| engine.tx_body_transfer(id).map(|transfer| (id, transfer)))
-            .or_else(|| response_transfer_for(engine, BlockKey::new(meta.token, peer)))
+    if let Some((body, transfer)) = selected_snapshot
+        .and_then(|id| engine.tx_body_transfer(id).map(|transfer| (id, transfer)))
+        .or(owner)
         && let (Some(mut expected), Some((code, format, age))) = (
             transfer.observe_selection(),
             transfer.notification_metadata(),
@@ -5077,8 +5112,11 @@ where
         && dispatch.is_some()
         && deferred_lifetime_ms != 0
         && (options.observe.is_none() || deferred_observe.is_some());
-    let plain_stream = if can_defer && let Some(full) = meta.plain_q_selection() {
-        selection.encoded = Some(Ok(full));
+    let plain_stream = if can_defer && let Some(options) = meta.plain_q_stream_options() {
+        // An oversized plain key must not fall back to the narrower Observe
+        // selection, which can omit a Request-Tag or validator.
+        selection.encoded =
+            Some(DeferredSelection::plain_q(options).ok_or(EncodeError::BufferTooSmall));
         true
     } else {
         false
@@ -5265,14 +5303,8 @@ where
         &outcome,
         Err(Error::Block(BlockTransferError::IdentityMismatch))
     ) && response.code().is_success()
-        && meta.q_block2.is_some()
-        && response_transfer_for(engine, BlockKey::new(meta.token, peer)).is_some_and(
-            |(_, transfer)| {
-                transfer.plain_q_snapshot()
-                    && transfer.notification_metadata().is_none()
-                    && plain_q_options(&transfer, &meta).is_some()
-            },
-        ) {
+        && retry_plain
+    {
         send_response(
             engine,
             io,
@@ -6862,6 +6894,7 @@ fn tx_body_slots_to_scan<S: Storage>(engine: &mut Engine<S>) -> core::ops::Range
 enum RetainedSnapshot {
     NotSelected,
     Selected(SlotId),
+    WrongSelection,
     Unavailable,
     Ambiguous,
 }
@@ -6995,11 +7028,8 @@ fn retained_snapshot<
             // Only an oversized request could have lost its key. Check once
             // per request, even when more than one owner lacks a complete key.
             if !unresolved && let Some(options) = plain_q_options(&transfer, meta) {
-                let incoming = exclusion.get_or_insert_with(|| {
-                    DeferredSelection::plain_q(options.clone())
-                        .is_none()
-                        .then(|| DeferredSelection::plain_q_exclusion(options))
-                });
+                let incoming =
+                    exclusion.get_or_insert_with(|| DeferredSelection::omitted_key(options));
                 unresolved = *incoming == Some(omitted);
             }
             continue;
@@ -9503,7 +9533,7 @@ struct SendResponse<'a, K: OwnedToken = crate::message::Token> {
 }
 
 impl<K: OwnedToken> SendResponse<'_, K> {
-    fn plain_q_selection(&self) -> Option<DeferredSelection> {
+    fn plain_q_stream_options(&self) -> Option<crate::message::Options<'_>> {
         let request = self.q_request?;
         if self.ty != Type::NonConfirmable
             || request.first.num() != 0
@@ -9512,7 +9542,7 @@ impl<K: OwnedToken> SendResponse<'_, K> {
         {
             return None;
         }
-        DeferredSelection::plain_q(request.plain_get.clone()?)
+        request.plain_get.clone()
     }
 
     fn q_continue(&self) -> bool {

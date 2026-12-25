@@ -41,13 +41,17 @@ the key because the transfer already owns the other metadata. Byte-backed
 slots can use spare space after the payload for excess reply options or for
 a complete key that exceeds the inline bound.
 
-If the snapshot still cannot fit, the original token can use the handler
-and body identity check. A changed representation returns 5.03 without
-advancing the old body. A retained selection still counts toward ambiguity
+If the snapshot still cannot fit, a known selection mismatch returns 4.00
+even on the original token. A matching retry can use the handler and body
+identity check. A changed representation returns 5.03 without advancing
+the old body. A retained selection still counts toward ambiguity
 even without a complete reply. A fresh token receives 4.00 for multiple
 matching owners or 5.03 when storage prevents safe selection or delivery.
 Acknowledging a new window extends an ordinary stream's inactivity deadline.
 Deferred replies keep their configured deadline and inline selection bound.
+An oversized plain GET cannot be admitted by omitting Request-Tag or other
+selection options.
+
 The local controls cover one and two owners, ambiguity, static and
 borrowed bodies, deferred completion, option retention, OSCORE, repair,
 repeated requests, expiry and slot reuse.
@@ -57,11 +61,11 @@ and checked concurrent downloads across resource changes, repeated
 options and full body slots. Keep frozen refusal expectations separate
 from successful service of a complete snapshot. If a full slot cannot
 store a long key, a differing option checksum can exclude that owner.
-Equality still requires refusal without a complete key. Recheck mixed
-oversized selections and changed-handler retries with independent peers.
-Track the protected 16-option capacity
-separately. Verify both network directions and keep unresolved peer and
-adapter cases visible.
+Equality alone cannot authorize a fresh token. Independent loopback checks
+covered mixed oversized selections and changed-handler retries. Next,
+recheck selection changes on an original token and deferred Request-Tag
+admission. Track the protected 16-option capacity separately. Verify both network
+directions and keep unresolved peer and adapter cases visible.
 Qualification and comparative leadership remain open. After correctness,
 measure changing-load timing and jitter before CPU, memory and sustained
 stability under [#650](https://github.com/jeffglousher/coaptic/issues/650).

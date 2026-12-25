@@ -745,6 +745,59 @@ fn plain_q_unstored_key_does_not_hide_a_distinct_complete_owner() {
 }
 
 #[test]
+fn plain_q_original_token_rejects_a_changed_selection_before_redispatch() {
+    static FULL: [u8; 12288] = [0x37; 12288];
+    // First only the extra response options fail to fit, then the key itself.
+    for width in [242, 255] {
+        let mut server = fixed();
+        let mut peer = Peer::new(&mut server, false);
+        let owner = Token::new(b"origin").unwrap();
+        let field = "x".repeat(width);
+        let different = format!("{}y", &field[1..]);
+        let mut calls = 0;
+        without_allocating(|| {
+            for (mid, num, count) in [(1u16, 0, 10), (2, 10, 1), (3, 0, 1), (4, 10, 2)] {
+                let wrong = matches!(mid, 2 | 3);
+                let q = BlockValue::from_size(num, true, 1024).unwrap().encode();
+                let opts = [
+                    Opt::uri_path("object"),
+                    Opt::uri_query(&field),
+                    Opt::uri_query(if wrong { &different } else { &field }),
+                    Opt::q_block2(&q),
+                ];
+                let request = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(mid))
+                    .with_token(owner)
+                    .with_options(&opts);
+                server.transport_mut().incoming = Some(peer.encode(&request));
+                server
+                    .poll_with(u64::from(mid), |_, _| {
+                        calls += 1;
+                        Response::content(&FULL)
+                            .etag(b"same")
+                            .location_path("retained-location")
+                    })
+                    .unwrap();
+                for index in num..num + count {
+                    let frame = server.transport_mut().take().unwrap();
+                    let reply = decode(&frame.bytes[..frame.len]).unwrap();
+                    assert_eq!(reply.token(), owner);
+                    if wrong {
+                        assert_eq!(reply.code(), Code::BAD_REQUEST, "mid={mid}, width={width}");
+                        assert!(reply.q_block2().next().is_none());
+                        assert!(reply.payload().is_empty());
+                    } else {
+                        assert_eq!(reply.q_block2().next().unwrap().unwrap().num(), index);
+                        assert_eq!(reply.payload(), &FULL[..1024]);
+                    }
+                }
+                assert!(server.transport_mut().take().is_none());
+            }
+            assert_eq!(calls, 2);
+        });
+    }
+}
+
+#[test]
 fn plain_q_unavailable_snapshot_refuses_changed_restart() {
     check_unavailable_reply(0, Code::SERVICE_UNAVAILABLE);
 }
@@ -947,9 +1000,9 @@ fn plain_q_continue_keeps_immediate_response_options() {
 fn deferred_plain_q_admission_depends_on_encoded_bytes() {
     let mut server = fixed();
     let mut peer = Peer::new(&mut server, false);
-    let long = "q".repeat(200);
+    let long = "q".repeat(246);
     without_allocating(|| {
-        for (mid, count, field) in [(1u16, 3, long.as_str()), (2, 25, "x")] {
+        for (mid, count, field) in [(1u16, 3, &long[..200]), (2, 2, long.as_str()), (3, 25, "x")] {
             let mut opts = coaptic::message::OptionsBuilder::<32>::new();
             let q = BlockValue::from_size(0, true, 1024).unwrap().encode();
             opts.push(Opt::uri_path("object")).unwrap();
@@ -957,6 +1010,10 @@ fn deferred_plain_q_admission_depends_on_encoded_bytes() {
                 opts.push(Opt::uri_query(field)).unwrap();
             }
             opts.push(Opt::q_block2(&q)).unwrap();
+            if mid == 2 {
+                // The query alone fits. Request-Tag takes the full key over the limit.
+                opts.push(Opt::request_tag(b"download")).unwrap();
+            }
             let token = Token::new(&mid.to_be_bytes()).unwrap();
             let msg = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(mid))
                 .with_token(token)
@@ -969,8 +1026,8 @@ fn deferred_plain_q_admission_depends_on_encoded_bytes() {
                     Response::deferred()
                 })
                 .unwrap();
-            if mid == 1 {
-                assert!(handle.is_none());
+            if mid != 3 {
+                assert!(handle.is_none(), "mid={mid}");
                 let frame = server.transport_mut().take().unwrap();
                 let msg = decode(&frame.bytes[..frame.len]).unwrap();
                 assert_eq!(msg.code(), Code::SERVICE_UNAVAILABLE);
@@ -983,7 +1040,7 @@ fn deferred_plain_q_admission_depends_on_encoded_bytes() {
                         Response::content(&BODY)
                             .etag(b"snapshot")
                             .content_format(ContentFormat::OCTET_STREAM),
-                        3,
+                        4,
                     )
                     .unwrap();
                 packets(&mut server, &peer, 0, 10, 6);
