@@ -517,15 +517,41 @@ impl DeferredSelection {
         })
     }
 
-    // Preserve the complete canonical selection. Only the reply header may
-    // extend into unused bytes of this response's own body slot.
+    // The transfer already stores the owner, ETag, code, format and Max-Age.
+    // Keep only the ordered options that cannot be reconstructed from them.
     fn retain_header(
         &mut self,
-        header: &client::ReplyHeader,
+        response: &Response<'_, impl OwnedToken>,
         storage: &mut impl BodySlots,
         body: SlotId,
     ) -> Option<u16> {
-        let bytes = header.encoded();
+        let echo = response.echo_option();
+        let options = response
+            .location_paths()
+            .iter()
+            .map(|s| Opt::location_path(s))
+            .chain(
+                response
+                    .location_queries()
+                    .iter()
+                    .map(|s| Opt::location_query(s)),
+            )
+            .chain(echo.as_ref().map(|value| Opt::echo(value.as_slice())));
+        let mut encoded = [0; client::RESPONSE_OPTION_BYTES];
+        let mut len = 0;
+        let mut previous = 0;
+        for option in options {
+            let number = option.number().get();
+            len = crate::message::write_option(
+                &mut encoded,
+                len,
+                u32::from(number - previous),
+                option.value(),
+            )
+            .ok()?;
+            previous = number;
+        }
+        let bytes = &encoded[..len];
         let tail = &mut self.bytes[usize::from(self.len)..];
         let (inline, extra) = bytes.split_at(tail.len().min(bytes.len()));
         if !extra.is_empty() {
@@ -6791,19 +6817,19 @@ fn plain_q_header<'a, S: BodySlots>(
     storage: &mut S,
     body: SlotId,
     len: usize,
-) -> Option<ParsedMessage<'a, S::Token>> {
+) -> Option<crate::message::Options<'a>> {
     let start = usize::from(selection.len);
     let bytes = &mut selection.bytes;
     let inline = bytes.len() - start;
     if len <= inline {
-        return ParsedMessage::from_retained_header(&bytes[start..start + len]).ok();
+        return Some(crate::message::Options::new(&bytes[start..start + len]));
     }
     // Matching has finished. Reuse the local selection copy, leaving the
     // stored key intact and ending the borrow of storage before sending.
     let extra = storage.tx_body_spare_mut(body)?.get(..len - inline)?;
     bytes.copy_within(start.., 0);
     bytes.get_mut(inline..len)?.copy_from_slice(extra);
-    ParsedMessage::from_retained_header(&bytes[..len]).ok()
+    Some(crate::message::Options::new(&bytes[..len]))
 }
 
 fn plain_q_options<'a, K: OwnedToken>(
@@ -7309,9 +7335,7 @@ where
             // Retain the complete key even when only the original token can
             // use the handler and body-identity check to reconstruct a reply.
             let retained = if response.has_locations() || response.echo_option().is_some() {
-                deferred_reply_metadata(response, meta, now_ms)
-                    .ok()
-                    .and_then(|header| selection.retain_header(&header, engine.storage_mut(), id))
+                selection.retain_header(response, engine.storage_mut(), id)
             } else {
                 Some(0)
             };

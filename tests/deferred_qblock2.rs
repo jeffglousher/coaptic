@@ -430,7 +430,7 @@ fn plain_q_large_selection_keeps_original_token_download() {
             assert!(server.transport_mut().take().is_none());
         }
         if bytes.len() == FULL.len() {
-            assert_eq!(calls, 2, "a full body leaves no room for the extra header");
+            assert_eq!(calls, 1, "the location fits alongside the selection");
         }
     }
 }
@@ -609,6 +609,68 @@ fn long_q_selections<S: AppStorage<Token = Token>>(
 }
 
 #[test]
+fn plain_q_full_snapshot_survives_a_changed_handler() {
+    static ORIGINAL: [u8; 12288] = [0x2b; 12288];
+    let query = "q".repeat(242);
+    for borrowed in [false, true] {
+        let mut server = fixed();
+        let mut peer = Peer::new(&mut server, false);
+        let owner = Token::new(b"original").unwrap();
+        let mut calls = 0;
+        without_allocating(|| {
+            for (mid, start, count) in [(1u16, 0, 10), (2, 10, 2)] {
+                let block = BlockValue::from_size(start, true, 1024).unwrap().encode();
+                let options = [
+                    Opt::uri_path("object"),
+                    Opt::uri_query(&query),
+                    Opt::uri_query(&query),
+                    Opt::q_block2(&block),
+                ];
+                let request = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(mid))
+                    .with_token(owner)
+                    .with_options(&options);
+                server.transport_mut().incoming = Some(peer.encode(&request));
+                server
+                    .poll_with(u64::from(mid), |_, _| {
+                        calls += 1;
+                        if mid != 1 {
+                            return Response::content(&BODY).etag(b"new");
+                        }
+                        let response = if borrowed {
+                            Response::new(Code::CONTENT).payload_borrowed(&ORIGINAL)
+                        } else {
+                            Response::content(&ORIGINAL)
+                        };
+                        response
+                            .etag(b"original")
+                            .content_format(ContentFormat::OCTET_STREAM)
+                            .max_age(75)
+                            .location_path("parts")
+                            .location_path("early")
+                    })
+                    .unwrap();
+                for num in start..start + count {
+                    let frame = server.transport_mut().take().unwrap();
+                    let message = decode(&frame.bytes[..frame.len]).unwrap();
+                    assert_eq!(message.token(), owner);
+                    assert!(message.location_path().eq([Ok("parts"), Ok("early")]));
+                    assert_eq!(message.etag().next(), Some(b"original".as_slice()));
+                    assert_eq!(
+                        message.content_format(),
+                        Some(Ok(ContentFormat::OCTET_STREAM))
+                    );
+                    assert_eq!(message.max_age(), Some(Ok(75)));
+                    assert_eq!(message.q_block2().next().unwrap().unwrap().num(), num);
+                    assert_eq!(message.payload(), &ORIGINAL[..1024]);
+                }
+                assert!(server.transport_mut().take().is_none());
+            }
+            assert_eq!(calls, 1);
+        });
+    }
+}
+
+#[test]
 fn plain_q_full_body_still_counts_when_selecting_an_owner() {
     for (reverse, width) in [
         (false, 242),
@@ -684,7 +746,7 @@ fn full_q_owner<S: AppStorage<Token = Token>>(
                     if static_only && token == b {
                         reply
                     } else {
-                        reply.location_path("retained")
+                        reply.location_path("retained-location")
                     }
                 })
                 .unwrap();
@@ -717,7 +779,7 @@ fn full_q_owner<S: AppStorage<Token = Token>>(
                 } else {
                     let offset = index as usize * 1024;
                     assert_eq!(msg.payload(), &bytes[offset..offset + 1024]);
-                    let location = (!static_only || token == a).then_some(Ok("retained"));
+                    let location = (!static_only || token == a).then_some(Ok("retained-location"));
                     assert_eq!(msg.location_path().next(), location);
                     assert_eq!(msg.etag().next(), Some(token.as_bytes()));
                 }

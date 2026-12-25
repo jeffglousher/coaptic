@@ -297,10 +297,6 @@ impl ReplyHeader {
         self.with_payload(&[], 0)
     }
 
-    pub(super) fn encoded(&self) -> &[u8] {
-        &self.bytes[..usize::from(self.len)]
-    }
-
     fn with_payload<'a, K: OwnedToken>(
         &'a self,
         payload: &'a [u8],
@@ -310,18 +306,18 @@ impl ReplyHeader {
         let parsed = ParsedMessage::<K>::from_retained_header(&self.bytes[..usize::from(self.len)])
             .expect("encoded response header");
         let response = Response::from_client(parsed, self, payload).with_payload_src_len(src_len);
-        Self::apply_options(response, parsed)
+        Self::apply_options(response, parsed.options())
     }
 
     pub(super) fn apply_options<'a, K: OwnedToken>(
         mut response: Response<'a, K>,
-        parsed: ParsedMessage<'a, K>,
+        options: crate::message::Options<'a>,
     ) -> Response<'a, K> {
         use crate::message::OptionNumber as N;
         // Wire options are ordered. Singleton accessors use the first value,
         // including an invalid first value; Location options preserve repeats.
         let mut previous = None;
-        for option in parsed.options() {
+        for option in options {
             let number = option.number();
             let first = previous.replace(number) != Some(number);
             match number {

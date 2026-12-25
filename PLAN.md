@@ -35,26 +35,27 @@ unchanged.
 The current batch addresses ordinary NON GET Q-Block2 continuations. A
 fresh-token Continue can resume a unique retained response with one TX
 slot. A repair uses its own token. Cross-token matching requires a complete
-selection and retained reply metadata. Long selections can leave too little
-room for Location and Echo options. An immediate response now retains the
-remaining header bytes after its payload in the same TX slot. Plain GET
-selections stream their options in order. When the selection exceeds the
-inline bound, byte-backed slots can hold the entire key after the payload
-and keep the response options inline. If the full
-snapshot still cannot fit, the original token can use the handler and body
-identity check. A retained selection still counts toward ambiguity even
-without a complete reply. A fresh token receives 4.00 for multiple matching
-owners or 5.03 when the only match lacks response metadata.
-Acknowledging a new window extends an
-ordinary stream's inactivity deadline. Deferred replies keep their configured
-deadline. The local controls cover one and two owners, ambiguity, static and
+selection and retained reply metadata. Plain GET selections stream their
+options in order. Immediate replies retain only Location and Echo alongside
+the key because the transfer already owns the other metadata. Byte-backed
+slots can use spare space after the payload for excess reply options or for
+a complete key that exceeds the inline bound.
+
+If the snapshot still cannot fit, the original token can use the handler
+and body identity check. A retained selection still counts toward ambiguity
+even without a complete reply. A fresh token receives 4.00 for multiple
+matching owners or 5.03 when storage prevents safe selection or delivery.
+Acknowledging a new window extends an ordinary stream's inactivity deadline.
+Deferred replies keep their configured deadline and inline selection bound.
+The local controls cover one and two owners, ambiguity, static and
 borrowed bodies, deferred completion, option retention, OSCORE, repair,
 repeated requests, expiry and slot reuse.
 
 The independent suite confirmed the original one-slot recovery on #881.
-Next, recheck concurrent long-query downloads with fresh continuation tokens,
-repeated Location options and both TX slots occupied. Verify both network
-directions and keep unresolved peer and adapter cases visible.
+Next, recheck concurrent downloads across resource changes, repeated
+options and full body slots. Track the protected 16-option capacity
+separately. Verify both network directions and keep unresolved peer and
+adapter cases visible.
 Qualification and comparative leadership remain open. After correctness,
 measure changing-load timing and jitter before CPU, memory and sustained
 stability under [#650](https://github.com/jeffglousher/coaptic/issues/650).
