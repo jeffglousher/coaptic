@@ -5,6 +5,13 @@ use core::{
 };
 
 fn register(protected: bool) -> (Server, Peer) {
+    let (mut s, p) = register_with(protected, response(b"initial").etag(b"v0"));
+    assert!(s.transport_mut().take().is_some());
+    assert!(s.transport_mut().take().is_none());
+    (s, p)
+}
+
+fn register_with(protected: bool, value: Response<'static>) -> (Server, Peer) {
     let mut s = fixed();
     let mut p = Peer::new(&mut s, protected);
     let q = BlockValue::new(0, true, 1).unwrap().encode();
@@ -20,10 +27,7 @@ fn register(protected: bool) -> (Server, Peer) {
                 .with_options(&opts),
         ),
     );
-    s.poll_with(0, |_, _| response(b"initial").etag(b"v0"))
-        .unwrap();
-    assert!(s.transport_mut().take().is_some());
-    assert!(s.transport_mut().take().is_none());
+    s.poll_with(0, |_, _| value).unwrap();
     (s, p)
 }
 
@@ -142,6 +146,83 @@ impl coaptic::storage::AsyncDatagramIo for Io {
 pub(super) struct Timer;
 
 #[test]
+fn interrupted_non_q_update_keeps_reset_for_the_last_accepted_packet() {
+    check_interrupted_update(true);
+}
+
+#[test]
+fn interrupted_non_q_update_keeps_pacing_and_advances_the_next_serial() {
+    check_interrupted_update(false);
+}
+
+fn check_interrupted_update(reset: bool) {
+    for protected in [false, cfg!(feature = "oscore")] {
+        for cancel in [false, true] {
+            let (mut s, p) = register(protected);
+            if cancel {
+                let mut elapsed = 0;
+                let mut clock = || {
+                    elapsed += 1;
+                    Ok::<u64, ()>(5000 + elapsed)
+                };
+                let mut timer = Timer;
+                SEND_BUDGET.with(|budget| budget.set(Some(2)));
+                {
+                    let mut send = core::pin::pin!(s.notify_async(
+                        5000,
+                        &["obs"],
+                        large(),
+                        &mut clock,
+                        &mut timer,
+                        6000,
+                    ));
+                    assert!(
+                        send.as_mut()
+                            .poll(&mut Context::from_waker(Waker::noop()))
+                            .is_pending()
+                    );
+                }
+                SEND_BUDGET.with(|budget| budget.set(None));
+            } else {
+                s.transport_mut().refuse_after = Some(2);
+                assert!(s.notify(5000, &["obs"], large()).is_err());
+                s.transport_mut().refuse_after = None;
+            }
+            let [(_, seq), (mid, second)] = [0, 1].map(|num| {
+                let frame = p.open(s.transport_mut().take().unwrap());
+                let packet = decode(&frame.bytes[..frame.len]).unwrap();
+                assert_eq!(packet.ty(), Type::NonConfirmable);
+                assert_eq!(packet.q_block2().next().unwrap().unwrap().num(), num);
+                (packet.message_id(), packet.observe().unwrap().unwrap())
+            });
+            assert_eq!(seq, second);
+            assert!(s.transport_mut().take().is_none());
+            assert!(body(&mut s).is_none());
+            assert_eq!(s.engine_mut().tx_occupied(), 0);
+            if reset {
+                let id = s.engine().lookup_observe(key()).unwrap();
+                let row = s.engine().observe_interest(id).unwrap();
+                assert_eq!(
+                    row.notify_hold().and_then(|hold| hold.message_id()),
+                    Some(mid)
+                );
+                s.transport_mut().incoming = Some(control(mid, Type::Reset));
+                without_allocating(|| s.poll(5010).unwrap());
+                assert!(s.engine().lookup_observe(key()).is_none());
+                assert!(s.transport_mut().take().is_none());
+            } else {
+                let next = response(b"new").etag(b"v2");
+                let due = if cancel { 8004 } else { 8000 };
+                assert_eq!(s.notify(due - 1, &["obs"], next).unwrap(), 0);
+                assert!(s.transport_mut().take().is_none());
+                assert_eq!(s.notify(due, &["obs"], next).unwrap(), 1);
+                content(&mut s, &p, b"new", seq + 1, Type::NonConfirmable);
+            }
+        }
+    }
+}
+
+#[test]
 fn cancelled_q_first_content_binds_only_after_a_packet_commits() {
     for protected in [false, cfg!(feature = "oscore")] {
         for accepted in [0, 1] {
@@ -198,7 +279,7 @@ fn cancelled_q_first_content_binds_only_after_a_packet_commits() {
                 (accepted == 1).then_some(ContentFormat::TEXT_PLAIN)
             );
             s.notify(
-                6000,
+                if accepted == 1 { 8000 } else { 6000 },
                 &["obs"],
                 response(b"different")
                     .content_format(ContentFormat::CBOR)
@@ -364,6 +445,310 @@ fn admission_async_cancelled_refusal_releases_control_slot() {
         assert_eq!(server.metrics().admission_refusal_unsent, 1);
         for slot in held {
             server.engine_mut().release_tx(slot).unwrap();
+        }
+    }
+}
+
+#[test]
+fn non_q_observe_reset_matches_every_block_of_the_timed_set() {
+    for protected in [false, cfg!(feature = "oscore")] {
+        for changed in [false, true] {
+            for target in 10..20 {
+                let (mut s, p) = if changed {
+                    register(protected)
+                } else {
+                    register_with(protected, large())
+                };
+                let now = if changed { 5000 } else { 0 };
+                if changed {
+                    assert_eq!(s.notify(now, &["obs"], large()).unwrap(), 1);
+                }
+                assert_eq!(s.transport_mut().len, 10);
+                while s.transport_mut().take().is_some() {}
+                without_allocating(|| s.poll(now + 2000).unwrap());
+                let mut selected = None;
+                for num in 10..20 {
+                    let frame = p.open(s.transport_mut().take().unwrap());
+                    let reply = decode(&frame.bytes[..frame.len]).unwrap();
+                    assert_eq!(reply.q_block2().next().unwrap().unwrap().num(), num);
+                    assert!(reply.observe().is_some());
+                    if num == target {
+                        selected = Some(reply.message_id());
+                    }
+                }
+                let mid = selected.unwrap();
+                let mut foreign = control(mid, Type::Reset);
+                foreign.peer = Endpoint::v4([192, 0, 2, 99], 5683);
+                let mut other_port = control(mid, Type::Reset);
+                other_port.peer = Endpoint::v4([192, 0, 2, 2], 5684);
+                for (offset, frame) in [
+                    (2001, foreign),
+                    (2002, control(mid, Type::Acknowledgement)),
+                    (2003, control(mid.wrapping_add(1000), Type::Reset)),
+                    (2004, other_port),
+                ] {
+                    s.transport_mut().incoming = Some(frame);
+                    without_allocating(|| s.poll(now + offset).unwrap());
+                    assert!(s.engine_mut().lookup_observe(key()).is_some());
+                    assert_eq!(s.next_timeout(), Some(now + 4000));
+                }
+                s.transport_mut().incoming = Some(control(mid, Type::Reset));
+                without_allocating(|| s.poll(now + 2050).unwrap());
+                assert!(
+                    s.engine_mut().lookup_observe(key()).is_none(),
+                    "block {target}, changed={changed}, protected={protected}"
+                );
+                assert!(body(&mut s).is_none());
+                s.signal(&["obs"]);
+                without_allocating(|| s.poll(now + 4100).unwrap());
+                assert!(s.transport_mut().take().is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn non_q_observe_reset_of_first_packet_after_four_sets() {
+    for protected in [false, cfg!(feature = "oscore")] {
+        let mut s = fixed();
+        let mut p = Peer::new(&mut s, protected);
+        let q = BlockValue::new(0, true, 0).unwrap().encode();
+        let opts = [
+            Opt::observe_register(),
+            Opt::uri_path("obs"),
+            Opt::q_block2(&q),
+        ];
+        s.transport_mut().incoming = Some(
+            p.encode(
+                &Message::new(Type::NonConfirmable, Code::GET, MessageId::new(600))
+                    .with_token(key().token())
+                    .with_options(&opts),
+            ),
+        );
+        s.poll_with(0, |_, _| large()).unwrap();
+        let mut first = None;
+        for set in 0..4 {
+            if set != 0 {
+                s.poll(set * 2000).unwrap();
+            }
+            for index in 0..10 {
+                let frame = p.open(s.transport_mut().take().unwrap());
+                let packet = decode(&frame.bytes[..frame.len]).unwrap();
+                assert_eq!(
+                    u64::from(packet.q_block2().next().unwrap().unwrap().num()),
+                    set * 10 + index
+                );
+                first.get_or_insert(packet.message_id());
+            }
+        }
+        s.transport_mut().incoming = Some(control(first.unwrap(), Type::Reset));
+        without_allocating(|| s.poll(6050).unwrap());
+        assert!(s.engine_mut().lookup_observe(key()).is_none());
+        assert!(body(&mut s).is_none());
+        s.poll(8000).unwrap();
+        assert!(s.transport_mut().take().is_none());
+    }
+}
+
+#[test]
+fn non_q_observe_reset_retires_interrupted_deferred_completion() {
+    for protected in [false, cfg!(feature = "oscore")] {
+        for rejected in 0..2 {
+            let mut s = fixed();
+            let mut p = Peer::new(&mut s, protected);
+            let q = BlockValue::new(0, true, 1).unwrap().encode();
+            let opts = [
+                Opt::observe_register(),
+                Opt::uri_path("obs"),
+                Opt::q_block2(&q),
+            ];
+            s.transport_mut().incoming = Some(
+                p.encode(
+                    &Message::new(Type::NonConfirmable, Code::GET, MessageId::new(600))
+                        .with_token(key().token())
+                        .with_options(&opts),
+                ),
+            );
+            let mut handle = None;
+            s.poll_with(0, |_, candidate| {
+                handle = candidate;
+                Response::deferred()
+            })
+            .unwrap();
+            let handle = handle.unwrap();
+            let mut clock = || Ok::<u64, ()>(1);
+            let mut timer = Timer;
+            SEND_BUDGET.with(|budget| budget.set(Some(2)));
+            {
+                let mut completion = core::pin::pin!(s.complete_async(
+                    handle,
+                    large(),
+                    1,
+                    &mut clock,
+                    &mut timer,
+                    1000
+                ));
+                assert!(
+                    completion
+                        .as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+            }
+            SEND_BUDGET.with(|budget| budget.set(None));
+            let mids = [0, 1].map(|num| {
+                let frame = p.open(s.transport_mut().take().unwrap());
+                let packet = decode(&frame.bytes[..frame.len]).unwrap();
+                assert_eq!(packet.q_block2().next().unwrap().unwrap().num(), num);
+                packet.message_id()
+            });
+            assert!(s.transport_mut().take().is_none());
+            assert!(body(&mut s).is_some());
+            s.transport_mut().incoming = Some(control(mids[1].wrapping_add(1), Type::Reset));
+            s.poll(2).unwrap();
+            assert!(s.engine_mut().lookup_observe(key()).is_some());
+            s.transport_mut().incoming = Some(control(mids[rejected], Type::Reset));
+            without_allocating(|| s.poll(3).unwrap());
+            assert!(s.engine_mut().lookup_observe(key()).is_none());
+            assert!(body(&mut s).is_none());
+            assert!(!s.cancel_deferred(handle));
+        }
+    }
+}
+
+#[test]
+fn non_q_observe_repair_timer_reset_matches_the_last_accepted_block() {
+    for protected in [false, cfg!(feature = "oscore")] {
+        for interrupt in [false, true] {
+            let (mut s, mut p) = register(protected);
+            s.notify(5000, &["obs"], large()).unwrap();
+            assert_eq!(s.transport_mut().len, 10);
+            while s.transport_mut().take().is_some() {}
+            let blocks = [1, 11, 12].map(|n| BlockValue::new(n, false, 1).unwrap().encode());
+            let token = Token::new(b"repair").unwrap();
+            let opts = [
+                Opt::uri_path("obs"),
+                Opt::q_block2(&blocks[0]),
+                Opt::q_block2(&blocks[1]),
+                Opt::q_block2(&blocks[2]),
+            ];
+            s.transport_mut().incoming = Some(
+                p.encode(
+                    &Message::new(Type::NonConfirmable, Code::GET, MessageId::new(701))
+                        .with_token(token)
+                        .with_options(&opts),
+                ),
+            );
+            let take = |s: &mut Server, expected| {
+                let opened = p.open(s.transport_mut().take().expect("repair block"));
+                let msg = decode(&opened.bytes[..opened.len]).unwrap();
+                assert_eq!(msg.token(), token);
+                assert!(msg.observe().is_none());
+                assert_eq!(msg.q_block2().next().unwrap().unwrap().num(), expected);
+                msg.message_id()
+            };
+            s.poll_with(5010, |_, _| panic!("retained notification"))
+                .unwrap();
+            take(&mut s, 1);
+            s.poll(7009).unwrap();
+            assert!(s.transport_mut().take().is_none());
+            let mid = if interrupt {
+                let mut clock = || Ok::<u64, ()>(7010);
+                let mut timer = Timer;
+                SEND_BUDGET.with(|budget| budget.set(Some(1)));
+                {
+                    let mut progress =
+                        core::pin::pin!(s.progress_async(7010, &mut clock, &mut timer, 8000));
+                    assert!(
+                        progress
+                            .as_mut()
+                            .poll(&mut Context::from_waker(Waker::noop()))
+                            .is_pending()
+                    );
+                }
+                SEND_BUDGET.with(|budget| budget.set(None));
+                take(&mut s, 11)
+            } else {
+                s.poll(7010).unwrap();
+                take(&mut s, 11);
+                take(&mut s, 12)
+            };
+            assert!(s.transport_mut().take().is_none());
+            s.transport_mut().incoming = Some(control(mid, Type::Reset));
+            s.poll(7011).unwrap();
+            assert!(
+                s.engine_mut().lookup_observe(key()).is_none(),
+                "interrupted={interrupt}"
+            );
+            assert!(body(&mut s).is_none());
+            s.poll(9010).unwrap();
+            assert!(s.transport_mut().take().is_none());
+        }
+    }
+}
+
+#[test]
+fn cancelled_non_q_observe_timer_preserves_committed_progress_and_reset() {
+    for protected in [false, cfg!(feature = "oscore")] {
+        for (reset, early) in [(false, false), (true, false), (false, true)] {
+            let (mut s, mut p) = register(protected);
+            s.notify(5000, &["obs"], large()).unwrap();
+            assert_eq!(s.transport_mut().len, 10);
+            while s.transport_mut().take().is_some() {}
+            let mut clock = || Ok::<u64, ()>(7000);
+            let mut timer = Timer;
+            SEND_BUDGET.with(|budget| budget.set(Some(1)));
+            {
+                let mut progress =
+                    core::pin::pin!(s.progress_async(7000, &mut clock, &mut timer, 8000));
+                assert!(
+                    progress
+                        .as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+            }
+            SEND_BUDGET.with(|budget| budget.set(None));
+            let opened = p.open(s.transport_mut().take().expect("first block committed"));
+            let packet = decode(&opened.bytes[..opened.len]).unwrap();
+            assert_eq!(packet.q_block2().next().unwrap().unwrap().num(), 10);
+            assert!(packet.observe().is_some());
+            assert_eq!(s.engine_mut().tx_occupied(), 0);
+            assert!(s.transport_mut().take().is_none());
+            if reset {
+                s.transport_mut().incoming = Some(control(packet.message_id(), Type::Reset));
+                s.poll(7001).unwrap();
+                assert!(s.engine_mut().lookup_observe(key()).is_none());
+                assert!(body(&mut s).is_none());
+                s.poll(9000).unwrap();
+                assert!(s.transport_mut().take().is_none());
+            } else {
+                let resume = if early { 7100 } else { 9000 };
+                s.poll(resume - 1).unwrap();
+                assert!(s.transport_mut().take().is_none());
+                if early {
+                    let q = BlockValue::new(10, true, 1).unwrap().encode();
+                    let opts = [Opt::uri_path("obs"), Opt::q_block2(&q)];
+                    s.transport_mut().incoming = Some(
+                        p.encode(
+                            &Message::new(Type::NonConfirmable, Code::GET, MessageId::new(702))
+                                .with_token(Token::new(b"next").unwrap())
+                                .with_options(&opts),
+                        ),
+                    );
+                }
+                for (at, range) in [(resume, 11..20), (resume + 2000, 20..22)] {
+                    s.poll(at).unwrap();
+                    for num in range {
+                        let frame = p.open(s.transport_mut().take().unwrap());
+                        let later = decode(&frame.bytes[..frame.len]).unwrap();
+                        assert_eq!(later.token(), key().token());
+                        assert_eq!(later.q_block2().next().unwrap().unwrap().num(), num);
+                        assert_eq!(later.observe(), packet.observe());
+                    }
+                    assert!(s.transport_mut().take().is_none());
+                }
+            }
         }
     }
 }

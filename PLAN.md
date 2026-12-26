@@ -78,8 +78,32 @@ results, including reordered conditional uploads. Verify interrupted
 sends, full-slot refusal, expiry, protected and deferred replies with
 independent peers.
 
-For ordinary NON GET Q-Block2, a fresh-token Continue can resume a unique
-retained response with one TX slot. A repair uses its own token.
+For ordinary CON and NON GET Q-Block2, a fresh-token Continue can resume
+a unique retained whole-body response with one TX slot. After an empty
+ACK the separate NON sets use the original token and OSCORE request
+binding. A repair uses its own token and binding. A deferred server
+answers an invalid or busy fresh-token Continue with 4.00 or 5.03 on
+the requesting exchange. The stream and any pending repair keep their
+deadlines.
+
+With a retained Q-Block2 reply, a fresh GET or FETCH can request block
+zero alone or first in a list with M clear. NUM=0 with M set still
+starts a new whole read on a fresh token. Independent unprotected FETCH
+checks covered first-block recovery and atomic 4.00 refusal of past-end
+repairs without moving the original deadline. For a retained ordinary
+read, also refuse a fresh same-size Continue beyond the body on its
+own exchange. Verify this separately from active repair admission.
+
+Whole-body Q-Block2 replies to an unfragmented FETCH also advance if
+Continue is lost. A fresh token can select a unique retained reply when
+the full query payload and selecting options match. An immediate handler
+refuses a multi-set reply with 5.03 before sending the first set if the
+query or reply metadata cannot fit. Independent unprotected checks
+covered fresh and lost Continue, query isolation and capacity recovery.
+Repairs restart the original pacing interval from the last send.
+Deferred handles require the entire encoded selection to fit 512 bytes.
+Keep protected peer checks and larger deferred queries open.
+
 Cross-token matching requires a complete
 selection and retained reply metadata. Plain GET selections stream their
 options in order. Immediate replies retain only Location and Echo alongside
@@ -97,6 +121,75 @@ Acknowledging a new window extends an ordinary stream's inactivity deadline.
 Deferred replies keep their configured deadline and inline selection bound.
 An oversized plain GET cannot be admitted by omitting Request-Tag or other
 selection options.
+
+An immediate Q-Block2 repair can name multiple payload sets in one
+request. The server sends the first NON set immediately, after an empty
+ACK for a CON request, and reuses one random interval from each set's
+last accepted send. Continue uses the original stream
+token. A pending repair retains its own token even when Continue finishes
+the stream first. A selective GET after completion can start a new
+response and holds its body only through the last scheduled set.
+The schedule shares spare selection space and can move an inline key
+into unused body bytes. Insufficient space for the schedule or a competing
+repair on a different token can produce 5.03 before partial delivery.
+Check concurrent streams and protected peers independently.
+
+For a one-off selection, a possible competing repair gets 5.03 before
+handler dispatch. A difference in the ordered options or FETCH payload
+can rule out the busy selection. A matching check value never authorizes
+delivery. An unrelated immediate blockwise read that needs an occupied
+slot gets 5.03, allowing a due set to go out in the same poll. Completion,
+interruption or expiry releases a temporary body and returns a preloaded
+Engine window to its original owner.
+
+Ordinary deferred Q-Block2 replies pace separate NON payload sets even
+when a CON request first receives an empty ACK. A smaller requested SZX
+selects the repair ranges without changing the stored representation.
+For whole-body GET and FETCH, a lost Continue at either boundary no
+longer stops the stream. A repair pauses the original cursor. A late
+poll sends one set, and a failed send resumes at the first unsent block.
+If Continue arrives during that retry interval, resume at the block
+containing the first unsent byte in the requested block size. Explicit
+repairs leave the stream cursor in place.
+If the first set stops partway through a deferred whole-body GET or
+FETCH, matching repairs and Continue can read the retained response
+while the application still holds its retryable completion handle.
+The original deferred deadline still releases the body and pending work.
+Verify both boundaries independently, including competing repairs,
+cancellation, OSCORE binding and expiry during a gap. Check Observe
+responses separately.
+
+When Continue is lost, a retained ordinary GET with complete reply
+metadata can send its next Q-Block2 set after the same randomized interval.
+A late poll advances one set. Repairs take priority over automatic
+progress. An interrupted first set with accepted data retains its
+resumable snapshot. A repair that delivers a previously unsent block
+of a non-final set counts toward opening the next set on Continue.
+Keep interrupted sends and partial repairs open for independent checks.
+Only a peer opening a new window refreshes
+the inactivity deadline. If the slot cannot hold the full selection
+and reply options, the server cannot reconstruct the response on a
+timer. That case still requires an original-token request and identity
+check.
+
+For NON Observe, the retained Q-Block2 notification now keeps a timer
+beside its last Message ID. A missed Continue advances one set at a
+time with the original token, Observe value and request binding. Timed
+repairs keep their own token and omit Observe. A cancelled send can
+resume at the first uncommitted block. A retained notification tracks
+consecutive accepted Message IDs for Reset, including during partial
+deferred completion. Earlier ranges use spare selection bytes. A full
+selection or repair can displace those ranges. App and Engine expire NON Reset
+identifiers independently of the deferred body deadline and the pacing
+deadline shared by observers. The independent suite verified progress
+at both boundaries for registration and later updates. In controlled
+unprotected and OSCORE runs an earlier matching Reset stopped delivery
+and a different source port preserved it. Reset itself is unauthenticated.
+Verify interrupted sends, replacement and Message ID reuse separately.
+If the first
+set of an update stops after a NON packet was accepted, keep its last
+Message ID and pace the next update from that acceptance. A changed
+value must use a new Observe sequence.
 
 The local controls cover one and two owners, ambiguity, static and
 borrowed bodies, deferred completion, option retention, OSCORE, repair,

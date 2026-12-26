@@ -268,31 +268,38 @@ impl<S: Storage> Drop for RxOwner<'_, S> {
 
 pub(super) struct BodyOwner<'a, S: Storage + BodySlots> {
     pub(super) engine: &'a mut Engine<S>,
-    body: Option<(SlotId, bool)>,
-    before_release: Option<fn(&mut Engine<S>, SlotId)>,
+    body: SlotId,
+    // The cleanup action identifies the pool. None transfers ownership.
+    release: Option<fn(&mut Engine<S>, SlotId, u64)>,
+    pub(super) accepted_at: u64,
 }
 
 impl<'a, S: Storage + BodySlots> BodyOwner<'a, S> {
-    pub(super) fn incoming(engine: &'a mut Engine<S>, body: Option<SlotId>) -> Self {
+    pub(super) fn incoming(engine: &'a mut Engine<S>, body: SlotId) -> Self {
         Self {
             engine,
-            body: body.map(|id| (id, true)),
-            before_release: None,
+            body,
+            release: Some(|engine, id, _| {
+                let _ = engine.release_rx_body(id);
+            }),
+            accepted_at: 0,
         }
     }
     pub(super) fn outgoing(engine: &'a mut Engine<S>, body: SlotId) -> Self {
         Self {
             engine,
-            body: Some((body, false)),
-            before_release: None,
+            body,
+            release: Some(|engine, id, _| {
+                let _ = engine.release_tx_body(id);
+            }),
+            accepted_at: 0,
         }
     }
-    pub(super) fn with_before_release(mut self, hook: Option<fn(&mut Engine<S>, SlotId)>) -> Self {
-        self.before_release = hook;
-        self
+    pub(super) fn set_release(&mut self, release: fn(&mut Engine<S>, SlotId, u64)) {
+        self.release = Some(release);
     }
     pub(super) fn disarm(&mut self) {
-        self.body = None;
+        self.release = None;
     }
 }
 
@@ -353,15 +360,8 @@ impl<S: AppStorage, Snap: super::response::DeferredSnapshotSlot> Drop
 
 impl<S: Storage + BodySlots> Drop for BodyOwner<'_, S> {
     fn drop(&mut self) {
-        if let Some((body, incoming)) = self.body {
-            if let Some(hook) = self.before_release {
-                hook(self.engine, body);
-            }
-            if incoming {
-                let _ = self.engine.release_rx_body(body);
-            } else {
-                let _ = self.engine.release_tx_body(body);
-            }
+        if let Some(release) = self.release {
+            release(self.engine, self.body, self.accepted_at);
         }
     }
 }
@@ -967,9 +967,14 @@ where
     if engine.tx_body_occupied_hint() != Some(0) {
         let mut remaining = engine.tx_body_occupied_hint().unwrap_or(usize::MAX);
         for index in 0..caps.tx_body_slots.unwrap_or(0) {
-            if let Some(due) = engine
-                .with_tx_body_transfer(SlotId::from_index(index), |row| row.terminal_deadline())
+            if let Some((due, repair)) = engine
+                .with_tx_body_transfer(SlotId::from_index(index), |row| {
+                    (row.terminal_deadline(), super::q_repair::due(row))
+                })
             {
+                if let Some(repair) = repair {
+                    limit(repair);
+                }
                 if let Some(due) = due {
                     limit(due);
                 }

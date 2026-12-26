@@ -584,6 +584,23 @@ impl ObserveNotifyHold {
     }
 }
 
+// A NON hold may inherit pacing from another observer, but the Reset
+// deadline belongs only to the packet. CON uses the same space for
+// the current supersession chain.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Delivery {
+    Non {
+        until_ms: u64,
+        reset_until: u64,
+        message_id: Option<MessageId>,
+    },
+    Con {
+        message_id: MessageId,
+        superseded: [MessageId; crate::message::Transmission::MAX_RETRANSMIT as usize],
+        len: u8,
+    },
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct ObserveSelection {
     pub bytes: [u8; super::BlockTransfer::REQUEST_IDENTITY_BYTES],
@@ -611,9 +628,7 @@ pub struct ObserveInterest<T: OwnedToken = Token> {
     deleted: bool,
     lifetime: Option<ObserveLifetime>,
     confirm_due_ms: Option<u64>,
-    notify_hold: Option<ObserveNotifyHold>,
-    superseded: [MessageId; crate::message::Transmission::MAX_RETRANSMIT as usize],
-    superseded_len: u8,
+    delivery: Option<Delivery>,
     #[cfg(feature = "oscore")]
     oscore: Option<crate::oscore::RequestRef>,
 }
@@ -644,9 +659,7 @@ impl<T: OwnedToken> ObserveInterest<T> {
             deleted: false,
             lifetime: None,
             confirm_due_ms: None,
-            notify_hold: None,
-            superseded: [MessageId::new(0); crate::message::Transmission::MAX_RETRANSMIT as usize],
-            superseded_len: 0,
+            delivery: None,
             #[cfg(feature = "oscore")]
             oscore: None,
         }
@@ -873,17 +886,57 @@ impl<T: OwnedToken> ObserveInterest<T> {
     /// Colocated NSTART / NON-rate hold, if set.
     #[must_use]
     pub const fn notify_hold(&self) -> Option<ObserveNotifyHold> {
-        self.notify_hold
+        match self.delivery {
+            Some(Delivery::Non {
+                until_ms,
+                message_id,
+                ..
+            }) => Some(ObserveNotifyHold::Non {
+                until_ms,
+                message_id,
+            }),
+            Some(Delivery::Con { message_id, .. }) => Some(ObserveNotifyHold::con(message_id)),
+            None => None,
+        }
+    }
+
+    pub(crate) fn control_mid(&self, now_ms: u64) -> Option<MessageId> {
+        match self.delivery? {
+            Delivery::Non {
+                message_id,
+                reset_until,
+                ..
+            } if now_ms < reset_until => message_id,
+            Delivery::Non { .. } => None,
+            Delivery::Con { message_id, .. } => Some(message_id),
+        }
+    }
+
+    // More blocks of the same notification do not acquire another NSTART
+    // credit. A pacing-only hold cannot acquire a Reset owner this way.
+    pub(crate) fn advance_non_mid(&mut self, previous: MessageId, latest: MessageId, now_ms: u64) {
+        if let Some(Delivery::Non {
+            message_id: Some(mid),
+            reset_until,
+            ..
+        }) = &mut self.delivery
+            && *mid == previous
+        {
+            *mid = latest;
+            *reset_until =
+                now_ms.saturating_add(u64::from(crate::message::Transmission::NON_LIFETIME_MS));
+        }
     }
 
     // A late RST must still identify only this relation's own notification.
     pub(crate) fn retain_non_deadline(&mut self, deadline: u64) {
-        match &mut self.notify_hold {
-            Some(ObserveNotifyHold::Non { until_ms, .. }) => *until_ms = (*until_ms).max(deadline),
-            Some(ObserveNotifyHold::Con { .. }) => {}
+        match &mut self.delivery {
+            Some(Delivery::Non { until_ms, .. }) => *until_ms = (*until_ms).max(deadline),
+            Some(Delivery::Con { .. }) => {}
             None => {
-                self.notify_hold = Some(ObserveNotifyHold::Non {
+                self.delivery = Some(Delivery::Non {
                     until_ms: deadline,
+                    reset_until: 0,
                     message_id: None,
                 })
             }
@@ -899,7 +952,7 @@ impl<T: OwnedToken> ObserveInterest<T> {
         if matches!(self.lifetime, Some(ObserveLifetime::Unacked { .. })) {
             return true;
         }
-        match self.notify_hold {
+        match self.notify_hold() {
             Some(hold) => hold.is_held(now_ms),
             None => false,
         }
@@ -916,26 +969,34 @@ impl<T: OwnedToken> ObserveInterest<T> {
         if self.key.is_client() {
             return;
         }
-        self.superseded_len = 0;
         if confirmable {
             // A previous representation's Max-Age must not end CON delivery.
             self.lifetime = None;
             self.confirm_due_ms =
                 Some(now_ms.saturating_add(ObserveTransmission::CONFIRM_INTERVAL_MS));
-            self.notify_hold = Some(ObserveNotifyHold::con(message_id));
+            self.delivery = Some(Delivery::Con {
+                message_id,
+                superseded: [MessageId::new(0);
+                    crate::message::Transmission::MAX_RETRANSMIT as usize],
+                len: 0,
+            });
         } else {
             if self.confirm_due_ms.is_none() {
                 self.confirm_due_ms =
                     Some(now_ms.saturating_add(ObserveTransmission::CONFIRM_INTERVAL_MS));
             }
-            self.notify_hold = Some(ObserveNotifyHold::non(now_ms, message_id));
+            self.delivery = Some(Delivery::Non {
+                until_ms: now_ms.saturating_add(u64::from(ObserveTransmission::NON_TIMEOUT_MS)),
+                reset_until: now_ms
+                    .saturating_add(u64::from(crate::message::Transmission::NON_LIFETIME_MS)),
+                message_id: Some(message_id),
+            });
         }
     }
 
     /// Clear the NSTART / NON-rate hold. Does not drop the row.
     pub fn clear_notify_hold(&mut self) {
-        self.notify_hold = None;
-        self.superseded_len = 0;
+        self.delivery = None;
     }
 
     /// Prior CON MIDs retained only during the current supersession chain.
@@ -943,23 +1004,34 @@ impl<T: OwnedToken> ObserveInterest<T> {
     /// RSTs can cancel it until current ACK, cancellation, or give-up.
     #[must_use]
     pub fn superseded_con_mids(&self) -> &[MessageId] {
-        &self.superseded[..usize::from(self.superseded_len)]
+        match &self.delivery {
+            Some(Delivery::Con {
+                superseded, len, ..
+            }) => &superseded[..usize::from(*len)],
+            _ => &[],
+        }
     }
 
     pub(crate) fn supersede_con(mut self, now_ms: u64, mid: MessageId) -> Option<Self> {
-        let old = self.notify_hold?.con_mid()?;
-        if !self.pending
-            || self.key.is_client()
-            || usize::from(self.superseded_len) == self.superseded.len()
-            || mid == old
-            || self.superseded_con_mids().contains(&mid)
-        {
+        if self.key.is_client() {
             return None;
         }
         self.take_due()?;
-        self.superseded[usize::from(self.superseded_len)] = old;
-        self.superseded_len += 1;
-        self.notify_hold = Some(ObserveNotifyHold::con(mid));
+        let Delivery::Con {
+            message_id,
+            superseded,
+            len,
+        } = self.delivery.as_mut()?
+        else {
+            return None;
+        };
+        let index = usize::from(*len);
+        if mid == *message_id || superseded[..index].contains(&mid) {
+            return None;
+        }
+        *superseded.get_mut(index)? = *message_id;
+        *len += 1;
+        *message_id = mid;
         self.lifetime = None;
         self.confirm_due_ms = Some(now_ms.saturating_add(ObserveTransmission::CONFIRM_INTERVAL_MS));
         Some(self)
@@ -979,8 +1051,7 @@ impl<T: OwnedToken> ObserveInterest<T> {
         self.lifetime = None;
         if matches!(life, ObserveLifetime::Unacked { .. }) {
             self.pending = false;
-            self.notify_hold = None;
-            self.superseded_len = 0;
+            self.clear_notify_hold();
         }
         Some(life)
     }

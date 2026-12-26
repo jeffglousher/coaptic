@@ -909,6 +909,385 @@ fn missing_report(frame: Frame, payload: &[u8], mid: u16) -> Frame {
 }
 
 #[test]
+fn non_q2_silent_stream_retries_interrupted_window_without_replaying_accepted_blocks() {
+    check_q2_repairs(Q2Case::Retry, false);
+    check_q2_repairs(Q2Case::Retry, true);
+}
+
+#[test]
+fn non_q2_get_sends_the_remaining_sets_when_continue_is_lost() {
+    for asynchronous in [false, true] {
+        for case in [
+            Q2Case::Silent,
+            Q2Case::SilentLong,
+            Q2Case::FirstLost,
+            Q2Case::SecondLost,
+            Q2Case::OnTime,
+        ] {
+            check_q2_repairs(case, asynchronous);
+        }
+    }
+}
+
+#[test]
+fn non_q2_repairs_wait_between_payload_sets_without_redispatch() {
+    check_q2_repairs(Q2Case::Live, false);
+    check_q2_repairs(Q2Case::Live, true);
+}
+
+#[test]
+fn non_q2_completed_get_paces_a_new_selection_then_releases() {
+    check_q2_repairs(Q2Case::Completed, false);
+    check_q2_repairs(Q2Case::Completed, true);
+}
+
+#[test]
+fn non_q2_continue_during_repair_preserves_both_tokens() {
+    check_q2_repairs(Q2Case::Overlap, false);
+    check_q2_repairs(Q2Case::Overlap, true);
+}
+
+#[test]
+fn non_q2_long_key_preserves_repair_and_stream() {
+    check_q2_repairs(Q2Case::Long, false);
+    check_q2_repairs(Q2Case::Long, true);
+}
+
+#[test]
+fn non_q2_interrupted_and_expired_repairs_release_only_their_owners() {
+    for case in [
+        Q2Case::Interrupted,
+        Q2Case::TemporaryInterrupted,
+        Q2Case::Expired,
+    ] {
+        check_q2_repairs(case, false);
+        check_q2_repairs(case, true);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Q2Case {
+    Retry,
+    Silent,
+    SilentLong,
+    FirstLost,
+    SecondLost,
+    OnTime,
+    Live,
+    Completed,
+    Long,
+    Overlap,
+    Interrupted,
+    TemporaryInterrupted,
+    Expired,
+}
+
+fn check_q2_repairs(case: Q2Case, asynchronous: bool) {
+    let completed = matches!(case, Q2Case::Completed | Q2Case::TemporaryInterrupted);
+    use coaptic::message::{
+        BlockValue, Message, MessageId, Opt, OptionsBuilder, Token, Type, encode,
+    };
+    static DATA: [u8; 375] = {
+        let mut data = [0; 375];
+        let mut i = 0;
+        while i < data.len() {
+            data[i] = i as u8;
+            i += 1;
+        }
+        data
+    };
+    fn read(_: Request<'_>) -> Response<'static> {
+        DISPATCHES.with(|v| v.set(v.get() + 1));
+        Response::content(&DATA[..LENGTH.with(Cell::get)])
+            .etag(b"v1")
+            .max_age(73)
+            .location_path("record")
+    }
+    let query = "x".repeat(240);
+    let request = |mid: u16, token: &[u8], num: u32, second: Option<u32>| -> Frame {
+        let start = BlockValue::new(num, second.is_none(), 0).unwrap().encode();
+        let end = second.map(|n| BlockValue::new(n, false, 0).unwrap().encode());
+        let mut opts = OptionsBuilder::<5>::new();
+        opts.push(Opt::uri_path("data")).unwrap();
+        if matches!(case, Q2Case::Long | Q2Case::SilentLong) {
+            opts.push(Opt::uri_query(&query)).unwrap();
+            opts.push(Opt::uri_query(&query)).unwrap();
+        }
+        opts.push(Opt::q_block2(&start)).unwrap();
+        if let Some(last) = end.as_ref() {
+            opts.push(Opt::q_block2(last)).unwrap();
+        }
+        let msg = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(mid))
+            .with_token(Token::new(token).unwrap())
+            .with_options(opts.as_slice());
+        let mut frame = Frame::default();
+        frame.len = encode(&msg, &mut frame.bytes).unwrap();
+        frame
+    };
+    fn take(server: &mut LossPeer, token: &[u8], num: u32) {
+        let frame = server.transport_mut().take().unwrap();
+        let msg = decode(&frame.bytes[..frame.len]).unwrap();
+        assert_eq!(msg.ty(), Type::NonConfirmable);
+        assert_eq!(msg.token(), Token::new(token).unwrap());
+        assert_eq!(msg.code(), Code::CONTENT);
+        assert_eq!(msg.etag().next(), Some(b"v1".as_slice()));
+        let len = LENGTH.with(Cell::get);
+        assert_eq!(msg.max_age(), Some(Ok(73)));
+        assert_eq!(msg.location_path().next(), Some(Ok("record")));
+        assert_eq!(msg.size2(), Some(Ok(len as u32)));
+        let block = msg.q_block2().next().unwrap().unwrap();
+        assert_eq!(
+            (block.num(), block.more(), block.szx()),
+            (num, (num as usize) < len / 16, 0)
+        );
+        let start = num as usize * 16;
+        assert_eq!(msg.payload(), &DATA[start..(start + 16).min(len)]);
+    }
+    let mut server = App::with_resources(
+        Resources::<Buffers>::new()
+            .routes::<1>()
+            .block_wise::<true>(),
+    )
+    .allow_unprotected()
+    .deterministic_for_tests()
+    .route("data", coaptic::get(read))
+    .bind(Io::default())
+    .unwrap();
+    DISPATCHES.with(|n| n.set(0));
+    LENGTH.with(|n| n.set(if completed { 183 } else { 375 }));
+    let previous = Cell::new(0);
+    let step = |server: &mut LossPeer, now| {
+        if asynchronous {
+            if server.transport().incoming.is_some() {
+                // Register the receive after the preceding progress pass.
+                // A wait started at an overdue timer returns Ready without
+                // taking the packet. Exercise already retained feedback.
+                assert_eq!(
+                    ready(server.wait_async(previous.get(), &mut Timer, std::future::pending()))
+                        .unwrap(),
+                    coaptic::app::AppWake::Ingress
+                );
+            }
+            ready(server.progress_async(now, &mut || Ok::<_, ()>(now), &mut Timer, now + 10))
+                .unwrap();
+            previous.set(now);
+        } else {
+            server.poll(now).unwrap();
+        }
+    };
+    without_allocating(|| {
+        server.transport_mut().incoming = Some(request(1, b"base", 0, None));
+        step(&mut server, 0);
+        for n in 0..10 {
+            take(&mut server, b"base", n);
+        }
+        if case == Q2Case::Retry {
+            if asynchronous {
+                use std::future::Future;
+                use std::task::{Context, Waker};
+                server.transport_mut().pause_send = true;
+                {
+                    let mut clock = || Ok::<_, ()>(2000);
+                    let mut timer = Timer;
+                    let mut pending =
+                        std::pin::pin!(server.progress_async(2000, &mut clock, &mut timer, 2100));
+                    assert!(
+                        pending
+                            .as_mut()
+                            .poll(&mut Context::from_waker(Waker::noop()))
+                            .is_pending()
+                    );
+                }
+                server.transport_mut().pause_send = false;
+            } else {
+                server.transport_mut().fail_after = Some(3);
+                assert!(matches!(server.poll(2000), Err(coaptic::app::Error::Io(_))));
+                server.transport_mut().fail_after = None;
+                for n in 10..13 {
+                    take(&mut server, b"base", n);
+                }
+            }
+            assert_eq!(server.engine_mut().tx_occupied(), 0);
+            assert_eq!(server.next_timeout(), Some(4000));
+            step(&mut server, 3999);
+            assert_eq!(server.transport().len, 0);
+            step(&mut server, 4000);
+            for n in (if asynchronous { 10 } else { 13 })..20 {
+                take(&mut server, b"base", n);
+            }
+            assert_eq!(server.next_timeout(), Some(6000));
+            step(&mut server, 6000);
+            for n in 20..24 {
+                take(&mut server, b"base", n);
+            }
+            assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 0);
+            assert_eq!(server.next_timeout(), None);
+            assert_eq!(DISPATCHES.with(Cell::get), 1);
+            return;
+        }
+        if matches!(
+            case,
+            Q2Case::Silent
+                | Q2Case::SilentLong
+                | Q2Case::FirstLost
+                | Q2Case::SecondLost
+                | Q2Case::OnTime
+        ) {
+            let mut now = 0;
+            for (mid, start, automatic) in [
+                (
+                    2,
+                    10,
+                    matches!(
+                        case,
+                        Q2Case::Silent | Q2Case::SilentLong | Q2Case::FirstLost
+                    ),
+                ),
+                (
+                    3,
+                    20,
+                    matches!(
+                        case,
+                        Q2Case::Silent | Q2Case::SilentLong | Q2Case::SecondLost
+                    ),
+                ),
+            ] {
+                let due = now + 2000;
+                assert_eq!(server.next_timeout(), Some(due));
+                step(&mut server, due - 1);
+                assert_eq!(server.transport().len, 0);
+                if automatic {
+                    // Even a very late poll opens just one window.
+                    now = if start == 10 { due + 6000 } else { due };
+                } else {
+                    server.transport_mut().incoming = Some(request(mid, b"next", start, None));
+                    now = due;
+                }
+                step(&mut server, now);
+                for n in start..(start + 10).min(24) {
+                    take(&mut server, b"base", n);
+                }
+                assert_eq!(server.transport().len, 0);
+                assert_eq!(
+                    server.storage_usage().tx_body.unwrap().occupied,
+                    usize::from(start == 10)
+                );
+            }
+            step(&mut server, now + 5000);
+            assert_eq!(server.transport().len, 0);
+            assert_eq!(server.next_timeout(), None);
+            assert_eq!(DISPATCHES.with(Cell::get), 1);
+            return;
+        }
+        server.transport_mut().incoming = Some(request(2, b"next", 10, None));
+        step(&mut server, 50);
+        for n in 10..if completed { 12 } else { 20 } {
+            take(&mut server, b"base", n);
+        }
+        assert_eq!(
+            server.storage_usage().tx_body.unwrap().occupied,
+            usize::from(!completed)
+        );
+        server.transport_mut().incoming = Some(request(3, b"single", 6, Some(9)));
+        step(&mut server, 4050);
+        take(&mut server, b"single", 6);
+        take(&mut server, b"single", 9);
+        server.transport_mut().incoming = Some(request(4, b"mixed", 8, Some(10)));
+        step(&mut server, 8050);
+        take(&mut server, b"mixed", 8);
+        assert_eq!(
+            server.transport().len,
+            0,
+            "NUM 10 must wait for the next payload set"
+        );
+        assert_eq!(server.next_timeout(), Some(10050));
+        if case == Q2Case::Overlap {
+            for (mid, token) in [(6, b"base".as_slice()), (7, b"mixed")] {
+                server.transport_mut().incoming = Some(request(mid, token, 8, Some(10)));
+                step(&mut server, 8400);
+                assert_eq!(server.transport().len, 0);
+                assert_eq!(server.next_timeout(), Some(10050));
+            }
+            server.transport_mut().incoming = Some(request(5, b"base", 20, None));
+            step(&mut server, 8500);
+            for n in 20..24 {
+                take(&mut server, b"base", n);
+            }
+            assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 1);
+        }
+        if case == Q2Case::Expired {
+            step(&mut server, 247050);
+            assert_eq!(server.transport().len, 0);
+            assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 0);
+            assert_eq!(server.next_timeout(), None);
+            return;
+        }
+        step(&mut server, 10049);
+        assert_eq!(server.transport().len, 0);
+        if matches!(case, Q2Case::Interrupted | Q2Case::TemporaryInterrupted) {
+            if asynchronous {
+                use std::future::Future;
+                use std::task::{Context, Waker};
+                server.transport_mut().pause_send = true;
+                {
+                    let mut clock = || Ok::<_, ()>(10050);
+                    let mut timer = Timer;
+                    let mut pending =
+                        std::pin::pin!(server.progress_async(10050, &mut clock, &mut timer, 10100));
+                    assert!(
+                        pending
+                            .as_mut()
+                            .poll(&mut Context::from_waker(Waker::noop()))
+                            .is_pending()
+                    );
+                }
+                server.transport_mut().pause_send = false;
+            } else {
+                server.transport_mut().refuse = true;
+                assert!(matches!(
+                    server.poll(10050),
+                    Err(coaptic::app::Error::Io(_))
+                ));
+                server.transport_mut().refuse = false;
+            }
+            assert_eq!(server.engine_mut().tx_occupied(), 0);
+            assert_eq!(
+                server.storage_usage().tx_body.unwrap().occupied,
+                usize::from(!completed)
+            );
+            step(&mut server, 10100);
+            assert_eq!(server.transport().len, 0);
+            server.transport_mut().incoming = Some(request(8, b"retry", 8, Some(10)));
+            step(&mut server, 12050);
+            take(&mut server, b"retry", 8);
+            step(&mut server, 14050);
+            take(&mut server, b"retry", 10);
+        } else {
+            step(&mut server, 10050);
+            take(&mut server, b"mixed", 10);
+        }
+        assert_eq!(server.transport().len, 0);
+        if !completed && case != Q2Case::Overlap {
+            assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 1);
+            server.transport_mut().incoming = Some(request(5, b"finish", 20, None));
+            step(&mut server, 18050);
+            for n in 20..24 {
+                take(&mut server, b"base", n);
+            }
+        }
+        assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 0);
+        assert_eq!(
+            DISPATCHES.with(Cell::get),
+            match case {
+                Q2Case::TemporaryInterrupted => 4,
+                Q2Case::Completed => 3,
+                _ => 1,
+            }
+        );
+    });
+}
+
+#[test]
 fn non_q1_paces_repairs_across_payload_sets_before_resuming() {
     check_repair_sets(false);
 }

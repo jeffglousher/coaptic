@@ -515,9 +515,17 @@ impl QBlockReceiveWait {
 struct QWindow {
     base: u32,
     mask: u16,
-    final_num: Option<u32>,
-    final_payload_len: u16,
+    tail: QTail,
     control: QControl,
+}
+
+// Only incoming windows need final-block metadata. A retained outgoing
+// snapshot uses the same space for the size of its pending repair.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum QTail {
+    Open,
+    Received { num: u32, len: u16 },
+    Sending { repair_len: u16, interval_ms: u32 },
 }
 
 // Receive feedback, upload pacing and response retention are mutually
@@ -534,10 +542,41 @@ enum QControl {
         reports: [crate::message::MessageId; Q1_INLINE_REPORTS],
         used: u8,
     },
-    Notification(crate::message::MessageId),
+    Notification {
+        mid: crate::message::MessageId,
+        // Consecutive accepted NON Observe MIDs ending at mid. A repair
+        // without Observe ends the run. Earlier runs use spare key bytes.
+        run: u16,
+        saved: u8,
+        // A NON notification keeps its Reset owner while waiting for
+        // Continue. Zero leaves CON and single-set responses unscheduled.
+        due: u64,
+    },
+    // One selection without a reusable App request key. A preloaded
+    // Engine window belongs to its caller even after the last set.
+    Selection {
+        deadline: u64,
+        exclusion: u32,
+        header_len: u16,
+        temporary: bool,
+    },
+    Deferred {
+        due: u64,
+        // The next stream range fits the three-octet Block option.
+        // Zero means no stream. A repair can pause it without replacing it.
+        next: [u8; 3],
+        count: u8,
+        szx: u8,
+        owner_token: bool,
+        upload_reply: bool,
+    },
     Plain {
         deadline: u64,
+        // Zero means no automatic next set. Reuse padding by storing
+        // the distance back from this body's fixed inactivity deadline.
+        pace_before_expiry: u32,
         header_len: u16,
+        temporary: bool,
     },
     // The full request could not be retained. A different check value
     // rules out this owner, but equality cannot identify a representation.
@@ -631,6 +670,13 @@ enum BodyRetention {
     None,
     Q1Repairs(Q1Repairs),
     Wait(QBlockReceiveWait),
+    Notification {
+        deadline: u64,
+        reset_until: u64,
+        sequence: u32,
+        confirmable: bool,
+        recovery: bool,
+    },
     Q1Report {
         next_timeout_ms: u64,
         expires_ms: u64,
@@ -657,15 +703,8 @@ impl BodyRetention {
                 attempts,
                 timeout_ms: QBlockReceiveWait::backoff_ms(attempts),
             }),
-            Self::None | Self::Q1Repairs(_) | Self::Q2Non | Self::Q2Con | Self::Static(_) => None,
-        }
-    }
-
-    fn wait_mut(&mut self) -> Option<&mut QBlockReceiveWait> {
-        match self {
-            Self::Wait(wait) | Self::Q2NonWait(wait) | Self::Q2ConWait(wait) => Some(wait),
             Self::None
-            | Self::Q1Report { .. }
+            | Self::Notification { .. }
             | Self::Q1Repairs(_)
             | Self::Q2Non
             | Self::Q2Con
@@ -688,6 +727,17 @@ impl core::fmt::Debug for BodyRetention {
             Self::None => f.write_str("None"),
             Self::Q1Repairs(queue) => queue.fmt(f),
             Self::Wait(wait) => wait.fmt(f),
+            Self::Notification {
+                deadline,
+                reset_until,
+                sequence,
+                ..
+            } => f
+                .debug_struct("Notification")
+                .field("deadline", deadline)
+                .field("reset_until", reset_until)
+                .field("sequence", sequence)
+                .finish(),
             Self::Q1Report {
                 mid, expires_ms, ..
             } => f
@@ -1091,8 +1141,7 @@ impl<T: OwnedToken> BlockTransfer<T> {
             q: Some(QWindow {
                 base: 0,
                 mask: 0,
-                final_num: None,
-                final_payload_len: 0,
+                tail: QTail::Open,
                 control: QControl::None,
             }),
             q_receive: BodyRetention::None,
@@ -1186,8 +1235,10 @@ impl<T: OwnedToken> BlockTransfer<T> {
             Some(QWindow {
                 base: 0,
                 mask: 0,
-                final_num: None,
-                final_payload_len: 0,
+                tail: QTail::Sending {
+                    repair_len: 0,
+                    interval_ms: 0,
+                },
                 control: QControl::None,
             }),
         )
@@ -1544,6 +1595,7 @@ impl<T: OwnedToken> BlockTransfer<T> {
         deadline: u64,
         header_len: u16,
         exclusion: Option<u32>,
+        temporary: bool,
     ) {
         debug_assert_eq!(self.role, BlockRole::OutgoingQBlock2);
         debug_assert!(self.q_observe_sequence().is_none());
@@ -1554,9 +1606,95 @@ impl<T: OwnedToken> BlockTransfer<T> {
             },
             None => QControl::Plain {
                 deadline,
+                pace_before_expiry: 0,
                 header_len,
+                temporary,
             },
         };
+    }
+
+    pub(crate) fn temporary_q2(&self) -> bool {
+        matches!(
+            self.q.as_ref().map(|q| &q.control),
+            Some(
+                QControl::Plain {
+                    temporary: true,
+                    ..
+                } | QControl::Selection {
+                    temporary: true,
+                    ..
+                }
+            )
+        )
+    }
+
+    pub(crate) fn begin_q2_selection(
+        &mut self,
+        header_len: u16,
+        temporary: bool,
+        deadline: u64,
+        exclusion: u32,
+    ) -> Option<()> {
+        if self.role != BlockRole::OutgoingQBlock2
+            || !matches!(self.q?.control, QControl::None)
+            || self.notification.is_some()
+            || self.request_binding.is_some()
+            || self.q_observe_sequence().is_some()
+        {
+            return None;
+        }
+        #[cfg(feature = "oscore")]
+        if self.oscore_request.is_some() {
+            return None;
+        }
+        self.q.as_mut()?.control = QControl::Selection {
+            deadline,
+            exclusion,
+            header_len,
+            temporary,
+        };
+        Some(())
+    }
+
+    pub(crate) fn selecting_q2(&self) -> bool {
+        self.q2_selection_exclusion().is_some()
+    }
+
+    pub(crate) fn q2_selection_exclusion(&self) -> Option<u32> {
+        match self.q?.control {
+            QControl::Selection { exclusion, .. } => Some(exclusion),
+            _ => None,
+        }
+    }
+
+    // Clear only the sidecar borrowed by an independent selection. Preserve
+    // the original window, delivery bitmap, payload backing and owner.
+    pub(crate) fn finish_q2_selection(&mut self) {
+        if !self.selecting_q2() {
+            return;
+        }
+        let q = self.q.as_mut().expect("outgoing Q selection");
+        q.control = QControl::None;
+        q.tail = QTail::Sending {
+            repair_len: 0,
+            interval_ms: 0,
+        };
+        self.request_binding = None;
+        self.notification = None;
+        #[cfg(feature = "oscore")]
+        {
+            self.oscore_request = None;
+        }
+    }
+
+    pub(crate) fn release_after_q2_repair(&mut self) {
+        if let Some(QWindow {
+            control: QControl::Plain { temporary, .. },
+            ..
+        }) = &mut self.q
+        {
+            *temporary = true;
+        }
     }
 
     pub(crate) fn plain_q_exclusion(&self) -> Option<u32> {
@@ -1569,7 +1707,7 @@ impl<T: OwnedToken> BlockTransfer<T> {
     pub(crate) fn plain_q_header_len(&self) -> u16 {
         match self.q {
             Some(QWindow {
-                control: QControl::Plain { header_len, .. },
+                control: QControl::Plain { header_len, .. } | QControl::Selection { header_len, .. },
                 ..
             }) => header_len,
             _ => 0,
@@ -1592,8 +1730,14 @@ impl<T: OwnedToken> BlockTransfer<T> {
     }
 
     pub(crate) const fn terminal_deadline(&self) -> Option<u64> {
+        if let BodyRetention::Notification { deadline, .. } = self.q_receive {
+            return Some(deadline);
+        }
         if let Some(QWindow {
-            control: QControl::Plain { deadline: due, .. } | QControl::Unkeyed { deadline: due, .. },
+            control:
+                QControl::Plain { deadline: due, .. }
+                | QControl::Unkeyed { deadline: due, .. }
+                | QControl::Selection { deadline: due, .. },
             ..
         }) = self.q
         {
@@ -1612,25 +1756,27 @@ impl<T: OwnedToken> BlockTransfer<T> {
         }
     }
 
-    // Outgoing Q notifications never use the incoming missing-block timer.
-    // Reuse that storage for the representation epoch and bounded retention.
+    // A deferred representation can live longer than the Message ID reuse
+    // interval. Retrying completion must not renew old Reset identifiers.
     pub(crate) fn remember_q_observe(&mut self, sequence: u32, deadline: u64) {
         debug_assert_eq!(self.role, BlockRole::OutgoingQBlock2);
-        self.q_receive = BodyRetention::Wait(QBlockReceiveWait {
-            attempts: 0,
-            timeout_ms: sequence,
-            next_timeout_ms: deadline,
-        });
+        let reset_until = match self.q_receive {
+            BodyRetention::Notification { reset_until, .. } => reset_until,
+            _ => 0,
+        };
+        self.q_receive = BodyRetention::Notification {
+            deadline,
+            reset_until,
+            sequence,
+            confirmable: false,
+            recovery: false,
+        };
     }
 
     pub(crate) const fn q_observe_sequence(&self) -> Option<u32> {
-        if matches!(self.role, BlockRole::OutgoingQBlock2) {
-            match self.q_receive.wait() {
-                Some(state) => Some(state.timeout_ms),
-                None => None,
-            }
-        } else {
-            None
+        match self.q_receive {
+            BodyRetention::Notification { sequence, .. } => Some(sequence),
+            _ => None,
         }
     }
 
@@ -1648,25 +1794,26 @@ impl<T: OwnedToken> BlockTransfer<T> {
 
     pub(crate) fn set_q_observe_confirmable(&mut self) {
         debug_assert!(self.q_observe_sequence().is_some());
-        if let Some(state) = self.q_receive.wait_mut() {
-            state.attempts |= 1;
+        if let BodyRetention::Notification { confirmable, .. } = &mut self.q_receive {
+            *confirmable = true;
         }
     }
 
     pub(crate) fn q_observe_confirmable(&self) -> bool {
-        self.q_observe_sequence().is_some()
-            && self
-                .q_receive
-                .wait()
-                .is_some_and(|state| state.attempts & 1 != 0)
+        matches!(
+            self.q_receive,
+            BodyRetention::Notification {
+                confirmable: true,
+                ..
+            }
+        )
     }
 
     pub(crate) fn q_observe_recovery(&self) -> bool {
-        self.q_observe_confirmable()
-            && self
-                .q_receive
-                .wait()
-                .is_some_and(|state| state.attempts & 2 != 0)
+        matches!(
+            self.q_receive,
+            BodyRetention::Notification { recovery: true, .. }
+        )
     }
 
     // After the original CON stream completes, its existing window bitmap can
@@ -1708,7 +1855,9 @@ impl<T: OwnedToken> BlockTransfer<T> {
         window.base = base;
         window.mask = mask;
         self.complete = false;
-        self.q_receive.wait_mut().expect("Q Observe").attempts |= 2;
+        if let BodyRetention::Notification { recovery, .. } = &mut self.q_receive {
+            *recovery = true;
+        }
         Ok(())
     }
 
@@ -1721,25 +1870,130 @@ impl<T: OwnedToken> BlockTransfer<T> {
     pub(crate) fn q_observe_last_mid(&self) -> Option<crate::message::MessageId> {
         self.q_observe_sequence()?;
         match self.q?.control {
-            QControl::Notification(mid) => Some(mid),
+            QControl::Notification { mid, .. } => Some(mid),
             _ => None,
         }
     }
 
     pub(crate) fn set_q_observe_pending_mid(&mut self, mid: Option<crate::message::MessageId>) {
         debug_assert!(self.q_observe_confirmable());
-        self.set_q_observe_last_mid(mid);
+        if let Some(window) = self.q.as_mut() {
+            window.control = mid.map_or(QControl::None, |mid| QControl::Notification {
+                mid,
+                run: 0,
+                saved: 0,
+                due: 0,
+            });
+        }
     }
 
-    pub(crate) fn set_q_observe_last_mid(&mut self, mid: Option<crate::message::MessageId>) {
-        debug_assert!(self.q_observe_sequence().is_some());
-        if let Some(window) = self.q.as_mut() {
-            window.control = mid.map_or(QControl::None, QControl::Notification);
+    pub(crate) fn record_q_observe_non(
+        &mut self,
+        mid: crate::message::MessageId,
+        observe: bool,
+        now_ms: u64,
+    ) {
+        let due = self.q2_window_due().unwrap_or(0);
+        let (Some(window), BodyRetention::Notification { reset_until, .. }) =
+            (self.q.as_mut(), &mut self.q_receive)
+        else {
+            return;
+        };
+        let mut run = u16::from(observe);
+        let mut saved = 0;
+        if let QControl::Notification {
+            mid: last,
+            run: count,
+            saved: prior,
+            ..
+        } = window.control
+            && now_ms < *reset_until
+        {
+            saved = prior;
+            if observe && mid == last.wrapping_add(1) {
+                run = count.saturating_add(1);
+            } else if count != 0
+                && let Some(key) = self.request_binding.as_mut()
+                && let QTail::Sending { repair_len, .. } = window.tail
+            {
+                // Grow from the end. Never crowd out a selection or repair.
+                let start = usize::from(key.len) + usize::from(repair_len);
+                if let Some(slot) = key
+                    .bytes
+                    .get_mut(start..)
+                    .and_then(|space| space.rchunks_exact_mut(4).nth(usize::from(saved)))
+                {
+                    slot[..2].copy_from_slice(&last.get().to_be_bytes());
+                    slot[2..].copy_from_slice(&count.to_be_bytes());
+                    saved += 1;
+                }
+            }
         }
+        if now_ms >= *reset_until && observe {
+            *reset_until =
+                now_ms.saturating_add(u64::from(crate::message::Transmission::NON_LIFETIME_MS));
+        }
+        window.control = QControl::Notification {
+            mid,
+            run,
+            saved,
+            due,
+        };
+    }
+
+    // An interrupted deferred send can have committed packets before an
+    // interest acquires its hold. Include the latest committed Observe MID.
+    pub(crate) fn matching_q_observe_mid(
+        &self,
+        rejected: crate::message::MessageId,
+        now_ms: u64,
+    ) -> Option<crate::message::MessageId> {
+        let QControl::Notification {
+            mid, run, saved, ..
+        } = self.q?.control
+        else {
+            return None;
+        };
+        let BodyRetention::Notification {
+            deadline,
+            reset_until,
+            confirmable,
+            ..
+        } = self.q_receive
+        else {
+            return None;
+        };
+        if confirmable || now_ms >= deadline.min(reset_until) {
+            return None;
+        }
+        let contains = |end: u16, count: u16| end.wrapping_sub(rejected.get()) < count;
+        if contains(mid.get(), run) {
+            return Some(mid);
+        }
+        self.request_binding
+            .as_ref()?
+            .bytes
+            .rchunks_exact(4)
+            .take(usize::from(saved))
+            .any(|slot| {
+                contains(
+                    u16::from_be_bytes([slot[0], slot[1]]),
+                    u16::from_be_bytes([slot[2], slot[3]]),
+                )
+            })
+            .then_some(mid)
     }
 
     /// Outgoing response snapshots reuse the inactive upload-binding area.
     pub(crate) fn retain_observe_selection(&mut self, selection: Option<super::ObserveSelection>) {
+        if let Some(QWindow {
+            control: QControl::Notification { saved, .. },
+            ..
+        }) = self.q.as_mut()
+        {
+            // The new selection replaces the entire buffer.
+            *saved = 0;
+        }
         self.request_binding = selection.map(|selection| RequestBinding {
             bytes: selection.bytes,
             len: selection.len,
@@ -1751,7 +2005,8 @@ impl<T: OwnedToken> BlockTransfer<T> {
     pub(crate) fn observe_selection(&self) -> Option<super::ObserveSelection> {
         // A plain stream can own a complete selection even when its reply
         // metadata did not fit. It still counts during ambiguity checks.
-        if (self.notification.is_none() && !self.plain_q_snapshot())
+        if self.selecting_q2()
+            || (self.notification.is_none() && !self.plain_q_snapshot())
             || !matches!(
                 self.role,
                 BlockRole::OutgoingBlock2 | BlockRole::OutgoingQBlock2
@@ -1759,10 +2014,274 @@ impl<T: OwnedToken> BlockTransfer<T> {
         {
             return None;
         }
+        self.q2_reply_binding()
+    }
+
+    pub(crate) fn q2_reply_binding(&self) -> Option<super::ObserveSelection> {
         self.request_binding.map(|binding| super::ObserveSelection {
             bytes: binding.bytes,
             len: binding.len,
         })
+    }
+
+    // Snapshot selection and any inline reply options always take priority.
+    // Releasing or replacing the body also releases its scheduled work.
+    pub(crate) fn q2_repair_space(&mut self) -> Option<&mut [u8]> {
+        let header = usize::from(self.plain_q_header_len());
+        let key = self.request_binding.as_mut()?;
+        key.bytes.get_mut(usize::from(key.len) + header..)
+    }
+
+    pub(crate) fn q2_repair(&self) -> Option<&[u8]> {
+        let QTail::Sending {
+            repair_len: len, ..
+        } = self.q.as_ref()?.tail
+        else {
+            return None;
+        };
+        if len == 0 {
+            return None;
+        }
+        let key = self.request_binding.as_ref()?;
+        let start = usize::from(key.len) + usize::from(self.plain_q_header_len());
+        key.bytes.get(start..start + usize::from(len))
+    }
+
+    pub(crate) fn set_q2_repair_len(&mut self, len: u16) {
+        debug_assert_eq!(self.role, BlockRole::OutgoingQBlock2);
+        let window = self.q.as_mut().expect("outgoing Q2");
+        let QTail::Sending { repair_len, .. } = &mut window.tail else {
+            unreachable!("outgoing Q2")
+        };
+        *repair_len = len;
+        if let QControl::Notification { saved, .. } = &mut window.control
+            && let Some(key) = self.request_binding.as_ref()
+        {
+            // Repair bytes take precedence. Shrinking a plan must never
+            // resurrect an overwritten run as a valid Reset identifier.
+            let used = usize::from(key.len) + usize::from(len);
+            *saved = (*saved).min((key.bytes.len().saturating_sub(used) / 4) as u8);
+        }
+    }
+
+    // MID generation samples fresh jitter, but RFC 9177 §7.2 uses one
+    // NON_TIMEOUT_RANDOM for successive sets of the same response body.
+    fn q2_next_send(&mut self, now_ms: u64, jitter_ms: u32) -> u64 {
+        let tail = &mut self.q.as_mut().expect("outgoing Q2").tail;
+        let QTail::Sending { interval_ms, .. } = tail else {
+            unreachable!("outgoing Q2")
+        };
+        if *interval_ms == 0 {
+            *interval_ms = QBlockTransmission::NON_TIMEOUT_MS + jitter_ms;
+        }
+        now_ms.saturating_add(u64::from(*interval_ms))
+    }
+
+    pub(crate) fn arm_q2_repair(&mut self, now_ms: u64, jitter_ms: u32) {
+        if self.q2_repair().is_none() {
+            // A live stream paused for repairs gets one full interval
+            // after the last repaired set before it can send again.
+            if self.q2_window_due().is_some() {
+                self.arm_q2_window(now_ms, jitter_ms);
+            }
+            return;
+        }
+        let due = self.q2_next_send(now_ms, jitter_ms);
+        self.q2_repair_space().expect("prepared repair")[..8].copy_from_slice(&due.to_be_bytes());
+    }
+
+    // A deferred row keeps the selection, response header and lifetime.
+    // Its outgoing body can use the inactive upload binding for the repair
+    // token and the remaining ordered NUMs, even with a full static payload.
+    pub(crate) fn stage_deferred_q2(
+        &mut self,
+        token: T,
+        szx: u8,
+        upload_reply: bool,
+        nums: &[u32],
+    ) -> Option<()> {
+        if self.role != BlockRole::OutgoingQBlock2
+            || !matches!(
+                self.q?.control,
+                QControl::None | QControl::Deferred { count: 0, .. }
+            )
+            || self.notification.is_some()
+            || nums.is_empty()
+            || nums.len() >= BlockTransfer::MAX_PAYLOADS as usize
+        {
+            return None;
+        }
+        let owner_token = token == self.token();
+        let bytes = if owner_token {
+            &[][..]
+        } else {
+            token.as_bytes()
+        };
+        let mut binding = RequestBinding::empty_upload();
+        let (dest, tail) = binding.bytes.split_at_mut_checked(bytes.len())?;
+        let tail = tail.get_mut(..core::mem::size_of_val(nums))?;
+        dest.copy_from_slice(bytes);
+        binding.len = bytes.len() as u16;
+        for (chunk, num) in tail.as_chunks_mut::<4>().0.iter_mut().zip(nums) {
+            *chunk = num.to_be_bytes();
+        }
+        self.request_binding = Some(binding);
+        let next = match self.q?.control {
+            QControl::Deferred { next, .. } => next,
+            _ => [0; 3],
+        };
+        self.q.as_mut()?.control = QControl::Deferred {
+            due: 0,
+            next,
+            count: nums.len() as u8,
+            szx,
+            owner_token,
+            upload_reply,
+        };
+        Some(())
+    }
+
+    pub(crate) fn arm_deferred_q2(&mut self, now_ms: u64, jitter_ms: u32) {
+        let next = self.q2_next_send(now_ms, jitter_ms);
+        let QControl::Deferred { due, .. } = &mut self.q.as_mut().expect("staged Q2").control
+        else {
+            unreachable!("staged Q2")
+        };
+        *due = next;
+    }
+
+    pub(crate) fn deferred_q2_due(&self) -> Option<u64> {
+        match self.q?.control {
+            QControl::Deferred { due, .. } => Some(due),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn deferred_q2_window(&self) -> Option<BlockValue> {
+        let QControl::Deferred {
+            next: [a, b, c], ..
+        } = self.q?.control
+        else {
+            return None;
+        };
+        let encoded = u32::from_be_bytes([0, a, b, c]);
+        (encoded != 0).then(|| BlockValue::from_uint(encoded).expect("stored stream cursor"))
+    }
+
+    // A count of zero leaves the timer exclusively with the original
+    // stream. Its token, header and request binding live in the deferred row.
+    pub(crate) fn set_deferred_q2_window(&mut self, cursor: Option<BlockValue>) {
+        let q = self.q.as_mut().expect("outgoing Q2");
+        debug_assert!(matches!(
+            q.control,
+            QControl::None | QControl::Deferred { count: 0, .. }
+        ));
+        q.control = match cursor {
+            Some(value) => {
+                let [_, a, b, c] = value.as_uint().to_be_bytes();
+                QControl::Deferred {
+                    due: 0,
+                    next: [a, b, c],
+                    count: 0,
+                    szx: 0,
+                    owner_token: true,
+                    upload_reply: false,
+                }
+            }
+            None => QControl::None,
+        };
+    }
+
+    pub(crate) fn deferred_q2_repair(&self) -> bool {
+        matches!(
+            self.q.as_ref().map(|q| &q.control),
+            Some(QControl::Deferred { count: 1.., .. })
+        )
+    }
+
+    pub(crate) fn deferred_q2_token(&self) -> Option<T> {
+        let QControl::Deferred { owner_token, .. } = self.q?.control else {
+            return None;
+        };
+        if owner_token {
+            return Some(self.token());
+        }
+        let binding = self.request_binding.as_ref()?;
+        T::try_from_bytes(&binding.bytes[..usize::from(binding.len)]).ok()
+    }
+
+    pub(crate) fn take_deferred_q2(
+        &mut self,
+        nums: &mut [u32; BlockTransfer::MAX_PAYLOADS as usize],
+    ) -> Option<(T, u8, bool, usize)> {
+        let QControl::Deferred {
+            count,
+            szx,
+            upload_reply,
+            ..
+        } = self.q?.control
+        else {
+            return None;
+        };
+        let token = self.deferred_q2_token()?;
+        let binding = self.request_binding.as_ref()?;
+        let tail = &binding.bytes[usize::from(binding.len)..];
+        let used = usize::from(count);
+        for (num, chunk) in nums[..used].iter_mut().zip(tail.as_chunks::<4>().0) {
+            *num = u32::from_be_bytes(*chunk);
+        }
+        let cursor = self.deferred_q2_window();
+        self.q.as_mut()?.control = QControl::None;
+        self.set_deferred_q2_window(cursor);
+        self.request_binding = None;
+        Some((token, szx, upload_reply, used))
+    }
+
+    pub(crate) fn q2_window_due(&self) -> Option<u64> {
+        match self.q?.control {
+            QControl::Notification { due, .. } if due != 0 && !self.complete => Some(due),
+            QControl::Plain {
+                deadline,
+                pace_before_expiry,
+                temporary: false,
+                ..
+            } => (pace_before_expiry != 0).then(|| deadline - u64::from(pace_before_expiry)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn arm_q2_window(&mut self, now_ms: u64, jitter_ms: u32) {
+        if self.notification.is_none()
+            || self.complete
+            || !(self.plain_q_snapshot() || self.q_observe_sequence().is_some())
+            || self.q_observe_confirmable()
+            || self.temporary_q2()
+        {
+            return;
+        }
+        let due = self.q2_next_send(now_ms, jitter_ms);
+        match &mut self.q.as_mut().expect("outgoing Q2").control {
+            QControl::Notification { due: next, .. } => *next = due,
+            QControl::Plain {
+                deadline,
+                pace_before_expiry,
+                ..
+            } => *pace_before_expiry = deadline.saturating_sub(due).try_into().unwrap_or(0),
+            _ => {}
+        }
+    }
+
+    // Only local issue progress changes. No peer activity was received,
+    // so this cannot extend the snapshot's inactivity deadline.
+    pub(crate) fn open_due_q2_window(&mut self, now_ms: u64) -> Result<(), BlockTransferError> {
+        let width = u32::from(BlockTransfer::MAX_PAYLOADS);
+        if self.window_mask().count_ones() == width {
+            self.ack_q_window(self.window_base() + width)?;
+        }
+        // Keep the existing interval as a fallback before sending can
+        // suspend. A partial set resumes at its first uncommitted NUM.
+        self.arm_q2_window(now_ms, 0);
+        Ok(())
     }
 
     /// Known incoming Q-Block holes in the current window, if any.
@@ -1808,7 +2327,7 @@ impl<T: OwnedToken> BlockTransfer<T> {
         };
         let end = if let Some(end) = known_end {
             if end < max { end } else { max }
-        } else if let Some(final_num) = q.final_num {
+        } else if let QTail::Received { num: final_num, .. } = q.tail {
             let idx = final_num - q.base;
             if idx >= max { max } else { idx + 1 }
         } else if q.mask != 0 {
@@ -2056,7 +2575,7 @@ impl<T: OwnedToken> BlockTransfer<T> {
         if q.mask & bit != 0 {
             return Err(BlockTransferError::Duplicate);
         }
-        if let Some(final_num) = q.final_num
+        if let QTail::Received { num: final_num, .. } = q.tail
             && block.num() > final_num
         {
             return Err(BlockTransferError::LengthInconsistent);
@@ -2074,12 +2593,14 @@ impl<T: OwnedToken> BlockTransfer<T> {
 
         q.mask |= bit;
         if !block.more() {
-            q.final_num = Some(block.num());
-            q.final_payload_len = final_payload_len;
+            q.tail = QTail::Received {
+                num: block.num(),
+                len: final_payload_len,
+            };
         }
 
         let window_full = (1u16 << BlockTransfer::MAX_PAYLOADS) - 1;
-        while q.mask == window_full && q.final_num.is_none() {
+        while q.mask == window_full && matches!(q.tail, QTail::Open) {
             let ack = q
                 .base
                 .checked_add(u32::from(BlockTransfer::MAX_PAYLOADS) - 1)
@@ -2099,10 +2620,14 @@ impl<T: OwnedToken> BlockTransfer<T> {
             .base
             .checked_add(q.mask.trailing_ones())
             .ok_or(BlockTransferError::Overflow)?;
-        if let Some(final_num) = q.final_num {
+        if let QTail::Received {
+            num: final_num,
+            len: final_payload_len,
+        } = q.tail
+        {
             if contig > final_num {
                 self.filled = block_offset(final_num, size)?
-                    .checked_add(usize::from(q.final_payload_len))
+                    .checked_add(usize::from(final_payload_len))
                     .ok_or(BlockTransferError::Overflow)?;
                 self.complete = true;
                 self.next_num = final_num
@@ -2145,7 +2670,7 @@ impl<T: OwnedToken> BlockTransfer<T> {
         }
         let q = self.q.ok_or(BlockTransferError::IdentityMismatch)?;
         if block.num().saturating_sub(q.base) < u32::from(BlockTransfer::MAX_PAYLOADS)
-            || q.final_num.is_some()
+            || !matches!(q.tail, QTail::Open)
         {
             return Err(BlockTransferError::IdentityMismatch);
         }
@@ -2293,6 +2818,30 @@ impl<T: OwnedToken> BlockTransfer<T> {
             return Err(BlockTransferError::IdentityMismatch);
         }
         self.outgoing_range(num)
+    }
+
+    // A repair can be the first successful send of a payload after an
+    // interrupted set. Count it for Continue without moving the cursor or
+    // marking peer receipt. A final set has no following window to open.
+    pub(crate) fn record_q2_repair(&mut self, block: BlockValue) -> bool {
+        if !self.plain_q_snapshot() || self.temporary_q2() || self.complete {
+            return false;
+        }
+        let Some(q) = self.q.as_mut() else {
+            return false;
+        };
+        let width = u32::from(BlockTransfer::MAX_PAYLOADS);
+        let index = block.num().wrapping_sub(q.base);
+        if index >= width
+            || !block_offset(q.base + width, usize::from(block.size()))
+                .is_ok_and(|offset| offset < self.filled)
+        {
+            return false;
+        }
+        let bit = 1u16 << index;
+        let changed = q.mask & bit == 0;
+        q.mask |= bit;
+        changed
     }
 
     /// Open the next NON Q-Block1 payload set after caller-enforced pacing.
@@ -3165,6 +3714,35 @@ mod tests {
     }
 
     #[test]
+    fn deferred_q2_token_and_pending_numbers_share_the_binding_limit() {
+        type Wide = crate::message::extended::Token<520>;
+        let owner = Wide::new(&[0x41; 520]).unwrap();
+        let key = BlockKey::new(owner, Endpoint::v4([192, 0, 2, 1], 5683));
+        let mut transfer = BlockTransfer::outgoing_q_block2(key, 1024, 1, 1024).unwrap();
+        let nums = [10, 11, 12, 13, 14, 15, 16, 17, 20];
+        let exact = Wide::new(&[0x42; 512 - 36]).unwrap();
+        let too_long = Wide::new(&[0x42; 512 - 36 + 1]).unwrap();
+        let before = transfer;
+        assert_eq!(transfer.stage_deferred_q2(too_long, 0, false, &nums), None);
+        assert_eq!(transfer, before);
+        for (token, jitter) in [(exact, 350), (owner, 900), (Wide::default(), 0)] {
+            transfer.stage_deferred_q2(token, 0, true, &nums).unwrap();
+            transfer.arm_deferred_q2(100, jitter);
+            assert_eq!(transfer.deferred_q2_due(), Some(2450));
+            assert_eq!(transfer.deferred_q2_token(), Some(token));
+            let mut out = [0; 10];
+            assert_eq!(
+                transfer.take_deferred_q2(&mut out),
+                Some((token, 0, true, 9))
+            );
+            assert_eq!(&out[..9], &nums);
+            assert_eq!(transfer.deferred_q2_due(), None);
+            assert_eq!(transfer.token(), owner);
+            assert_eq!(transfer.szx(), 1);
+        }
+    }
+
+    #[test]
     fn q1_deferred_repairs_preserve_the_full_num_range_and_capacity() {
         let source = [
             0, 1, 0xffff, 0x10000, 0x2ff01, 0x45678, 0xab123, 0xefedc, 0xfffff,
@@ -3491,6 +4069,64 @@ mod tests {
         t.accept_q_incoming(szx16(1, true), 16, 4096).expect("fill");
         t.note_q_receive(100);
         assert!(t.q_receive().is_none());
+    }
+
+    #[test]
+    fn q_observe_reset_history_ages_independently_of_body_and_retries() {
+        use crate::message::{MessageId, Transmission};
+        let mut transfer = BlockTransfer::outgoing_q_block2(key(), 40, 0, 4096).unwrap();
+        let life = u64::from(Transmission::NON_LIFETIME_MS);
+        let old = MessageId::new(14);
+        let last = MessageId::new(15);
+        transfer.remember_q_observe(1, life * 3);
+        transfer.record_q_observe_non(old, true, 0);
+        transfer.remember_q_observe(1, life * 3);
+        transfer.record_q_observe_non(last, true, 1);
+        assert_eq!(transfer.matching_q_observe_mid(old, life - 1), Some(last));
+        assert_eq!(transfer.matching_q_observe_mid(old, life), None);
+        let fresh = MessageId::new(16);
+        transfer.record_q_observe_non(fresh, true, life);
+        assert_eq!(transfer.matching_q_observe_mid(last, life), None);
+        assert_eq!(transfer.matching_q_observe_mid(fresh, life), Some(fresh));
+        assert_eq!(transfer.terminal_deadline(), Some(life * 3));
+    }
+
+    #[test]
+    fn q_observe_reset_history_preserves_gaps_wrap_and_expiry() {
+        use crate::message::MessageId;
+        let mut transfer = BlockTransfer::outgoing_q_block2(key(), 40, 0, 4096).unwrap();
+        transfer.remember_q_observe(1, 100);
+        transfer.request_binding = Some(super::RequestBinding::empty_upload());
+        let id = MessageId::new;
+        transfer.record_q_observe_non(id(65534), true, 0);
+        transfer.record_q_observe_non(id(65535), true, 0);
+        transfer.record_q_observe_non(id(0), true, 0);
+        // MID 1 belongs to another exchange. The repair at 2 has no Observe.
+        transfer.record_q_observe_non(id(2), false, 0);
+        transfer.record_q_observe_non(id(64), true, 0);
+        for sent in [65534, 65535, 0, 64] {
+            assert_eq!(transfer.matching_q_observe_mid(id(sent), 99), Some(id(64)));
+            assert_eq!(transfer.matching_q_observe_mid(id(sent), 100), None);
+        }
+        for unknown in [65533, 1, 2, 3, 63, 65] {
+            assert_eq!(transfer.matching_q_observe_mid(id(unknown), 99), None);
+        }
+        let space = transfer.q2_repair_space().unwrap();
+        space.fill(0xff);
+        let len = space.len() as u16;
+        transfer.set_q2_repair_len(len);
+        transfer.record_q_observe_non(id(80), true, 0);
+        assert!(
+            transfer
+                .q2_repair()
+                .unwrap()
+                .iter()
+                .all(|byte| *byte == 0xff)
+        );
+        transfer.set_q2_repair_len(0);
+        assert_eq!(transfer.matching_q_observe_mid(id(65534), 99), None);
+        assert_eq!(transfer.matching_q_observe_mid(id(64), 99), None);
+        assert_eq!(transfer.matching_q_observe_mid(id(80), 99), Some(id(80)));
     }
 
     #[test]

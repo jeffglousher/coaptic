@@ -503,6 +503,234 @@ fn cancelled_deferred_q_followup_keeps_snapshot_for_recovery() {
 }
 
 #[test]
+fn cancelled_deferred_non_q2_timer_releases_packet_and_keeps_snapshot() {
+    check_cancelled_deferred_q2(false);
+}
+
+#[test]
+fn cancelled_deferred_q2_stream_retries_from_last_accepted_set() {
+    check_cancelled_deferred_q2(true);
+}
+
+fn once<F: core::future::Future>(future: F) -> Poll<F::Output> {
+    pin!(future).poll(&mut Context::from_waker(Waker::noop()))
+}
+
+fn check_cancelled_deferred_q2(stream: bool) {
+    let ready = Cell::new(true);
+    let accepted = Cell::new(0);
+    let mut app = App::with_resources(
+        Resources::<profiles::Constrained>::new()
+            .routes::<1>()
+            .block_wise::<true>()
+            .deferred::<1>(),
+    )
+    .allow_unprotected()
+    .deterministic_for_tests()
+    .deferred_lifetime(9000)
+    .route("q", get(handler))
+    .bind(Io {
+        ready: &ready,
+        accepted: &accepted,
+    })
+    .unwrap();
+    let first = BlockValue::new(9, false, 0).unwrap().encode();
+    let second = BlockValue::new(10, false, 0).unwrap().encode();
+    let last = BlockValue::new(20, false, 0).unwrap().encode();
+    let options = [
+        Opt::uri_path("q"),
+        Opt::q_block2(&first),
+        Opt::q_block2(&second),
+        Opt::q_block2(&last),
+    ];
+    let whole = BlockValue::new(0, true, 0).unwrap().encode();
+    let initial = [Opt::uri_path("q"), Opt::q_block2(&whole)];
+    let request = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(41))
+        .with_options(if stream { &initial } else { &options });
+    let mut wire = [0; 64];
+    let n = encode(&request, &mut wire).unwrap();
+    let rx = app.engine.acquire_rx().unwrap();
+    app.engine.write_rx(rx, &wire[..n], PEER).unwrap();
+    let mut timer = Timer;
+    let mut handle = None;
+    let now = Cell::new(0);
+    let mut clock = || Ok::<_, ()>(now.get());
+    assert!(matches!(
+        once(
+            app.progress_with_async(0, &mut clock, &mut timer, 100, |_, candidate| {
+                handle = candidate;
+                Response::deferred()
+            })
+        ),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(accepted.get(), 0);
+    now.set(17);
+    assert!(matches!(
+        once(app.complete_async(
+            handle.unwrap(),
+            Response::content(&[7; 336]).etag(b"v1"),
+            10,
+            &mut clock,
+            &mut timer,
+            100
+        )),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(accepted.get(), if stream { 10 } else { 1 });
+    assert_eq!(app.next_timeout(), Some(2017));
+    now.set(2031);
+    assert!(matches!(
+        once(app.progress_async(2020, &mut clock, &mut timer, 2100)),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(accepted.get(), if stream { 20 } else { 2 });
+    assert_eq!(app.next_timeout(), Some(4031));
+    ready.set(false);
+    now.set(4031);
+    assert!(once(app.progress_async(4031, &mut clock, &mut timer, 4100)).is_pending());
+    assert_eq!(app.engine.tx_occupied(), 0);
+    if stream {
+        assert_eq!(app.next_timeout(), Some(6031));
+        ready.set(true);
+        now.set(6031);
+        assert!(matches!(
+            once(app.progress_async(6031, &mut clock, &mut timer, 6100)),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(accepted.get(), 21);
+        assert_eq!(app.next_timeout(), Some(9000));
+        return;
+    }
+    assert_eq!(app.next_timeout(), Some(9000));
+    ready.set(true);
+    now.set(4040);
+    assert!(matches!(
+        once(app.progress_async(4040, &mut clock, &mut timer, 4100)),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(accepted.get(), 2);
+    let repair = [Opt::uri_path("q"), Opt::q_block2(&last)];
+    let request =
+        Message::new(Type::NonConfirmable, Code::GET, MessageId::new(42)).with_options(&repair);
+    let n = encode(&request, &mut wire).unwrap();
+    let rx = app.engine.acquire_rx().unwrap();
+    app.engine.write_rx(rx, &wire[..n], PEER).unwrap();
+    assert!(matches!(
+        once(
+            app.progress_with_async(4040, &mut clock, &mut timer, 4100, |_, _| panic!(
+                "no new GET"
+            ))
+        ),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(accepted.get(), 3);
+    assert_eq!(app.next_timeout(), Some(9000));
+}
+
+#[test]
+fn cancelled_initial_q2_stream_keeps_only_accepted_progress() {
+    static BODY: [u8; 176] = {
+        let mut bytes = [0; 176];
+        let mut i = 0;
+        while i < bytes.len() {
+            bytes[i] = i as u8;
+            i += 1;
+        }
+        bytes
+    };
+    struct Checked<'a>(Io<'a>);
+    impl DatagramTransport for Checked<'_> {
+        type Error = ();
+    }
+    impl AsyncDatagramIo for Checked<'_> {
+        async fn recv(&mut self, bytes: &mut [u8]) -> Result<(usize, Endpoint), ()> {
+            self.0.recv(bytes).await
+        }
+        async fn send(&mut self, peer: Endpoint, bytes: &[u8]) -> Result<usize, ()> {
+            let expected = self.0.accepted.get();
+            let sent = self.0.send(peer, bytes).await?;
+            let reply = crate::message::decode(bytes).unwrap();
+            let block = reply.q_block2().next().unwrap().unwrap();
+            assert_eq!(peer, PEER);
+            assert_eq!(reply.ty(), Type::NonConfirmable);
+            assert_eq!(reply.code(), Code::CONTENT);
+            assert_eq!(reply.token(), Token::new(b"stream").unwrap());
+            assert_eq!(block.num() as usize, expected);
+            assert_eq!(block.szx(), 0);
+            assert_eq!(block.more(), expected < 10);
+            assert_eq!(reply.payload(), &BODY[expected * 16..(expected + 1) * 16]);
+            assert_eq!(reply.size2(), Some(Ok(BODY.len() as u32)));
+            assert_eq!(reply.etag().next(), Some(&b"v1"[..]));
+            Ok(sent)
+        }
+    }
+    for stop_after in [0, 3] {
+        let ready = Cell::new(stop_after != 0);
+        let accepted = Cell::new(0);
+        let mut app = App::with_resources(
+            Resources::<profiles::Constrained>::new()
+                .routes::<1>()
+                .block_wise::<true>(),
+        )
+        .allow_unprotected()
+        .deterministic_for_tests()
+        .route("q", get(|_| Response::content(&BODY).etag(b"v1")))
+        .bind(Checked(Io {
+            ready: &ready,
+            accepted: &accepted,
+        }))
+        .unwrap();
+        let q = BlockValue::new(0, true, 0).unwrap().encode();
+        let options = [Opt::uri_path("q"), Opt::q_block2(&q)];
+        let request = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(41))
+            .with_token(Token::new(b"stream").unwrap())
+            .with_options(&options);
+        let mut wire = [0; 64];
+        let n = encode(&request, &mut wire).unwrap();
+        let rx = app.engine.acquire_rx().unwrap();
+        app.engine.write_rx(rx, &wire[..n], PEER).unwrap();
+        let mut timer = Timer;
+        let mut clock = || {
+            ready.set(accepted.get() < stop_after);
+            Ok::<_, ()>(10 + accepted.get() as u64)
+        };
+        assert!(once(app.progress_async(10, &mut clock, &mut timer, 100)).is_pending());
+        assert_eq!(accepted.get(), stop_after);
+        assert_eq!(app.engine.rx_occupied(), 0);
+        assert_eq!(app.engine.tx_occupied(), 0);
+        let slot = SlotId::from_index(0);
+        if stop_after == 0 {
+            assert!(app.engine.tx_body_transfer(slot).is_none());
+            assert!(app.engine.tx_body_payload(slot).is_none());
+            ready.set(true);
+            assert!(matches!(
+                once(app.progress_async(2010, &mut || Ok::<_, ()>(2010), &mut timer, 2110)),
+                Poll::Ready(Ok(()))
+            ));
+            assert_eq!(accepted.get(), 0);
+            continue;
+        }
+        assert_eq!(
+            app.engine.tx_body_transfer(slot).unwrap().window_mask(),
+            0b111
+        );
+        assert_eq!(app.next_timeout(), Some(2013));
+        ready.set(true);
+        for (now, total) in [(2013, 10), (4013, 11)] {
+            assert_eq!(app.next_timeout(), Some(now));
+            assert!(matches!(
+                once(app.progress_async(now, &mut || Ok::<_, ()>(now), &mut timer, now + 100)),
+                Poll::Ready(Ok(()))
+            ));
+            assert_eq!(accepted.get(), total);
+        }
+        assert!(app.engine.tx_body_transfer(slot).is_none());
+        assert!(app.engine.tx_body_payload(slot).is_none());
+    }
+}
+
+#[test]
 fn cancelled_immediate_static_q_releases_snapshot_and_retries_exact_bytes() {
     static BODY: [u8; 64] = *b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+-";
     fn static_body(_: Request<'_>) -> Response<'static> {

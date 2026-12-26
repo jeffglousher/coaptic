@@ -123,6 +123,7 @@ pub mod diagnostics;
 mod echo;
 mod identity;
 mod oscore;
+mod q_repair;
 mod request;
 pub mod resources;
 mod response;
@@ -328,13 +329,10 @@ struct DeferredRow<
 }
 
 impl<K: OwnedToken, Snap: response::DeferredSnapshotSlot> DeferredRow<K, Snap> {
-    // A partial send can already have exposed a write result. Serve the
-    // immutable snapshot without consuming the caller's completion handle.
+    // A peer may request missing blocks before the caller retries a
+    // partially sent response. The snapshot and handle have separate lives.
     fn can_serve_followup(&self) -> bool {
-        self.completed
-            || (self.q_selectors.plain_stream
-                && self.meta.request != Code::GET
-                && self.snapshot.is_some())
+        self.completed || (self.q_selectors.plain_stream && self.snapshot.is_some())
     }
 
     fn matches_followup(
@@ -345,7 +343,8 @@ impl<K: OwnedToken, Snap: response::DeferredSnapshotSlot> DeferredRow<K, Snap> {
     ) -> bool {
         let plain = self.q_selectors.plain_stream;
         if plain
-            && (meta.q_request.is_none_or(|r| r.snapshot_options.is_none()) || !payload.is_empty())
+            && (meta.q_request.is_none_or(|r| r.snapshot_request.is_none())
+                || (parsed.code() != Code::FETCH && !payload.is_empty()))
         {
             return false;
         }
@@ -362,7 +361,14 @@ impl<K: OwnedToken, Snap: response::DeferredSnapshotSlot> DeferredRow<K, Snap> {
             },
             parsed,
             payload,
-            if plain {
+            if plain && self.meta.request == Code::GET && self.meta.token == meta.token {
+                // An owner may update its GET cache validators. A fresh
+                // token still has to match the complete retained key.
+                |code, n| {
+                    n != crate::message::OptionNumber::ETAG
+                        && DeferredSelection::plain_q_option(code, n)
+                }
+            } else if plain {
                 DeferredSelection::plain_q_option
             } else {
                 DeferredSelection::selects
@@ -482,7 +488,7 @@ impl DeferredSelection {
     // Keep the method and every ordered Request-Tag, even empty tags.
     fn plain_q_option(code: Code, number: crate::message::OptionNumber) -> bool {
         use crate::message::OptionNumber as N;
-        number != N::Q_BLOCK2 && (code == Code::GET || !matches!(number, N::Q_BLOCK1 | N::SIZE1))
+        number != N::Q_BLOCK2 && (code.is_safe() || !matches!(number, N::Q_BLOCK1 | N::SIZE1))
     }
 
     // FNV-1a over the same ordered option numbers, lengths and values used
@@ -509,7 +515,19 @@ impl DeferredSelection {
         hash
     }
 
-    // The transfer owns the token. A reply selector carries no request body.
+    // A busy one-off response cannot serve another request. Only a mismatch
+    // rules it out. Equality may refuse work but never selects response bytes.
+    fn selection_exclusion(parsed: &ParsedMessage<'_, impl OwnedToken>, payload: &[u8]) -> u32 {
+        let mut hash = Self::plain_q_exclusion(parsed.code(), parsed.options(), false);
+        if parsed.code() == Code::FETCH {
+            for &byte in payload {
+                hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
+            }
+        }
+        hash
+    }
+
+    // The transfer owns the token. Only FETCH uses its payload as a selector.
     // Stream the ordered options directly, without a second option-count bound.
     fn plain_q_selection(
         code: Code,
@@ -536,48 +554,50 @@ impl DeferredSelection {
     }
 
     fn plain_q_key(
-        code: Code,
-        options: crate::message::Options<'_>,
+        request: crate::message::MessageSelection<'_>,
         restore_if_none_match: bool,
         out: &mut [u8],
     ) -> Option<u16> {
+        let code = request.code;
         let n = crate::message::encode_iter(
             out,
             Type::NonConfirmable,
             code,
             MessageId::new(0),
             crate::message::Token::EMPTY,
-            Self::plain_q_selection(code, options, restore_if_none_match),
-            &[],
+            Self::plain_q_selection(code, request.options(), restore_if_none_match),
+            if code == Code::FETCH {
+                request.payload()
+            } else {
+                &[]
+            },
         )
         .ok()?;
         u16::try_from(n).ok()
     }
 
     fn plain_q(
-        code: Code,
-        options: crate::message::Options<'_>,
+        request: crate::message::MessageSelection<'_>,
         restore_if_none_match: bool,
     ) -> Option<Self> {
         let mut bytes = [0; client::RESPONSE_OPTION_BYTES];
-        let len = Self::plain_q_key(code, options, restore_if_none_match, &mut bytes)?;
+        let len = Self::plain_q_key(request, restore_if_none_match, &mut bytes)?;
         Some(Self { bytes, len })
     }
 
-    fn omitted_key(code: Code, options: crate::message::Options<'_>) -> Option<u32> {
-        Self::plain_q(code, options.clone(), false)
+    fn omitted_key(request: crate::message::MessageSelection<'_>) -> Option<u32> {
+        Self::plain_q(request, false)
             .is_none()
-            .then(|| Self::plain_q_exclusion(code, options, false))
+            .then(|| Self::plain_q_exclusion(request.code, request.options(), false))
     }
 
     fn for_plain_body(
-        code: Code,
-        options: crate::message::Options<'_>,
+        request: crate::message::MessageSelection<'_>,
         restore_if_none_match: bool,
         storage: &mut impl BodySlots,
         id: SlotId,
     ) -> Option<Self> {
-        if let Some(key) = Self::plain_q(code, options.clone(), restore_if_none_match) {
+        if let Some(key) = Self::plain_q(request, restore_if_none_match) {
             return Some(key);
         }
         // A complete datagram is never empty. Zero inline key length means
@@ -586,7 +606,7 @@ impl DeferredSelection {
         let (size, spare) = storage
             .tx_body_spare_mut(id)?
             .split_first_chunk_mut::<2>()?;
-        let len = Self::plain_q_key(code, options, restore_if_none_match, spare)?;
+        let len = Self::plain_q_key(request, restore_if_none_match, spare)?;
         size.copy_from_slice(&len.to_be_bytes());
         Some(Self {
             bytes: [0; client::RESPONSE_OPTION_BYTES],
@@ -688,9 +708,12 @@ impl DeferredSelection {
                 } else {
                     &[]
                 }
-            && stored.options().eq(parsed
+            && stored
                 .options()
-                .filter(|option| selects(parsed.code(), option.number())))
+                .filter(|option| selects(stored.code(), option.number()))
+                .eq(parsed
+                    .options()
+                    .filter(|option| selects(parsed.code(), option.number())))
     }
 }
 
@@ -1267,7 +1290,7 @@ fn complete_deferred_q_observe<
             &response,
             Type::NonConfirmable,
             body,
-            Some(
+            DeferredQIssue::Planned(
                 plan_deferred_q(row.q_selectors.iter(), response.payload().len())
                     .map_err(Error::Block)?,
             ),
@@ -1286,6 +1309,7 @@ fn complete_deferred_q_observe<
             body,
             oscore,
             &mut None,
+            None,
         )
     };
     let now_ms = completion_time(io, now_ms);
@@ -1857,10 +1881,15 @@ impl<
         if self.engine.tx_body_occupied_hint() != Some(0) {
             let mut remaining = self.engine.tx_body_occupied_hint().unwrap_or(usize::MAX);
             for index in 0..capacities.tx_body_slots.unwrap_or(0) {
-                if let Some(deadline) = self
+                if let Some((deadline, repair)) = self
                     .engine
-                    .with_tx_body_transfer(SlotId::from_index(index), |t| t.terminal_deadline())
+                    .with_tx_body_transfer(SlotId::from_index(index), |t| {
+                        (t.terminal_deadline(), q_repair::due(t))
+                    })
                 {
+                    if let Some(repair) = repair {
+                        consider(repair);
+                    }
                     if let Some(deadline) = deadline {
                         consider(deadline);
                     }
@@ -2801,6 +2830,8 @@ where
     /// payloads per call. A larger union or any invalid range refuses without sending a partial
     /// selection or changing the retained snapshot: completion returns
     /// `BlockTransferError::Gap`, while a follow-up receives Bad Request.
+    /// A refused fresh-token Continue uses the follow-up token and OSCORE
+    /// request binding. Accepted payloads resume on the original stream.
     /// Explicit Q responses require an ETag even when the body fits one datagram.
     /// Metadata is bounded
     /// to 24 options and 512 encoded bytes; overflow fails before sending.
@@ -2808,8 +2839,10 @@ where
     /// retry until its deadline; remote effects can already have happened. Never
     /// re-run durable work on a send failure. OSCORE sequences are never rewound.
     /// A bodyless repair for a tagged NON write receives 5.03 while its
-    /// deferred result is pending. Once the Q snapshot exists, it can be
-    /// repaired even if the caller still needs to retry completion.
+    /// deferred result is pending. Once a Q-Block2 snapshot exists for a
+    /// tagged NON write or a whole-body GET or FETCH without Observe,
+    /// matching repairs can use it before the caller retries completion.
+    /// Serving those requests leaves the handle and its deadline unchanged.
     /// Retries must preserve the retained body, ETag, code and options;
     /// an error or Valid response cannot replace that attempted representation.
     /// Initial Q-Block2 deferral retains at most ten ordered, equal-size selectors.
@@ -3141,8 +3174,16 @@ where
                 t.terminal_deadline().is_some_and(|due| now_ms >= due)
             }) {
                 if expired {
-                    // Advanced caller pins defer reclamation until their release.
-                    let _ = engine.release_tx_body(id);
+                    if let Some(mut t) = engine.tx_body_transfer(id)
+                        && t.selecting_q2()
+                        && !t.temporary_q2()
+                    {
+                        t.finish_q2_selection();
+                        engine.storage_mut().set_tx_body_transfer(id, t)?;
+                    } else {
+                        // Advanced caller pins defer reclamation until their release.
+                        let _ = engine.release_tx_body(id);
+                    }
                 }
                 remaining -= 1;
                 if remaining == 0 {
@@ -3228,7 +3269,7 @@ where
         }
     }
 
-    progress_q_observe(engine, io, ids, oscore, now_ms)?;
+    progress_q_observe(engine, io, ids, oscore, deferred, now_ms)?;
 
     // Claim after ingress. Replacement registrations start with no pending
     // signal, so a reused slot cannot inherit the old relation's opportunity.
@@ -3356,12 +3397,19 @@ fn control_q_observe<S: Storage + BodySlots>(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[coaptic_io::dual_io(progress_q_observe_async, bound(crate::app::async_server::ProtocolIo), calls(issue_q_window => issue_q_window_async, completion_time => async_server::completion_time_async))]
-fn progress_q_observe<S, T, const REQUESTS: usize>(
+#[coaptic_io::dual_io(progress_q_observe_async, bound(crate::app::async_server::ProtocolIo), calls(issue_q_window => issue_q_window_async, completion_time => async_server::completion_time_async, q_repair::resume => q_repair::resume_async, q_repair::resume_deferred => q_repair::resume_deferred_async))]
+fn progress_q_observe<
+    S,
+    T,
+    Snap: response::DeferredSnapshotSlot,
+    const DEFERRED: usize,
+    const REQUESTS: usize,
+>(
     engine: &mut Engine<S>,
     io: &mut T,
     ids: &mut AppIds,
     oscore: &mut oscore::Field<REQUESTS, S::Token>,
+    deferred: &DeferredTable<DEFERRED, S::Token, Snap>,
     now_ms: u64,
 ) -> Result<(), Error<T::Error>>
 where
@@ -3372,9 +3420,10 @@ where
         let id = SlotId::from_index(index);
         let eligible = engine
             .with_tx_body_transfer(id, |transfer| {
-                transfer.q_observe_confirmable()
+                ((transfer.q_observe_confirmable()
                     && transfer.q_observe_pending_mid().is_none()
-                    && !transfer.is_complete()
+                    && !transfer.is_complete())
+                    || q_repair::due(transfer).is_some_and(|due| now_ms >= due))
                     && oscore::route_allowed(oscore, transfer.endpoint())
             })
             .unwrap_or(false);
@@ -3384,6 +3433,14 @@ where
         let Some(transfer) = engine.tx_body_transfer(id) else {
             continue;
         };
+        if q_repair::due(&transfer).is_some_and(|due| now_ms >= due) {
+            if transfer.deferred_q2_due().is_some() {
+                q_repair::resume_deferred(engine, io, ids, now_ms, id, transfer, deferred, oscore)?;
+            } else {
+                q_repair::resume(engine, io, ids, now_ms, id, transfer, oscore)?;
+            }
+            continue;
+        }
         if observe_endpoint_held(engine, transfer.endpoint(), now_ms) {
             continue;
         }
@@ -3429,6 +3486,7 @@ where
             id,
             oscore,
             &mut None,
+            None,
         )?;
         let now_ms = completion_time(io, now_ms);
         let _ = engine.record_observe_notify(
@@ -3763,6 +3821,7 @@ struct RequestOptions<'a> {
     block1: Option<BlockValue>,
     block2: Option<BlockValue>,
     q_block2: Option<BlockValue>,
+    last_q_num: u32,
     additional_q: crate::message::OptionTail<'a>,
     q_block1: Option<Result<BlockValue, crate::error::ValueError>>,
     observe: Option<Result<u32, crate::error::ValueError>>,
@@ -3787,7 +3846,6 @@ fn request_options<'a, K: OwnedToken, const REQUESTS: usize>(
         ..Default::default()
     };
     let mut format = false;
-    let mut previous_q: Option<BlockValue> = None;
     let mut q_start = false;
     for (tail, option) in parsed.options().positioned() {
         match option.number() {
@@ -3830,9 +3888,10 @@ fn request_options<'a, K: OwnedToken, const REQUESTS: usize>(
                     continue;
                 };
                 result.bad_option |= value.is_bert();
-                result.valid_q_selections &= previous_q
-                    .is_none_or(|last| value.num() > last.num() && value.szx() == last.szx());
-                previous_q = Some(value);
+                result.valid_q_selections &= result.q_block2.is_none_or(|first| {
+                    value.num() > result.last_q_num && value.szx() == first.szx()
+                });
+                result.last_q_num = value.num();
                 if result.q_block2.is_some() && result.additional_q.is_empty() {
                     result.additional_q = tail;
                 }
@@ -4091,13 +4150,17 @@ where
             return outcome;
         }
         Ingress::EmptyControl { is_ack, mid } => {
-            let Some((peer, exchange, pending_tx)) =
-                control_route(engine, deferred, peer, mid, now_ms)
-            else {
-                // RFC 9177 §4.3. An unauthenticated Reset cannot discard a
-                // protected upload. Those retain their bounded retry timer.
-                if !is_ack && !oscore::is_active(oscore) {
-                    engine.reject_q1_report(peer, mid, now_ms);
+            let route = control_route(engine, deferred, peer, mid, now_ms);
+            let ControlRoute::Delivery(peer, exchange, pending_tx, observation) = route else {
+                if !is_ack && route == ControlRoute::Unclaimed {
+                    let result = reject_retained_q_observe(engine, deferred, peer, mid, now_ms);
+                    // RFC 9177 §4.3. Protected uploads retain their bounded
+                    // retry timer on unauthenticated Reset.
+                    if matches!(result, Ok(false)) && !oscore::is_active(oscore) {
+                        engine.reject_q1_report(peer, mid, now_ms);
+                    }
+                    let _ = engine.release_rx(rx);
+                    return result.map(|_| ()).map_err(Error::Slot);
                 }
                 let _ = engine.release_rx(rx);
                 return Ok(());
@@ -4135,7 +4198,7 @@ where
             }
             if is_ack {
                 let _ = engine.ack_observe_con(mid, peer);
-            } else {
+            } else if let Some(observation) = observation {
                 // Delayed RST: retire the exact current packet before detaching its
                 // relation. A pinned packet refuses with both owners intact.
                 if let Some(interest) = engine.superseded_observe_notify(mid, peer)
@@ -4149,7 +4212,11 @@ where
                 // RST identifies a server notification by MID and endpoint. Its
                 // request reference belongs to the removed server interest;
                 // outgoing client bindings may independently use the same Token.
-                if let Some(interest) = engine.reject_observe_notify(mid, peer) {
+                // Reuse the time-checked match. A new exchange may now
+                // have the same MID as a long-lived relation's old NON.
+                if let Some(key) = engine.with_observe_interest(observation, |row| row.key())
+                    && let Some(interest) = engine.take_observe(key)
+                {
                     release_observe_response_body(engine, interest);
                 }
             }
@@ -4605,14 +4672,13 @@ where
     }
 
     let assembled = assemble_inbound_body(engine, peer, now_ms, &parsed, oscore_req, &options);
-    let body_owner = async_server::BodyOwner::incoming(
-        engine,
-        match assembled {
-            InboundBody::Complete(id) => Some(id),
-            _ => None,
-        },
-    );
-    let engine = &mut *body_owner.engine;
+    let body_owner;
+    let engine = if let InboundBody::Complete(id) = assembled {
+        body_owner = async_server::BodyOwner::incoming(engine, id);
+        &mut *body_owner.engine
+    } else {
+        engine
+    };
 
     match assembled {
         InboundBody::Continue => {
@@ -4711,16 +4777,23 @@ where
             .unwrap_or(false),
         _ => false,
     };
+    let plain_read = parsed.code().is_safe()
+        && (parsed.code() == Code::FETCH || parsed.payload().is_empty())
+        && options.observe.is_none()
+        && options.block1.is_none()
+        && options.q_block1.is_none();
     let q_request = q_block2.map(|first| QBlock2Request {
         first,
         additional: options.additional_q,
-        snapshot_options: ((parsed.code() == Code::GET
-            && parsed.payload().is_empty()
-            && options.observe.is_none()
-            && options.block1.is_none()
-            && options.q_block1.is_none())
-            || tagged_write)
-            .then_some(parsed.options()),
+        exclusion: if options.additional_q.is_empty() {
+            0
+        } else {
+            DeferredSelection::selection_exclusion(
+                &parsed,
+                assembled.payload(engine, parsed.payload()),
+            )
+        },
+        snapshot_request: (plain_read || tagged_write).then(|| parsed.selection()),
         restore_if_none_match: tagged_write
             && retained_condition
             && options
@@ -4770,8 +4843,9 @@ where
         }
     }
 
-    // RFC 7959 §3.4 and RFC 9177 §§4.4–4.5. A later GET has its own token. Only an
-    // exact, unique representation at this peer may supply its bytes.
+    // RFC 7959 §3.4 and RFC 9177 §§4.4–4.5. A fresh token can select
+    // only a unique matching representation at this peer. Q-Block2
+    // NUM=0 with M clear can repair the first block, even in a list.
     let snapshot = if write_lookup
         && deferred.rows.iter().flatten().any(|row| {
             !row.completed
@@ -4785,7 +4859,9 @@ where
         RetainedSnapshot::Unavailable
     } else if write_lookup
         || (meta.block2.is_some_and(|block| block.num() > 0)
-            || meta.q_block2.is_some_and(|block| block.num() > 0))
+            || meta
+                .q_block2
+                .is_some_and(|block| block.num() > 0 || !block.more()))
             && options.observe.is_none()
             && matches!(parsed.code(), Code::GET | Code::FETCH)
             && (parsed.code() == Code::FETCH || parsed.payload().is_empty())
@@ -4794,22 +4870,47 @@ where
     } else {
         RetainedSnapshot::NotSelected
     };
-    let owner = if matches!(snapshot, RetainedSnapshot::NotSelected)
-        && (meta.block2.is_some() || meta.q_block2.is_some())
-        && options.observe.is_none()
-    {
+    let selects_body =
+        (meta.block2.is_some() || meta.q_block2.is_some()) && options.observe.is_none();
+    let owner = if matches!(snapshot, RetainedSnapshot::NotSelected) && selects_body {
         response_transfer_for(engine, BlockKey::new(meta.token, peer))
     } else {
         None
     };
+    // A successful handler response also looks up outgoing bodies by
+    // token. Omitting block options must not bypass a borrowed window.
+    let busy = if selects_body {
+        owner.as_ref().is_some_and(|(_, t)| t.selecting_q2())
+    } else {
+        tx_body_slots_to_scan(engine).any(|index| {
+            engine
+                .with_tx_body_transfer(SlotId::from_index(index), |t| {
+                    t.endpoint() == peer
+                        && t.token() == meta.token
+                        && (t.selecting_q2() || t.temporary_q2())
+                })
+                .unwrap_or(false)
+        })
+    };
+    // A repeated NON on the active selection's token must not terminate
+    // the exchange with an error or postpone the remaining response sets.
+    if meta.ty == Type::NonConfirmable && busy {
+        if let InboundBody::Complete(id) = assembled {
+            let _ = engine.release_rx_body(id);
+        }
+        let _ = engine.release_rx(rx);
+        return Ok(());
+    }
     // Even if the handler must reconstruct missing reply options, a known
     // selection mismatch must not consume or advance this token's body.
     let mut retry_plain = false;
-    let snapshot = if write_lookup
-        && owner
-            .as_ref()
-            .is_some_and(|(_, t)| t.plain_q_snapshot() && t.notification_metadata().is_none())
+    let snapshot = if busy
+        || (write_lookup
+            && owner
+                .as_ref()
+                .is_some_and(|(_, t)| t.plain_q_snapshot() && t.notification_metadata().is_none()))
     {
+        // A one-off selection borrows the window until its last send.
         RetainedSnapshot::Unavailable
     } else if let Some((id, transfer)) = owner.as_ref()
         && transfer.plain_q_snapshot()
@@ -4820,8 +4921,8 @@ where
             snapshot_matches(engine, *id, transfer, &key, &parsed, assembled, &meta)
         } else {
             meta.request == Code::GET
-                && plain_q_options(transfer, &meta)
-                    .and_then(|options| DeferredSelection::omitted_key(meta.request, options))
+                && plain_q_request(transfer, &meta)
+                    .and_then(DeferredSelection::omitted_key)
                     .is_some_and(|value| Some(value) == transfer.plain_q_exclusion())
         };
         if matches {
@@ -4879,13 +4980,30 @@ where
             || snapshot_matches(
                 engine, body, &transfer, &expected, &parsed, assembled, &meta,
             );
+        // Selectors are strictly increasing at one SZX. Check the largest
+        // start before an ACK, payload or repair can change the live stream.
+        // A fresh Continue on a retained read has its own refusal exchange.
+        // The original token still uses the window acknowledgement rules.
+        let past_end = meta.q_block2.is_some_and(|q| {
+            q.szx() == transfer.szx()
+                && (!meta.q_continue()
+                    || (selected_snapshot.is_some()
+                        && meta.request.is_safe()
+                        && transfer.plain_q_snapshot()))
+                && transfer.q2_repair().is_none()
+                && !transfer.q_observe_confirmable()
+                && matches!(
+                    transfer.reissue_q_outgoing(options.last_q_num),
+                    Err(BlockTransferError::Gap)
+                )
+        });
         let header_len = usize::from(transfer.plain_q_header_len());
-        let header = if matches && header_len != 0 {
+        let header = if matches && !past_end && header_len != 0 {
             plain_q_header(&mut expected, engine.storage_mut(), body, header_len)
         } else {
             None
         };
-        let outcome = if !matches {
+        let outcome = if !matches || past_end {
             send_response(
                 engine,
                 io,
@@ -4927,8 +5045,14 @@ where
                 ids.next_for(engine, io, now_ms)?
             };
             if meta.q_block2.is_some() && transfer.role() == BlockRole::OutgoingQBlock2 {
-                issue_q_followup(
+                let progress = NonObserveProgress {
                     engine,
+                    body,
+                    now_ms,
+                    previous: transfer.q_observe_last_mid(),
+                };
+                issue_q_followup(
+                    progress.engine,
                     io,
                     ids,
                     now_ms,
@@ -5031,30 +5155,12 @@ where
             } else if meta.q_block2.is_some() {
                 let response = retained.response();
                 let row = deferred.rows[index].as_ref().expect("matched snapshot");
-                let meta = if row.q_selectors.plain_stream && meta.q_continue() {
-                    SendResponse {
-                        token: row.meta.token,
-                        oscore: row.meta.oscore,
-                        ..meta
-                    }
-                } else {
-                    meta
-                };
+                let stream =
+                    (row.q_selectors.plain_stream && meta.q_continue()).then_some(&row.meta);
                 let ty = if meta.ty == Type::Confirmable {
                     Type::Acknowledgement
                 } else {
                     Type::NonConfirmable
-                };
-                let meta = if ty == Type::NonConfirmable {
-                    SendResponse {
-                        mid: match ids.next_for(engine, io, now_ms) {
-                            Ok(mid) => mid,
-                            Err(e) => break 'reply Err(e),
-                        },
-                        ..meta
-                    }
-                } else {
-                    meta
                 };
                 match issue_deferred_q(
                     engine,
@@ -5065,7 +5171,7 @@ where
                     &response,
                     ty,
                     body,
-                    None,
+                    DeferredQIssue::Followup(stream),
                     oscore,
                     dedup_closed,
                 ) {
@@ -5270,14 +5376,12 @@ where
         && dispatch.is_some()
         && deferred_lifetime_ms != 0
         && (options.observe.is_none() || deferred_observe.is_some());
-    let plain_stream = if can_defer && let Some((options, restore)) = meta.plain_q_stream_options()
+    let plain_stream = if can_defer && let Some((request, restore)) = meta.plain_q_stream_request()
     {
         // An oversized plain key must not fall back to the narrower Observe
         // selection, which can omit a Request-Tag or validator.
-        selection.encoded = Some(
-            DeferredSelection::plain_q(meta.request, options, restore)
-                .ok_or(EncodeError::BufferTooSmall),
-        );
+        selection.encoded =
+            Some(DeferredSelection::plain_q(request, restore).ok_or(EncodeError::BufferTooSmall));
         true
     } else {
         false
@@ -5450,6 +5554,38 @@ where
             oscore,
             dedup_closed,
         )
+    };
+    // A full response pool must not abort the poll before other owners
+    // can send their due blocks. A separate classic response has already
+    // sent an empty ACK. A separate Q response leaves that to the Q sender.
+    let outcome = if matches!(&outcome, Err(Error::Block(BlockTransferError::Saturated)))
+        && matches!(meta.request, Code::GET | Code::FETCH)
+        && response.observe_seq().is_none()
+        && response.code().is_success()
+    {
+        let acknowledged = response.is_separate() && !meta.needs_q_transfer(&response);
+        admission::send_refusal(
+            engine,
+            io,
+            ids,
+            now_ms,
+            SendResponse {
+                ty: if acknowledged {
+                    Type::NonConfirmable
+                } else {
+                    meta.ty
+                },
+                block1: None,
+                block2: None,
+                q_block2: None,
+                q_request: None,
+                ..meta
+            },
+            oscore,
+            dedup_closed,
+        )
+    } else {
+        outcome
     };
     // An exact owner can need handler metadata when its entire snapshot
     // could not fit. A changed representation fails the identity check
@@ -5710,19 +5846,29 @@ fn bind_observe_format<S: Storage + ObserveSlots>(
 }
 
 // Cancellation can follow a committed Q packet while a later send is pending.
-// Bind before BodyOwner releases the only retained representation metadata.
-type OutgoingVisibility<'a, S> = (&'a mut bool, fn(&mut Engine<S>, SlotId));
+// Save the delivery before releasing the temporary response body.
+type OutgoingVisibility<'a, S> = (&'a mut bool, fn(&mut Engine<S>, SlotId, u64));
 
-fn bind_cancelled_q_format<S: Storage + ObserveSlots + BodySlots>(
+fn release_interrupted_q_update<S: Storage + ObserveSlots + BodySlots>(
     engine: &mut Engine<S>,
     body: SlotId,
+    accepted_at: u64,
+) {
+    retain_interrupted_q_update(engine, body, accepted_at);
+    let _ = engine.release_tx_body(body);
+}
+
+fn retain_interrupted_q_update<S: Storage + ObserveSlots + BodySlots>(
+    engine: &mut Engine<S>,
+    body: SlotId,
+    accepted_at: u64,
 ) {
     let Some(transfer) = engine.tx_body_transfer(body) else {
         return;
     };
-    if transfer.q_observe_last_mid().is_none() {
+    let Some(mid) = transfer.q_observe_last_mid() else {
         return;
-    }
+    };
     let Some((code, format, _)) = transfer.notification_metadata() else {
         return;
     };
@@ -5733,7 +5879,17 @@ fn bind_cancelled_q_format<S: Storage + ObserveSlots + BodySlots>(
     else {
         return;
     };
-    let _ = bind_observe_format(engine, interest, code, format);
+    if bind_observe_format(engine, interest, code, format).is_ok()
+        && code.is_success()
+        && !transfer.q_observe_confirmable()
+        && engine
+            .record_observe_notify(key, accepted_at, mid, false)
+            .is_some()
+    {
+        // A visible serial cannot be rolled back to resend a different value.
+        // Leave one pending update behind the accepted packet's pacing hold.
+        engine.signal_observe(key);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6168,6 +6324,13 @@ fn observe_endpoint_held<S: Storage + ObserveSlots + PendingCons>(
         || pending_endpoint_held(engine, endpoint.physical())
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum ControlRoute {
+    Delivery(Endpoint, Option<SlotId>, Option<SlotId>, Option<SlotId>),
+    Unclaimed,
+    Unavailable,
+}
+
 // Empty control messages carry no protected recipient ID or Token. Resolve
 // only a unique retained outgoing MID at the physical endpoint.
 fn control_route<
@@ -6180,11 +6343,12 @@ fn control_route<
     peer: Endpoint,
     mid: MessageId,
     now_ms: u64,
-) -> Option<(Endpoint, Option<SlotId>, Option<SlotId>)> {
+) -> ControlRoute {
     let mut found = None;
     let mut ambiguous = false;
     let mut exchange = None;
     let mut pending_tx = None;
+    let mut observation = None;
     let mut unsent_matched = false;
     let peer_physical = peer.physical();
     if engine.has_pending_cons() {
@@ -6258,14 +6422,14 @@ fn control_route<
             if let Some(endpoint) = engine.with_observe_interest(SlotId::from_index(i), |row| {
                 (!row.key().is_client()
                     && (row.lifetime().and_then(|life| life.con_mid()) == Some(mid)
-                        || row
-                            .notify_hold()
-                            .is_some_and(|hold| hold.message_id() == Some(mid))
+                        || row.control_mid(now_ms) == Some(mid)
                         || row.superseded_con_mids().contains(&mid)))
                 .then(|| row.endpoint())
             }) {
-                if let Some(endpoint) = endpoint {
-                    accept(endpoint);
+                if let Some(endpoint) = endpoint
+                    && accept(endpoint)
+                {
+                    observation.get_or_insert(SlotId::from_index(i));
                 }
                 remaining -= 1;
                 if remaining == 0 {
@@ -6286,10 +6450,86 @@ fn control_route<
         }
     }
     if ambiguous {
-        None
+        ControlRoute::Unavailable
+    } else if let Some(peer) = found {
+        ControlRoute::Delivery(peer, exchange, pending_tx, observation)
+    } else if unsent_matched {
+        ControlRoute::Unavailable
     } else {
-        found.map(|peer| (peer, exchange, pending_tx))
+        ControlRoute::Unclaimed
     }
+}
+
+// Only otherwise unclaimed Resets can refer to a retained NON block.
+// Require a unique snapshot and agreement with the current interest.
+// A pacing-only hold cannot inherit another relation's Reset history.
+fn reject_retained_q_observe<
+    S: AppStorage,
+    Snap: response::DeferredSnapshotSlot,
+    const D: usize,
+>(
+    engine: &mut Engine<S>,
+    deferred: &mut DeferredTable<D, S::Token, Snap>,
+    peer: Endpoint,
+    mid: MessageId,
+    now_ms: u64,
+) -> Result<bool, crate::storage::SlotError> {
+    if engine.observe_occupied_hint() == Some(0) {
+        return Ok(false);
+    }
+    let mut owner = None;
+    for index in tx_body_slots_to_scan(engine) {
+        let body = SlotId::from_index(index);
+        let Some(Some((key, latest))) = engine.with_tx_body_transfer(body, |transfer| {
+            if transfer.endpoint().physical() != peer.physical() {
+                return None;
+            }
+            let latest = transfer.matching_q_observe_mid(mid, now_ms)?;
+            Some((
+                ObserveKey::new(transfer.token(), transfer.endpoint()),
+                latest,
+            ))
+        }) else {
+            continue;
+        };
+        if owner.is_some() {
+            // Ambiguity also precludes applying this Reset to an upload.
+            return Ok(true);
+        }
+        owner = Some((body, key, latest));
+    }
+    let Some((body, key, latest)) = owner else {
+        return Ok(false);
+    };
+    // A deferred completion installs its relation before sending. It may
+    // be interrupted between accepted packets, before the final hold.
+    if !deferred.is_empty() {
+        for index in 0..D {
+            if let Some(row) = deferred.rows[index].as_ref()
+                && row
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.0 == body)
+                && deferred_observe_owner(engine, row).is_some_and(|owner| owner.key() == key)
+            {
+                retire_deferred_observe(engine, row)?;
+                deferred.rows[index] = None;
+                deferred.present[index] = false;
+                return Ok(true);
+            }
+        }
+    }
+    let hold = engine
+        .lookup_observe(key)
+        .and_then(|id| engine.with_observe_interest(id, |row| row.notify_hold()))
+        .flatten();
+    if matches!(hold, Some(crate::storage::ObserveNotifyHold::Non { message_id: Some(sent), .. }) if sent == latest)
+    {
+        engine.release_tx_body(body)?;
+        engine.take_observe(key);
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6386,7 +6626,7 @@ where
             oscore,
             &mut None,
             false,
-            Some((&mut visible, bind_cancelled_q_format::<S>)),
+            Some((&mut visible, release_interrupted_q_update::<S>)),
         );
         let ambiguous = match &outcome {
             Err(error) => {
@@ -7074,17 +7314,17 @@ fn plain_q_header<'a, S: BodySlots>(
     Some(crate::message::Options::new(&bytes[..len]))
 }
 
-fn plain_q_options<'a, K: OwnedToken>(
+fn plain_q_request<'a, K: OwnedToken>(
     _transfer: &crate::storage::BlockTransfer<K>,
     meta: &SendResponse<'a, K>,
-) -> Option<crate::message::Options<'a>> {
+) -> Option<crate::message::MessageSelection<'a>> {
     #[cfg(feature = "oscore")]
     if _transfer.oscore_request.as_ref().map(|(_, req)| req.kid())
         != meta.oscore.as_ref().map(|req| req.kid())
     {
         return None;
     }
-    meta.q_request?.snapshot_options.clone()
+    meta.q_request?.snapshot_request
 }
 
 fn snapshot_matches<S: BodySlots>(
@@ -7102,9 +7342,9 @@ fn snapshot_matches<S: BodySlots>(
     }
     let plain = q && transfer.q_observe_sequence().is_none();
     if plain
-        && (plain_q_options(transfer, meta).is_none()
+        && (plain_q_request(transfer, meta).is_none()
             || !matches!(assembled, InboundBody::None)
-            || !parsed.payload().is_empty())
+            || (parsed.code() != Code::FETCH && !parsed.payload().is_empty()))
     {
         return false;
     }
@@ -7116,7 +7356,10 @@ fn snapshot_matches<S: BodySlots>(
         else {
             return false;
         };
-        (spare.get(..usize::from(u16::from_be_bytes(*size))), &[][..])
+        (
+            spare.get(..usize::from(u16::from_be_bytes(*size))),
+            parsed.payload(),
+        )
     } else {
         (
             selection.bytes.get(..usize::from(selection.len)),
@@ -7153,6 +7396,7 @@ fn retained_snapshot<
     let mut matching = RetainedSnapshot::NotSelected;
     let mut unresolved = false;
     let mut exclusion = None;
+    let mut busy_key = None;
     let role = if meta.q_block2.is_some() {
         BlockRole::OutgoingQBlock2
     } else {
@@ -7183,12 +7427,32 @@ fn retained_snapshot<
             } else {
                 RetainedSnapshot::Unavailable
             }
+        } else if let Some(busy) = transfer.q2_selection_exclusion() {
+            #[cfg(feature = "oscore")]
+            if transfer.oscore_request.as_ref().map(|(_, r)| r.kid())
+                != meta.oscore.as_ref().map(|r| r.kid())
+            {
+                continue;
+            }
+            let incoming = busy_key.get_or_insert_with(|| {
+                meta.q_request.filter(|r| r.repeated()).map_or_else(
+                    || {
+                        DeferredSelection::selection_exclusion(
+                            parsed,
+                            assembled.payload(engine, parsed.payload()),
+                        )
+                    },
+                    |r| r.exclusion,
+                )
+            });
+            unresolved |= *incoming == busy;
+            continue;
         } else if let Some(omitted) = transfer.plain_q_exclusion() {
             // Only an oversized request could have lost its key. Check once
             // per request, even when more than one owner lacks a complete key.
-            if !unresolved && let Some(options) = plain_q_options(&transfer, meta) {
-                let incoming = exclusion
-                    .get_or_insert_with(|| DeferredSelection::omitted_key(meta.request, options));
+            if !unresolved && let Some(request) = plain_q_request(&transfer, meta) {
+                let incoming =
+                    exclusion.get_or_insert_with(|| DeferredSelection::omitted_key(request));
                 unresolved = *incoming == Some(omitted);
             }
             continue;
@@ -7270,6 +7534,36 @@ fn retain_classic_observe_selection<S: Storage + BodySlots>(
     Ok(())
 }
 
+// A later send can suspend after one or more NON blocks have committed.
+// Keep Reset authority on the last accepted MID even if the future is
+// dropped, or if the original notification still holds the endpoint.
+struct NonObserveProgress<'a, S: Storage + BodySlots + ObserveSlots> {
+    engine: &'a mut Engine<S>,
+    body: SlotId,
+    now_ms: u64,
+    previous: Option<MessageId>,
+}
+
+impl<S: Storage + BodySlots + ObserveSlots> Drop for NonObserveProgress<'_, S> {
+    fn drop(&mut self) {
+        let Some(previous) = self.previous else {
+            return;
+        };
+        let Some(Some((key, mid))) = self.engine.with_tx_body_transfer(self.body, |body| {
+            let mid = body.q_observe_last_mid()?;
+            (mid != previous && !body.q_observe_confirmable())
+                .then(|| (ObserveKey::new(body.token(), body.endpoint()), mid))
+        }) else {
+            return;
+        };
+        if let Some(id) = self.engine.lookup_observe(key) {
+            self.engine
+                .storage_mut()
+                .update_observe_interest(id, |row| row.advance_non_mid(previous, mid, self.now_ms));
+        }
+    }
+}
+
 fn record_q_observe_sent<S: Storage + BodySlots + ObserveSlots>(
     engine: &mut Engine<S>,
     key: BlockKey<S::Token>,
@@ -7340,7 +7634,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-#[coaptic_io::dual_io(issue_q_followup_async, bound(crate::app::async_server::ProtocolIo), calls(admission::send_refusal => admission::send_refusal_async, q_response_mid => q_response_mid_async, issue_q_window => issue_q_window_async, issue_q_selection => issue_q_selection_async))]
+#[coaptic_io::dual_io(issue_q_followup_async, bound(crate::app::async_server::ProtocolIo), calls(admission::send_refusal => admission::send_refusal_async, q_response_mid => q_response_mid_async, issue_q_window => issue_q_window_async, issue_q_selection => issue_q_selection_async, q_repair::start => q_repair::start_async))]
 fn issue_q_followup<S, T, const REQUESTS: usize>(
     engine: &mut Engine<S>,
     io: &mut T,
@@ -7367,6 +7661,30 @@ where
         return Err(Error::Block(BlockTransferError::SzxMismatch));
     }
     let continuation = !transfer.q_observe_confirmable() && meta.q_continue();
+    if transfer.q2_repair().is_some() && (!continuation || transfer.temporary_q2()) {
+        // Older NON feedback can cross the pending response. An error on
+        // either active token would terminate that exchange at the client.
+        if meta.ty == Type::NonConfirmable
+            && (meta.token == transfer.token() || q_repair::owns(&transfer, meta.token))
+        {
+            return Ok(());
+        }
+        return admission::send_refusal(
+            engine,
+            io,
+            ids,
+            now_ms,
+            SendResponse {
+                block1: None,
+                block2: None,
+                q_block2: None,
+                q_request: None,
+                ..meta
+            },
+            oscore,
+            closed,
+        );
+    }
     let response = if continuation
         && response.code().is_success()
         && let Some(sequence) = transfer.q_observe_sequence()
@@ -7387,13 +7705,21 @@ where
     } else {
         meta
     };
-    if continuation && transfer.q_observe_sequence().is_none() && q.num() >= transfer.window_base()
+    // A live notification also has a timer. An early Continue for its
+    // next set advances the same cursor, so the timer cannot repeat it.
+    // Selective and completed notifications remain independently readable.
+    let width = u32::from(crate::storage::BlockTransfer::MAX_PAYLOADS);
+    let advances_observe = transfer.q2_window_due().is_some()
+        && (q.num() == transfer.window_base()
+            || (q.num() == transfer.window_base() + width
+                && transfer.window_mask().count_ones() == width));
+    if continuation
+        && (transfer.q_observe_sequence().is_none() || advances_observe)
+        && q.num() >= transfer.window_base()
     {
         if q.num() > transfer.window_base() {
             advance_q_response(engine, body, transfer, q.num(), now_ms)?;
-        } else if transfer.window_mask().count_ones()
-            == u32::from(crate::storage::BlockTransfer::MAX_PAYLOADS)
-        {
+        } else if transfer.window_mask().count_ones() == width {
             return issue_q_selection(
                 engine, io, ids, now_ms, &meta, &response, ty, body, oscore, closed,
             );
@@ -7401,7 +7727,7 @@ where
         // A send can stop part way through the acknowledged window. Retry
         // from the first uncommitted payload without acknowledging twice.
         return issue_q_window(
-            engine, io, ids, now_ms, &meta, &response, ty, body, oscore, closed,
+            engine, io, ids, now_ms, &meta, &response, ty, body, oscore, closed, None,
         );
     }
     if transfer.q_observe_confirmable() {
@@ -7465,18 +7791,24 @@ where
             body,
             oscore,
             closed,
+            None,
         );
     }
     // The complete immutable snapshot already owns every range. A Continue
     // selects one bounded window, including after an initial M=0 selection;
     // it need not infer delivery from the server's local issue bitmap.
+    if meta.paced_selection() {
+        return q_repair::start(
+            engine, io, ids, now_ms, meta, &response, ty, false, body, transfer, oscore, closed,
+        );
+    }
     issue_q_selection(
         engine, io, ids, now_ms, &meta, &response, ty, body, oscore, closed,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-#[coaptic_io::dual_io(start_outgoing_async, bound(crate::app::async_server::ProtocolIo), calls(issue_borrowed_classic => issue_borrowed_classic_async, issue_observe_preferred => issue_observe_preferred_async, issue_classic => issue_classic_async, issue_q_selection => issue_q_selection_async, issue_q_window => issue_q_window_async))]
+#[coaptic_io::dual_io(start_outgoing_async, bound(crate::app::async_server::ProtocolIo), calls(issue_borrowed_classic => issue_borrowed_classic_async, issue_observe_preferred => issue_observe_preferred_async, issue_classic => issue_classic_async, issue_q_selection => issue_q_selection_async, issue_q_window => issue_q_window_async, q_repair::start => q_repair::start_async))]
 fn start_outgoing<S, T, const REQUESTS: usize>(
     engine: &mut Engine<S>,
     io: &mut T,
@@ -7538,8 +7870,10 @@ where
         }
         Err(e) => return Err(Error::Block(e)),
     };
-    let mut body_owner = async_server::BodyOwner::outgoing(engine, id)
-        .with_before_release(visible.as_ref().map(|(_, hook)| *hook));
+    let mut body_owner = async_server::BodyOwner::outgoing(engine, id);
+    if let Some((_, release)) = &visible {
+        body_owner.set_release(*release);
+    }
     let engine = &mut *body_owner.engine;
     if meta.q_block2.is_some()
         && (response.observe_seq().is_some() || !response.code().is_success())
@@ -7566,12 +7900,18 @@ where
     }
     let selective = meta.q_block2.is_some_and(|q| !q.more() || q.num() != 0)
         || meta.q_request.is_some_and(QBlock2Request::repeated);
+    let paced =
+        meta.paced_selection() && response.observe_seq().is_none() && response.code().is_success();
     // A write cannot be replayed to reconstruct even one lost payload.
-    // A GET only needs a snapshot to resume across payload-set boundaries.
-    let retained_write = if meta.ty == Type::NonConfirmable
+    // GET and FETCH only need a snapshot across payload-set boundaries.
+    // A whole-body CON read also sends separate NON payloads after the
+    // empty ACK. Keep the same selection and stream identity for both.
+    let retained_write = if (meta.ty == Type::NonConfirmable
+        || (meta.request.is_safe() && !selective))
         && let Some(request) = meta.q_request
-        && let Some(options) = request.snapshot_options.clone()
-        && (meta.request != Code::GET
+        && let Some(snapshot) = request.snapshot_request
+        && ((paced && meta.request == Code::GET)
+            || !meta.request.is_safe()
             || (!selective
                 && response.payload().len()
                     > usize::from(request.first.size())
@@ -7583,8 +7923,7 @@ where
         let mut header_len = 0;
         let mut exclusion = None;
         if let Some(mut selection) = DeferredSelection::for_plain_body(
-            meta.request,
-            options.clone(),
+            snapshot,
             request.restore_if_none_match,
             engine.storage_mut(),
             id,
@@ -7603,14 +7942,20 @@ where
                     response.format(),
                     response.max_age_secs(),
                 );
+            } else if meta.request == Code::FETCH {
+                return Err(Error::Block(BlockTransferError::Saturated));
             }
             transfer.retain_observe_selection(Some(selection.stored()));
+        } else if meta.request == Code::FETCH {
+            // The complete query must fit before exposing the first set.
+            // An option-only fingerprint cannot identify a FETCH payload.
+            return Err(Error::Block(BlockTransferError::Saturated));
         } else {
             // A fresh-token block-zero repair can look like a new empty write.
             // Keep a possible owner visible even when its key did not fit.
             exclusion = Some(DeferredSelection::plain_q_exclusion(
                 meta.request,
-                options,
+                snapshot.options(),
                 request.restore_if_none_match,
             ));
         }
@@ -7622,9 +7967,10 @@ where
             now_ms.saturating_add(u64::from(Transmission::EXCHANGE_LIFETIME_MS)),
             header_len,
             exclusion,
+            paced && meta.request == Code::GET,
         );
         engine.storage_mut().set_tx_body_transfer(id, transfer)?;
-        meta.request != Code::GET
+        !meta.request.is_safe()
     } else {
         false
     };
@@ -7632,9 +7978,39 @@ where
         // The handler has already applied the write. Its result belongs to
         // the expiry timer before the first potentially pending send.
         body_owner.disarm();
+    } else if visible.is_none() && !selective && meta.q_block2.is_some() && meta.request.is_safe() {
+        // A failed or cancelled first set can already be visible to the
+        // client. Keep only a resumable snapshot with an accepted payload.
+        body_owner.set_release(|engine, id, last_send| {
+            if let Some(mut transfer) = engine.tx_body_transfer(id)
+                && transfer.plain_q_snapshot()
+                && transfer.q2_window_due().is_some()
+            {
+                transfer.arm_q2_window(last_send, 0);
+                let _ = engine.storage_mut().set_tx_body_transfer(id, transfer);
+            } else {
+                let _ = engine.release_tx_body(id);
+            }
+        });
     }
     let engine = &mut *body_owner.engine;
-    let outcome = if selective {
+    let outcome = if paced {
+        let transfer = engine.tx_body_transfer(id).expect("started Q body");
+        q_repair::start(
+            engine,
+            io,
+            ids,
+            now_ms,
+            meta,
+            response,
+            ty,
+            !retained_write,
+            id,
+            transfer,
+            oscore_ctx,
+            dedup_closed,
+        )
+    } else if selective {
         issue_q_selection(
             engine,
             io,
@@ -7659,6 +8035,7 @@ where
             id,
             oscore_ctx,
             dedup_closed,
+            Some(&mut body_owner.accepted_at),
         )
     } else if response.observe_seq().is_some() && meta.block2.is_some_and(|b| b.num() == 0) {
         issue_observe_preferred(
@@ -7695,17 +8072,16 @@ where
             .tx_body_transfer(id)
             .is_some_and(|transfer| transfer.q_observe_last_mid().is_some());
     }
-    // A selective GET only needs a temporary body.
-    if !retained_write
-        && (outcome.is_err()
-            || (selective
-                && engine
-                    .tx_body_transfer(id)
-                    .is_none_or(|body| body.q_observe_sequence().is_none())))
+    // A selective GET only needs its temporary body until the final set.
+    // On error the owner runs the same cleanup as a cancelled future.
+    if outcome.is_ok()
+        && !(selective
+            && engine.tx_body_transfer(id).is_none_or(|body| {
+                body.q_observe_sequence().is_none() && body.q2_repair().is_none()
+            }))
     {
-        let _ = engine.release_tx_body(id);
+        body_owner.disarm();
     }
-    body_owner.disarm();
     outcome
 }
 
@@ -7891,11 +8267,16 @@ fn advance_q_response<S: Storage + BodySlots, E>(
 ) -> Result<(), Error<E>> {
     if transfer.plain_q_snapshot() {
         transfer.ack_q_window(num).map_err(Error::Block)?;
+        let paced = transfer.q2_window_due().is_some();
         transfer.remember_plain_q(
             now_ms.saturating_add(u64::from(Transmission::EXCHANGE_LIFETIME_MS)),
             transfer.plain_q_header_len(),
             transfer.plain_q_exclusion(),
+            false,
         );
+        if paced {
+            transfer.arm_q2_window(now_ms, 0);
+        }
         engine.storage_mut().set_tx_body_transfer(id, transfer)?;
     } else {
         engine.ack_q_block2(id, num).map_err(Error::Block)?;
@@ -7930,7 +8311,7 @@ impl ResponseContinuation {
 }
 
 #[allow(clippy::too_many_arguments)]
-#[coaptic_io::dual_io(continue_outgoing_async, bound(crate::app::async_server::ProtocolIo), calls(issue_classic => issue_classic_async, issue_q_selection => issue_q_selection_async, issue_q_window => issue_q_window_async))]
+#[coaptic_io::dual_io(continue_outgoing_async, bound(crate::app::async_server::ProtocolIo), calls(issue_classic => issue_classic_async, issue_q_selection => issue_q_selection_async, issue_q_window => issue_q_window_async, q_repair::start => q_repair::start_async))]
 fn continue_outgoing<S, T, const REQUESTS: usize>(
     engine: &mut Engine<S>,
     io: &mut T,
@@ -7957,6 +8338,25 @@ where
         Some((window_base, szx)) => {
             if meta.q_block2.is_some_and(|q| q.szx() != szx) {
                 return Err(Error::Block(BlockTransferError::SzxMismatch));
+            }
+            if meta.paced_selection() {
+                let transfer = engine
+                    .tx_body_transfer(id)
+                    .ok_or(Error::Block(BlockTransferError::NoTransfer))?;
+                return q_repair::start(
+                    engine,
+                    io,
+                    ids,
+                    now_ms,
+                    meta,
+                    response,
+                    ty,
+                    false,
+                    id,
+                    transfer,
+                    oscore_ctx,
+                    dedup_closed,
+                );
             }
             match meta.q_block2 {
                 Some(q)
@@ -8000,6 +8400,7 @@ where
                         id,
                         oscore_ctx,
                         dedup_closed,
+                        None,
                     )
                 }
                 None => issue_q_window(
@@ -8013,6 +8414,7 @@ where
                     id,
                     oscore_ctx,
                     dedup_closed,
+                    None,
                 ),
             }
         }
@@ -8273,7 +8675,11 @@ where
     if meta.no_response.suppresses(response.code()) {
         return Ok(());
     }
-    let plan = plan_deferred_q(selectors.iter(), response.payload().len()).map_err(Error::Block)?;
+    let mut plan =
+        plan_deferred_q(selectors.iter(), response.payload().len()).map_err(Error::Block)?;
+    plan.stream = matches!(meta.request, Code::GET | Code::FETCH)
+        && selectors.len == 1
+        && meta.q_block2.is_some_and(|q| q.num() == 0 && q.more());
     let key = response_block_key(meta.token, meta.dest, response)?;
     if response.etag_bytes().is_none() {
         return Err(Error::Block(BlockTransferError::MissingIdentity));
@@ -8313,23 +8719,28 @@ where
         response,
         Type::NonConfirmable,
         body,
-        Some(plan),
+        DeferredQIssue::Planned(plan),
         oscore,
         closed,
     )
 }
+
+enum DeferredQIssue<'a, K: OwnedToken> {
+    Planned(DeferredQPlan),
+    Followup(Option<&'a SendResponse<'static, K>>),
+}
+
+#[derive(Default)]
 struct DeferredQPlan {
     selected: [u32; crate::storage::BlockTransfer::MAX_PAYLOADS as usize],
     used: usize,
+    stream: bool,
 }
 fn plan_deferred_q(
     values: impl Iterator<Item = BlockValue>,
     length: usize,
 ) -> Result<DeferredQPlan, BlockTransferError> {
-    let mut plan = DeferredQPlan {
-        selected: [0; crate::storage::BlockTransfer::MAX_PAYLOADS as usize],
-        used: 0,
-    };
+    let mut plan = DeferredQPlan::default();
     for value in values {
         let size = usize::from(value.size());
         let start = value.num() as usize * size;
@@ -8360,7 +8771,7 @@ fn plan_deferred_q(
     Ok(plan)
 }
 #[allow(clippy::too_many_arguments)]
-#[coaptic_io::dual_io(issue_deferred_q_async, bound(crate::app::async_server::ProtocolIo), calls(q_response_mid => q_response_mid_async, finish_send => finish_send_async))]
+#[coaptic_io::dual_io(issue_deferred_q_async, bound(crate::app::async_server::ProtocolIo), calls(q_response_mid => q_response_mid_async, finish_send => finish_send_async, admission::send_refusal => admission::send_refusal_async, completion_time => async_server::completion_time_async))]
 fn issue_deferred_q<S, T, const REQUESTS: usize>(
     engine: &mut Engine<S>,
     io: &mut T,
@@ -8370,7 +8781,7 @@ fn issue_deferred_q<S, T, const REQUESTS: usize>(
     response: &Response<'_, S::Token>,
     first_ty: Type,
     body: SlotId,
-    plan: Option<DeferredQPlan>,
+    issue: DeferredQIssue<'_, S::Token>,
     oscore: &mut oscore::Field<REQUESTS, S::Token>,
     closed: &mut Option<DedupClosed>,
 ) -> Result<(), Error<T::Error>>
@@ -8384,16 +8795,98 @@ where
         .ok_or(Error::Block(BlockTransferError::NoTransfer))?
         .len();
     let size = usize::from(q.size());
-    let plan = match plan {
-        Some(plan) => plan,
-        None => if let Some(request) = meta.q_request {
-            plan_deferred_q(request.values(), length)
-        } else {
-            plan_deferred_q(core::iter::once(q), length)
+    let followup = matches!(issue, DeferredQIssue::Followup(_));
+    let (mut plan, stream) = match issue {
+        DeferredQIssue::Planned(plan) => (plan, None),
+        DeferredQIssue::Followup(stream) => {
+            let plan = if let Some(request) = meta.q_request {
+                plan_deferred_q(request.values(), length)
+            } else {
+                plan_deferred_q(core::iter::once(q), length)
+            }
+            .map_err(Error::Block)?;
+            (plan, stream)
         }
-        .map_err(Error::Block)?,
     };
-    for (step, &num) in plan.selected[..plan.used].iter().enumerate() {
+    let mut transfer = engine
+        .tx_body_transfer(body)
+        .ok_or(Error::Block(BlockTransferError::NoTransfer))?;
+    let active = transfer.deferred_q2_repair();
+    if active && !followup {
+        // A partially sent reply may still have a retryable handle.
+        return Err(Error::Block(BlockTransferError::Saturated));
+    }
+    if active
+        && meta.ty == Type::NonConfirmable
+        && (meta.token == transfer.token() || transfer.deferred_q2_token() == Some(meta.token))
+    {
+        return Ok(());
+    }
+    let width = u32::from(crate::storage::BlockTransfer::MAX_PAYLOADS);
+    let first = plan.selected[..plan.used]
+        .iter()
+        .take_while(|&&num| num / width == plan.selected[0] / width)
+        .count();
+    // These separate payloads are NON even after an empty ACK to a CON
+    // request. Pace the response sets according to their actual wire type.
+    let pace = first < plan.used && transfer.q_observe_sequence().is_none();
+    let cursor = transfer.deferred_q2_window();
+    // A Continue can cross a partially sent timer window. Start at the
+    // block containing the first unsent byte, even after a size change.
+    // Repairs and entirely older sets leave the cursor alone.
+    let resume_at = cursor
+        .filter(|_| followup && meta.q_continue())
+        .and_then(|next| {
+            let offset = next.num() as usize * usize::from(next.size());
+            (offset / size).checked_sub(q.num() as usize)
+        })
+        .filter(|&index| index < plan.used);
+    let advance = plan.stream || resume_at.is_some();
+    if active
+        || (pace
+            && transfer
+                .stage_deferred_q2(
+                    meta.token,
+                    q.szx(),
+                    meta.block1.is_some(),
+                    &plan.selected[first..plan.used],
+                )
+                .is_none())
+    {
+        return admission::send_refusal(
+            engine,
+            io,
+            ids,
+            now_ms,
+            SendResponse {
+                block1: None,
+                q_block2: None,
+                q_request: None,
+                ..meta
+            },
+            oscore,
+            closed,
+        );
+    }
+    if pace {
+        plan.used = first;
+        #[cfg(feature = "oscore")]
+        {
+            transfer.oscore_request = meta.oscore.map(|request| (meta.token, request));
+        }
+    }
+    // Only accepted Continue payloads belong to the original stream.
+    // A refusal answers the request with its own token and OSCORE binding.
+    let mut meta = meta;
+    if followup && first_ty == Type::NonConfirmable {
+        meta.mid = ids.next_for(engine, io, now_ms)?;
+    }
+    if let Some(stream) = stream {
+        meta.token = stream.token;
+        meta.oscore = stream.oscore;
+    }
+    let selected = &plan.selected[resume_at.unwrap_or(0)..plan.used];
+    for (step, &num) in selected.iter().enumerate() {
         let offset = num as usize * size;
         if offset >= length && step != 0 {
             break;
@@ -8435,10 +8928,26 @@ where
             return Err(error);
         }
         finish_send(engine, io, tx, meta.dest, None)?;
-        if let Some(mut transfer) = engine.tx_body_transfer(body)
-            && transfer.q_observe_sequence().is_some()
-        {
-            transfer.set_q_observe_last_mid(Some(mid));
+        // Initial completion is retryable as a whole through its handle.
+        // On later sets retain each accepted boundary so a failed send
+        // resumes at the first unsent block. A repair pauses this cursor.
+        if advance && (cursor.is_some() || step + 1 == selected.len()) {
+            let next = if end == length {
+                None
+            } else {
+                Some(BlockValue::new(num + 1, true, q.szx()).map_err(|_| Error::CommitAfterSend)?)
+            };
+            transfer.set_deferred_q2_window(next);
+            if next.is_some() {
+                transfer.arm_deferred_q2(completion_time(io, now_ms), ids.jitter());
+            }
+            engine
+                .storage_mut()
+                .set_tx_body_transfer(body, transfer)
+                .map_err(|_| Error::CommitAfterSend)?;
+        }
+        if transfer.q_observe_sequence().is_some() {
+            transfer.record_q_observe_non(mid, response.observe_seq().is_some(), now_ms);
             engine
                 .storage_mut()
                 .set_tx_body_transfer(body, transfer)
@@ -8448,11 +8957,18 @@ where
             break;
         }
     }
+    if pace || (!advance && cursor.is_some()) {
+        transfer.arm_deferred_q2(completion_time(io, now_ms), ids.jitter());
+        engine
+            .storage_mut()
+            .set_tx_body_transfer(body, transfer)
+            .map_err(|_| Error::CommitAfterSend)?;
+    }
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-#[coaptic_io::dual_io(issue_q_selection_async, bound(crate::app::async_server::ProtocolIo), calls(q_response_mid => q_response_mid_async, send_issued => send_issued_async))]
+#[coaptic_io::dual_io(issue_q_selection_async, bound(crate::app::async_server::ProtocolIo), calls(q_response_mid => q_response_mid_async, send_issued => send_issued_async, completion_time => async_server::completion_time_async))]
 fn issue_q_selection<S, T, const REQUESTS: usize>(
     engine: &mut Engine<S>,
     io: &mut T,
@@ -8476,7 +8992,7 @@ where
         engine.reissue_q_block2(id, q.num()).map_err(Error::Block)?;
     }
     let mut last_sent = None;
-    for q in selections() {
+    'ranges: for q in selections() {
         let count = if q.more() {
             u32::from(crate::storage::BlockTransfer::MAX_PAYLOADS)
                 - q.num() % u32::from(crate::storage::BlockTransfer::MAX_PAYLOADS)
@@ -8498,26 +9014,40 @@ where
             send_issued(
                 engine, io, meta, response, ty, mid, issued, true, None, oscore_ctx,
             )?;
-            if let Some(mut transfer) = engine.tx_body_transfer(id)
-                && transfer.q_observe_sequence().is_some()
-            {
-                transfer.set_q_observe_last_mid(Some(mid));
-                engine
-                    .storage_mut()
-                    .set_tx_body_transfer(id, transfer)
-                    .map_err(|_| Error::CommitAfterSend)?;
+            if let Some(mut transfer) = engine.tx_body_transfer(id) {
+                let changed = if transfer.q_observe_sequence().is_some() {
+                    transfer.record_q_observe_non(mid, response.observe_seq().is_some(), now_ms);
+                    true
+                } else {
+                    transfer.record_q2_repair(issued.block())
+                };
+                if changed {
+                    engine
+                        .storage_mut()
+                        .set_tx_body_transfer(id, transfer)
+                        .map_err(|_| Error::CommitAfterSend)?;
+                }
             }
             last_sent = Some(num);
             if !issued.block().more() {
-                return Ok(());
+                break 'ranges;
             }
         }
+    }
+    if let Some(mut transfer) = engine.tx_body_transfer(id)
+        && transfer.q2_window_due().is_some()
+    {
+        transfer.arm_q2_window(completion_time(io, now_ms), ids.jitter());
+        engine
+            .storage_mut()
+            .set_tx_body_transfer(id, transfer)
+            .map_err(|_| Error::CommitAfterSend)?;
     }
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-#[coaptic_io::dual_io(issue_q_window_async, bound(crate::app::async_server::ProtocolIo), calls(q_response_mid => q_response_mid_async, send_issued => send_issued_async, commit_q_window_send => async_server::commit_q_window_send_async))]
+#[coaptic_io::dual_io(issue_q_window_async, bound(crate::app::async_server::ProtocolIo), calls(q_response_mid => q_response_mid_async, send_issued => send_issued_async, commit_q_window_send => async_server::commit_q_window_send_async, completion_time => async_server::completion_time_async))]
 fn issue_q_window<S, T, const REQUESTS: usize>(
     engine: &mut Engine<S>,
     io: &mut T,
@@ -8529,6 +9059,7 @@ fn issue_q_window<S, T, const REQUESTS: usize>(
     id: SlotId,
     oscore_ctx: &mut oscore::Field<REQUESTS, S::Token>,
     dedup_closed: &mut Option<DedupClosed>,
+    mut accepted_at: Option<&mut u64>,
 ) -> Result<(), Error<T::Error>>
 where
     S: Storage + DatagramSlots + PendingCons + BodySlots + DedupSlots,
@@ -8555,7 +9086,20 @@ where
     loop {
         let issued = match engine.peek_q_block2(id) {
             Ok(issued) => issued,
-            Err(BlockTransferError::OutsideWindow) => return Ok(()),
+            Err(BlockTransferError::OutsideWindow) => {
+                if !confirmable
+                    && (response.observe_seq().is_some()
+                        || (meta.request.is_safe() && !retained_observe))
+                {
+                    let mut transfer = engine.tx_body_transfer(id).ok_or(Error::CommitAfterSend)?;
+                    transfer.arm_q2_window(completion_time(io, now_ms), ids.jitter());
+                    engine
+                        .storage_mut()
+                        .set_tx_body_transfer(id, transfer)
+                        .map_err(|_| Error::CommitAfterSend)?;
+                }
+                return Ok(());
+            }
             Err(e) => return Err(Error::Block(e)),
         };
         let mid = if extra == 0 {
@@ -8581,9 +9125,27 @@ where
             oscore_ctx,
         )?;
         commit_q_window_send(engine, issued)?;
+        if !retained_observe && let Some(last) = accepted_at.as_deref_mut() {
+            *last = completion_time(io, now_ms);
+            if issued.block().num() == 0
+                && let Some(mut transfer) = engine.tx_body_transfer(id)
+                && transfer.plain_q_snapshot()
+                && meta.request.is_safe()
+            {
+                transfer.arm_q2_window(*last, ids.jitter());
+                engine
+                    .storage_mut()
+                    .set_tx_body_transfer(id, transfer)
+                    .map_err(|_| Error::CommitAfterSend)?;
+            }
+        }
         if retained_observe && !confirmable {
+            let sent = completion_time(io, now_ms);
+            if let Some(last) = accepted_at.as_deref_mut() {
+                *last = sent;
+            }
             let mut transfer = engine.tx_body_transfer(id).ok_or(Error::CommitAfterSend)?;
-            transfer.set_q_observe_last_mid(Some(mid));
+            transfer.record_q_observe_non(mid, response.observe_seq().is_some(), sent);
             engine
                 .storage_mut()
                 .set_tx_body_transfer(id, transfer)
@@ -8602,12 +9164,21 @@ where
         if issued.complete() {
             // A lost fragment of a write result must be recoverable after
             // the last send. Its existing snapshot deadline frees the slot.
-            let retained_write = meta.request != Code::GET
+            let retained_write = !meta.request.is_safe()
                 && engine
                     .with_tx_body_transfer(id, |t| t.plain_q_snapshot())
                     .unwrap_or(false);
             if !retained_observe && !retained_write {
-                let _ = engine.release_tx_body(id);
+                // A Continue may complete the original stream between two
+                // repair sets. Its final block only releases its own claim.
+                if let Some(mut transfer) = engine.tx_body_transfer(id)
+                    && transfer.q2_repair().is_some()
+                {
+                    transfer.release_after_q2_repair();
+                    engine.storage_mut().set_tx_body_transfer(id, transfer)?;
+                } else {
+                    let _ = engine.release_tx_body(id);
+                }
             }
             return Ok(());
         }
@@ -9688,8 +10259,11 @@ enum UploadReply {
 /// The first selector is already decoded. Only repeated selectors need a cursor.
 struct QBlock2Request<'a> {
     first: BlockValue,
+    // Only repeated selectors can span sets and borrow the body.
+    exclusion: u32,
     additional: crate::message::OptionTail<'a>,
-    snapshot_options: Option<crate::message::Options<'a>>,
+    // Borrow the validated options and FETCH payload together until admission.
+    snapshot_request: Option<crate::message::MessageSelection<'a>>,
     restore_if_none_match: bool,
 }
 
@@ -9725,18 +10299,22 @@ struct SendResponse<'a, K: OwnedToken = crate::message::Token> {
 }
 
 impl<K: OwnedToken> SendResponse<'_, K> {
-    fn plain_q_stream_options(&self) -> Option<(crate::message::Options<'_>, bool)> {
+    fn paced_selection(&self) -> bool {
+        let width = u32::from(crate::storage::BlockTransfer::MAX_PAYLOADS);
+        self.q_request.is_some_and(|r| {
+            r.repeated() && r.values().any(|v| v.num() / width != r.first.num() / width)
+        })
+    }
+
+    fn plain_q_stream_request(&self) -> Option<(crate::message::MessageSelection<'_>, bool)> {
         let request = self.q_request?;
-        if self.ty != Type::NonConfirmable
-            || (self.request == Code::GET
+        if (!self.request.is_safe() && self.ty != Type::NonConfirmable)
+            || (self.request.is_safe()
                 && (request.first.num() != 0 || !request.first.more() || request.repeated()))
         {
             return None;
         }
-        Some((
-            request.snapshot_options.clone()?,
-            request.restore_if_none_match,
-        ))
+        Some((request.snapshot_request?, request.restore_if_none_match))
     }
 
     fn q_continue(&self) -> bool {

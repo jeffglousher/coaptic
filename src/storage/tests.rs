@@ -963,13 +963,16 @@ fn observe_nstart_blocks_same_endpoint_until_hold_elapses() {
         engine.mark_observe_unacked_due(MessageId::new(1), ep, later),
         None
     );
-    assert_eq!(engine.reject_observe_notify(MessageId::new(3), ep), None);
+    assert_eq!(
+        engine.reject_observe_notify(MessageId::new(3), ep, later),
+        None
+    );
     assert_eq!(engine.signal_observe(a_key), Some(a));
     assert_eq!(engine.progress(2 * later - 1).observe_notify(), None);
     assert_eq!(engine.progress(2 * later).observe_notify(), Some(a));
     assert!(
         engine
-            .reject_observe_notify(MessageId::new(1), ep)
+            .reject_observe_notify(MessageId::new(1), ep, 2 * later)
             .is_some()
     );
 }
@@ -1007,6 +1010,38 @@ fn observe_nstart_con_ack_and_other_endpoint() {
 }
 
 #[test]
+fn reject_observe_notify_skips_a_retired_non_mid_after_reuse() {
+    let ep = Endpoint::v4([203, 0, 113, 72], 5683);
+    let older = ObserveKey::new(sample_token(&[1]), ep);
+    let newer = ObserveKey::new(sample_token(&[2]), ep);
+    let mid = MessageId::new(19);
+    let sent = 91;
+    let reused = sent + u64::from(Transmission::EXCHANGE_LIFETIME_MS);
+    for confirmable in [false, true] {
+        let mut engine = build_default();
+        let first = engine.insert_observe(ObserveInterest::from(older)).unwrap();
+        let second = engine.insert_observe(ObserveInterest::from(newer)).unwrap();
+        assert_eq!(
+            engine.record_observe_notify(older, sent, mid, false),
+            Some(first)
+        );
+        let expires = sent + u64::from(Transmission::NON_LIFETIME_MS);
+        assert_eq!(engine.reject_observe_notify(mid, ep, expires), None);
+        let _ = engine.progress(reused);
+        assert_eq!(
+            engine.record_observe_notify(newer, reused, mid, confirmable),
+            Some(second)
+        );
+        assert_eq!(
+            engine.reject_observe_notify(mid, ep, reused).unwrap().key(),
+            newer
+        );
+        assert_eq!(engine.lookup_observe(older), Some(first));
+        assert_eq!(engine.reject_observe_notify(mid, ep, reused), None);
+    }
+}
+
+#[test]
 fn reject_observe_notify_matches_non_and_con_mid() {
     let mut engine = build_default();
     let ep = Endpoint::v4([203, 0, 113, 71], 5683);
@@ -1021,17 +1056,17 @@ fn reject_observe_notify_matches_non_and_con_mid() {
     );
     assert!(
         engine
-            .reject_observe_notify(MessageId::new(0x0001), ep)
+            .reject_observe_notify(MessageId::new(0x0001), ep, 0)
             .is_none()
     );
     assert!(
         engine
-            .reject_observe_notify(non_mid, Endpoint::v4([203, 0, 113, 9], 5683))
+            .reject_observe_notify(non_mid, Endpoint::v4([203, 0, 113, 9], 5683), 0)
             .is_none()
     );
     assert_eq!(
         engine
-            .reject_observe_notify(non_mid, ep)
+            .reject_observe_notify(non_mid, ep, u64::from(Transmission::NON_LIFETIME_MS) - 1)
             .expect("dropped")
             .key(),
         key
@@ -1048,7 +1083,7 @@ fn reject_observe_notify_matches_non_and_con_mid() {
     );
     assert_eq!(
         engine
-            .reject_observe_notify(con_mid, ep)
+            .reject_observe_notify(con_mid, ep, 0)
             .expect("con rst")
             .key(),
         key

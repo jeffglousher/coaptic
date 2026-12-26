@@ -42,7 +42,7 @@ pub mod value;
 mod tests;
 
 pub use builder::OptionsBuilder;
-pub(crate) use decode::MessageLayout;
+pub(crate) use decode::{MessageLayout, MessageSelection};
 pub use decode::{ParsedMessage, TokenDecodeError, decode, decode_with_token};
 #[cfg(feature = "oscore")]
 pub(crate) use decode::{decode_options_payload, decode_options_payload_counted};
