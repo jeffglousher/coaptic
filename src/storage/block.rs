@@ -525,14 +525,30 @@ struct QWindow {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum QControl {
     None,
-    Continue { trigger: u32, ack: u32 },
-    Upload { interval_ms: u32 },
+    Continue {
+        trigger: u32,
+        ack: u32,
+    },
+    Upload {
+        interval_ms: u32,
+        reports: [crate::message::MessageId; Q1_INLINE_REPORTS],
+        used: u8,
+    },
     Notification(crate::message::MessageId),
-    Plain { deadline: u64, header_len: u16 },
+    Plain {
+        deadline: u64,
+        header_len: u16,
+    },
     // The full request could not be retained. A different check value
     // rules out this owner, but equality cannot identify a representation.
-    Unkeyed { deadline: u64, exclusion: u32 },
+    Unkeyed {
+        deadline: u64,
+        exclusion: u32,
+    },
 }
+
+// Leave space for one report and all retries even with full upload controls.
+const Q1_INLINE_REPORTS: usize = 1 + QBlockTransmission::NON_MAX_RETRANSMIT as usize;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct NotificationSnapshot {
@@ -636,6 +652,15 @@ pub(crate) struct RequestBinding {
     non_confirmable: bool,
 }
 impl RequestBinding {
+    fn empty_upload() -> Self {
+        Self {
+            bytes: [0; BlockTransfer::REQUEST_IDENTITY_BYTES],
+            len: 0,
+            if_none_match: None,
+            non_confirmable: false,
+        }
+    }
+
     pub(crate) fn from_message(
         message: &crate::message::ParsedMessage<'_, impl OwnedToken>,
         num: u32,
@@ -838,12 +863,7 @@ impl<T: OwnedToken> BlockTransfer<T> {
         if selected.as_slice().is_empty() {
             return Ok(());
         }
-        let mut binding = RequestBinding {
-            bytes: [0; BlockTransfer::REQUEST_IDENTITY_BYTES],
-            len: 0,
-            if_none_match: None,
-            non_confirmable: false,
-        };
+        let mut binding = RequestBinding::empty_upload();
         let message = Message::new(Type::Confirmable, Code::FETCH, MessageId::new(0))
             .with_options(selected.as_slice());
         binding.len = crate::message::encode(&message, &mut binding.bytes)? as u16;
@@ -859,6 +879,9 @@ impl<T: OwnedToken> BlockTransfer<T> {
             return None;
         }
         let binding = self.request_binding.as_ref()?;
+        if binding.len == 0 {
+            return None;
+        }
         crate::message::decode(&binding.bytes[..usize::from(binding.len)]).ok()
     }
 
@@ -1292,7 +1315,11 @@ impl<T: OwnedToken> BlockTransfer<T> {
     // RFC 9177 §7.2 uses one NON_TIMEOUT_RANDOM for the entire upload.
     pub(crate) fn set_q1_pacing(&mut self, interval_ms: u32) {
         debug_assert_eq!(self.role, BlockRole::OutgoingQBlock1);
-        self.q.as_mut().expect("outgoing Q window").control = QControl::Upload { interval_ms };
+        self.q.as_mut().expect("outgoing Q window").control = QControl::Upload {
+            interval_ms,
+            reports: [crate::message::MessageId::new(0); Q1_INLINE_REPORTS],
+            used: 0,
+        };
     }
 
     pub(crate) fn q1_pacing_interval(&self) -> Option<u32> {
@@ -1301,9 +1328,49 @@ impl<T: OwnedToken> BlockTransfer<T> {
             return None;
         }
         match q.control {
-            QControl::Upload { interval_ms } => Some(interval_ms),
+            QControl::Upload { interval_ms, .. } => Some(interval_ms),
             _ => None,
         }
+    }
+
+    // Keep exact MIDs for the life of this NON upload. Never evict a live
+    // report or displace a CON replay entry to admit another repair.
+    pub(crate) fn admit_q1_repair(
+        &mut self,
+        mid: crate::message::MessageId,
+    ) -> Result<bool, BlockTransferError> {
+        let Some(QWindow {
+            control: QControl::Upload { reports, used, .. },
+            ..
+        }) = self.q.as_mut()
+        else {
+            return Err(BlockTransferError::IdentityMismatch);
+        };
+        let count = usize::from(*used);
+        if reports[..count.min(reports.len())].contains(&mid) {
+            return Ok(false);
+        }
+        if let Some(slot) = reports.get_mut(count) {
+            *slot = mid;
+            *used += 1;
+            return Ok(true);
+        }
+
+        // The encoded controls form an immutable prefix. Additional MIDs
+        // occupy the unused suffix and never enter the option decoder.
+        let binding = self
+            .request_binding
+            .get_or_insert_with(RequestBinding::empty_upload);
+        let spare = &mut binding.bytes[usize::from(binding.len)..];
+        let (seen, free) = spare.split_at_mut((count - reports.len()) * 2);
+        let bytes = mid.get().to_be_bytes();
+        if seen.chunks_exact(2).any(|entry| entry == bytes) {
+            return Ok(false);
+        }
+        let slot = free.get_mut(..2).ok_or(BlockTransferError::Overflow)?;
+        *used = used.checked_add(1).ok_or(BlockTransferError::Overflow)?;
+        slot.copy_from_slice(&bytes);
+        Ok(true)
     }
 
     /// Retain code, Content-Format and Max-Age for a response snapshot.

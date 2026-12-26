@@ -766,6 +766,11 @@ fn non_q_pacing_missing_report_reissue_delays_next_set_and_recovers() {
             server.transport_mut().incoming = Some(reissued);
             server.poll(4010).unwrap();
             assert!(server.transport_mut().take().is_none());
+            // A network duplicate is not another repair request. It must
+            // neither send the block again nor move the next window deadline.
+            client.transport_mut().incoming = Some(report);
+            client.poll(5000).unwrap();
+            assert_eq!(client.transport().len, 0);
             client.poll(6008).unwrap();
             assert_eq!(client.transport_mut().len, 0);
             client.poll(6009).unwrap();

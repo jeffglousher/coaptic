@@ -2106,6 +2106,10 @@ where
     /// Valid 4.08 missing-block reports for NON uploads reissue at most one
     /// payload set, preserving the original ranges and request options.
     /// Malformed, oversized or unsent-range reports are silently discarded.
+    /// An unprotected NON upload remembers five distinct report Message IDs
+    /// plus one per two unused control bytes, up to 255 in total. Duplicates
+    /// are silent. If another report cannot fit, polling returns
+    /// `Error::Block(BlockTransferError::Overflow)` and retires the Call.
     /// This per-upload limit does not establish endpoint-wide congestion control.
     #[must_use]
     pub const fn q_block1(mut self) -> Self {
@@ -5749,7 +5753,7 @@ where
     let Ok(count) = crate::message::MissingBlocks::decode(parsed.payload(), &mut nums) else {
         return Ok(()); // RFC 9177 section 5: silently drop malformed ordering.
     };
-    let Some(transfer) = engine.tx_body_transfer(body) else {
+    let Some(mut transfer) = engine.tx_body_transfer(body) else {
         return Ok(());
     };
     // Preflight the entire report, including only previously issued payloads.
@@ -5762,6 +5766,20 @@ where
     let Some(live) = lives.get_mut(Call::new(parsed.token(), peer)) else {
         return Ok(());
     };
+    // A duplicate NON report must not spend another repair burst or move
+    // the timer. Protected responses already pass authenticated replay checks.
+    if parsed.ty() == Type::NonConfirmable && !super::oscore::is_active(oscore) {
+        if !transfer
+            .admit_q1_repair(parsed.message_id())
+            .map_err(Error::Block)?
+        {
+            return Ok(());
+        }
+        engine
+            .storage_mut()
+            .set_tx_body_transfer(body, transfer)
+            .map_err(Error::Slot)?;
+    }
     for &num in &nums[..count] {
         let issued = engine.reissue_q_block1(body, num).map_err(Error::Block)?;
         send_block1_issued(
