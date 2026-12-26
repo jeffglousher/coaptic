@@ -1,4 +1,4 @@
-//! NON Q1 success suppression uses finite pacing, never timer acknowledgements.
+//! NON Q-Block1 progression by Continue or bounded pacing, with or without 2.xx.
 use coaptic::app::AppStorage;
 use coaptic::message::decode;
 use coaptic::resources::Resources;
@@ -133,6 +133,19 @@ impl DatagramIo for Io {
         frame.peer = peer;
         self.len += 1;
         Ok(bytes.len())
+    }
+}
+
+impl coaptic::storage::AsyncDatagramIo for Io {
+    async fn recv(&mut self, out: &mut [u8]) -> Result<(usize, Endpoint), Self::Error> {
+        match DatagramIo::recv(self, out)? {
+            Some(frame) => Ok(frame),
+            None => std::future::pending().await,
+        }
+    }
+
+    async fn send(&mut self, peer: Endpoint, bytes: &[u8]) -> Result<usize, Self::Error> {
+        DatagramIo::send(self, peer, bytes)
     }
 }
 
@@ -396,6 +409,174 @@ fn response_with_q(
     }
     reply
 }
+
+#[test]
+fn non_q_duplicate_continue_preserves_the_next_window_and_completes_once() {
+    exercise_duplicate_continue(false);
+    #[cfg(feature = "oscore")]
+    exercise_duplicate_continue(true);
+}
+
+fn exercise_duplicate_continue(protected: bool) {
+    let mut client = fixed();
+    let mut server = fixed();
+    protect(&mut client, &mut server, protected);
+    let mask = coaptic::message::NoResponse::SUPPRESS_5;
+    MASK.with(|v| v.set(mask));
+    LENGTH.with(|v| v.set(BODY.len()));
+    STATUS.with(|v| v.set(Code::CHANGED));
+    DISPATCHES.with(|v| v.set(0));
+    EFFECTS.with(|v| v.set(0));
+    without_allocating(|| {
+        let call = client
+            .put("upload")
+            .to(PEER)
+            .non()
+            .payload(&BODY)
+            .q_block1()
+            .request_tag(BodyTag::new(b"window").unwrap())
+            .no_response(coaptic::message::NoResponse::new(mask))
+            .send(0)
+            .unwrap();
+        assert_eq!(deliver(&mut client, &mut server, 0, protected, mask, 0), 10);
+        let first = server.transport_mut().take().unwrap();
+        client.transport_mut().incoming = Some(first);
+        client.poll(1).unwrap();
+        let middle = client.transport().output[0];
+        assert_eq!(
+            deliver(&mut client, &mut server, 1, protected, mask, 10),
+            10
+        );
+
+        // The first Continue is duplicated while the next is in flight.
+        client.transport_mut().incoming = Some(first);
+        client.poll(2).unwrap();
+        assert_eq!(client.transport_mut().len, 0);
+        assert!(client.take_response(call).is_none());
+        if !protected {
+            // A future NUM also cannot displace the genuine Continue for 19.
+            client.transport_mut().incoming =
+                Some(response_to(middle, false, Code::CONTINUE, Some(29)));
+            client.poll(3).unwrap();
+            assert_eq!(client.transport_mut().len, 0);
+            assert!(client.take_response(call).is_none());
+        }
+        for (now, start, count) in [(4, 20, 10), (5, 30, 2)] {
+            client.transport_mut().incoming = server.transport_mut().take();
+            client.poll(now).unwrap();
+            assert_eq!(
+                deliver(&mut client, &mut server, now, protected, mask, start),
+                count
+            );
+        }
+        client.transport_mut().incoming = server.transport_mut().take();
+        client.poll(6).unwrap();
+        assert_eq!(
+            client.take_response(call).unwrap().unwrap().code(),
+            Code::CHANGED
+        );
+        assert_eq!(DISPATCHES.with(Cell::get), 1);
+        assert_eq!(EFFECTS.with(Cell::get), 1);
+    });
+}
+
+#[test]
+fn non_q_lost_continue_advances_after_timeout_without_acknowledging_a_set() {
+    for protected in [false, cfg!(feature = "oscore")] {
+        let mut client = fixed();
+        let mut server = fixed();
+        protect(&mut client, &mut server, protected);
+        let mask = coaptic::message::NoResponse::SUPPRESS_5;
+        MASK.with(|v| v.set(mask));
+        LENGTH.with(|v| v.set(BODY.len()));
+        STATUS.with(|v| v.set(Code::CHANGED));
+        DISPATCHES.with(|v| v.set(0));
+        EFFECTS.with(|v| v.set(0));
+        without_allocating(|| {
+            let call = client
+                .put("upload")
+                .to(PEER)
+                .non()
+                .payload(&BODY)
+                .q_block1()
+                .request_tag(BodyTag::new(b"loss").unwrap())
+                .no_response(coaptic::message::NoResponse::new(mask))
+                .send(0)
+                .unwrap();
+            for (now, start, count) in [(0, 0, 10), (2000, 10, 10), (4000, 20, 10)] {
+                assert_eq!(
+                    deliver(&mut client, &mut server, now, protected, mask, start),
+                    count
+                );
+                let _lost = server.transport_mut().take().expect("Continue");
+                client.poll(now + 1999).unwrap();
+                assert_eq!(client.transport().len, 0);
+                client.poll(now + 2000).unwrap();
+                assert!(client.take_response(call).is_none());
+            }
+            assert_eq!(
+                deliver(&mut client, &mut server, 6000, protected, mask, 30),
+                2
+            );
+            client.transport_mut().incoming = server.transport_mut().take();
+            client.poll(6001).unwrap();
+            assert_eq!(
+                client.take_response(call).unwrap().unwrap().code(),
+                Code::CHANGED
+            );
+            assert_eq!(EFFECTS.with(Cell::get), 1);
+            assert_eq!(DISPATCHES.with(Cell::get), 1);
+            client.poll(9000).unwrap();
+            assert_eq!(client.transport().len, 0);
+        });
+    }
+}
+
+fn invalid_continues() -> [Option<coaptic::message::BlockValue>; 5] {
+    use coaptic::message::BlockValue;
+    [
+        Some(BlockValue::new(19, true, 6).unwrap()),
+        Some(BlockValue::new(8, true, 6).unwrap()),
+        None,
+        Some(BlockValue::new(9, true, 5).unwrap()),
+        Some(BlockValue::new(9, false, 6).unwrap()),
+    ]
+}
+
+#[test]
+fn non_q_invalid_continue_cannot_credit_or_retire_a_set_with_success_enabled() {
+    for protected in [false, cfg!(feature = "oscore")] {
+        for q in invalid_continues() {
+            let mut client = fixed();
+            let mut server = fixed();
+            protect(&mut client, &mut server, protected);
+            without_allocating(|| {
+                let call = client
+                    .put("upload")
+                    .to(PEER)
+                    .non()
+                    .payload(&BODY)
+                    .q_block1()
+                    .request_tag(BodyTag::new(b"window").unwrap())
+                    .send(0)
+                    .unwrap();
+                let mut last = Frame::default();
+                for _ in 0..10 {
+                    last = client.transport_mut().take().unwrap();
+                }
+                client.transport_mut().incoming =
+                    Some(response_with_q(last, protected, Code::CONTINUE, q));
+                client.poll(1000).unwrap();
+                assert_eq!(client.transport_mut().len, 0);
+                assert!(client.take_response(call).is_none());
+                client.poll(1999).unwrap();
+                assert_eq!(client.transport_mut().len, 0);
+                assert!(client.cancel(call));
+            });
+        }
+    }
+}
+
 #[test]
 fn non_q_pacing_optional_continue_rearms_and_stale_continue_cannot_advance() {
     for protected in [false, cfg!(feature = "oscore")] {
@@ -588,6 +769,11 @@ fn non_q_pacing_missing_report_reissue_delays_next_set_and_recovers() {
             server.transport_mut().incoming = Some(reissued);
             server.poll(4010).unwrap();
             assert!(server.transport_mut().take().is_none());
+            // A network duplicate is not another repair request. It must
+            // neither send the block again nor move the next window deadline.
+            client.transport_mut().incoming = Some(report);
+            client.poll(5000).unwrap();
+            assert_eq!(client.transport().len, 0);
             client.poll(6008).unwrap();
             assert_eq!(client.transport_mut().len, 0);
             client.poll(6009).unwrap();
@@ -635,6 +821,7 @@ fn non_q_pacing_missing_report_reissue_delays_next_set_and_recovers() {
 thread_local! {
     static RNG_OK: Cell<bool> = const { Cell::new(true) };
     static RNG_TOKEN: Cell<u64> = const { Cell::new(0) };
+    static JITTER: Cell<u32> = const { Cell::new(1000) };
 }
 fn entropy(out: &mut [u8]) -> bool {
     if !RNG_OK.with(Cell::get) {
@@ -642,7 +829,7 @@ fn entropy(out: &mut [u8]) -> bool {
     }
     out.fill(0);
     if out.len() == 4 {
-        out.copy_from_slice(&1000u32.to_be_bytes());
+        out.copy_from_slice(&JITTER.with(Cell::get).to_be_bytes());
     }
     if out.len() == 8 {
         let token = RNG_TOKEN.with(|v| {
@@ -656,6 +843,7 @@ fn entropy(out: &mut [u8]) -> bool {
 fn randomized() -> App<Buffers, Io, 1, true> {
     RNG_OK.with(|v| v.set(true));
     RNG_TOKEN.with(|v| v.set(0));
+    JITTER.with(|v| v.set(1000));
     App::with_resources(
         Resources::<Buffers>::new()
             .routes::<1>()
@@ -686,6 +874,153 @@ fn begin<S: AppStorage<Token = coaptic::message::Token>>(
 fn drain<S: AppStorage<Token = coaptic::message::Token>>(client: &mut Peer<S>) {
     while client.transport_mut().take().is_some() {}
 }
+#[test]
+fn non_q_pacing_keeps_one_randomized_interval_for_the_body() {
+    let mut client = randomized();
+    without_allocating(|| {
+        let call = begin(&mut client, 0);
+        drain(&mut client);
+        JITTER.with(|v| v.set(0));
+        client.poll(3000).unwrap();
+        assert_eq!(client.transport().len, 10);
+        drain(&mut client);
+        client.poll(5999).unwrap();
+        assert_eq!(client.transport().len, 0);
+        client.poll(6000).unwrap();
+        assert_eq!(client.transport().len, 10);
+        assert!(client.cancel(call));
+    });
+}
+
+struct Timer;
+impl coaptic::platform::AsyncTimer for Timer {
+    async fn wait_until(&mut self, _: u64) {
+        std::future::pending().await
+    }
+}
+fn ready<T>(future: impl std::future::Future<Output = T>) -> T {
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(value) => value,
+        Poll::Pending => panic!("immediate transport"),
+    }
+}
+
+#[test]
+fn non_q_lost_continue_async_waits_from_acceptance_and_stops_on_cancel() {
+    let mut client = fixed();
+    without_allocating(|| {
+        let call = ready(
+            client
+                .put("upload")
+                .to(PEER)
+                .non()
+                .payload(&BODY)
+                .q_block1()
+                .request_tag(BodyTag::new(b"async").unwrap())
+                .send_async(0, || Ok::<_, ()>(90), &mut Timer),
+        )
+        .unwrap();
+        assert_eq!(client.transport().len, 10);
+        drain(&mut client);
+        assert_eq!(client.next_timeout(), Some(2090));
+        for (now, expected) in [(2089, 0), (2090, 10)] {
+            let mut clock = || Ok::<_, ()>(now + 10);
+            ready(client.progress_async(now, &mut clock, &mut Timer, now + 100)).unwrap();
+            assert_eq!(client.transport().len, expected);
+        }
+        assert_eq!(client.next_timeout(), Some(4100));
+        drain(&mut client);
+        assert!(client.cancel(call));
+        ready(client.progress_async(4100, &mut || Ok::<_, ()>(4100), &mut Timer, 4200)).unwrap();
+        assert_eq!(client.transport().len, 0);
+    });
+}
+
+#[test]
+fn non_q_async_reports_are_isolated_by_peer_and_survive_set_changes() {
+    use coaptic::message::{ContentFormat, Message, MessageId, Opt, Type, encode};
+    let mut client = fixed();
+    let other = Endpoint::v4([192, 0, 2, 3], 5683);
+    without_allocating(|| {
+        let first = begin(&mut client, 0);
+        drain(&mut client);
+        let second = client
+            .put("upload")
+            .to(other)
+            .non()
+            .payload(&BODY)
+            .q_block1()
+            .request_tag(BodyTag::new(b"bounds").unwrap())
+            .send(0)
+            .unwrap();
+        drain(&mut client);
+        let report = |client: &mut App<Buffers, Io, 1, true>,
+                      now,
+                      call: coaptic::Call,
+                      mid,
+                      payload: &[u8],
+                      sends| {
+            let peer = call.peer();
+            let cf = ContentFormat::MISSING_BLOCKS.encode();
+            let options = [Opt::content_format(&cf)];
+            let report = Message::new(
+                Type::NonConfirmable,
+                Code::REQUEST_ENTITY_INCOMPLETE,
+                MessageId::new(mid),
+            )
+            .with_token(call.token())
+            .with_options(&options)
+            .with_payload(payload);
+            let mut incoming = Frame {
+                peer,
+                ..Frame::default()
+            };
+            incoming.len = encode(&report, &mut incoming.bytes).unwrap();
+            client.transport_mut().incoming = Some(incoming);
+            assert_eq!(
+                ready(client.wait_async(now, &mut Timer, std::future::pending())).unwrap(),
+                coaptic::app::AppWake::Ingress
+            );
+            ready(client.progress_async(now, &mut || Ok::<_, ()>(now), &mut Timer, now + 10))
+                .unwrap();
+            assert_eq!(client.transport().len, sends);
+            if let Some(frame) = client.transport_mut().take() {
+                let block = decode(&frame.bytes[..frame.len]).unwrap();
+                assert_eq!(frame.peer, peer);
+                assert_eq!(block.token(), call.token());
+                assert_eq!(block.q_block1().unwrap().unwrap().num(), 1);
+            }
+        };
+        // Both peers independently choose MID 90. The malformed list must
+        // not reserve 91 before a valid report arrives from the same peer.
+        report(&mut client, 10, first, 90, &[1], 1);
+        report(&mut client, 20, second, 90, &[1], 1);
+        report(&mut client, 30, first, 91, &[1, 1], 0);
+        report(&mut client, 40, first, 91, &[1], 1);
+        report(&mut client, 50, second, 90, &[1], 0);
+        report(&mut client, 60, first, 90, &[1], 0);
+        for (due, owner) in [(2020, second), (2040, first)] {
+            assert_eq!(client.next_timeout(), Some(due));
+            ready(client.progress_async(due, &mut || Ok::<_, ()>(due), &mut Timer, due + 10))
+                .unwrap();
+            assert_eq!(client.transport().len, 10);
+            let frame = client.transport_mut().take().unwrap();
+            let packet = decode(&frame.bytes[..frame.len]).unwrap();
+            assert_eq!(packet.token(), owner.token());
+            assert_eq!(packet.q_block1().unwrap().unwrap().num(), 10);
+            drain(&mut client);
+        }
+        // Replaying an old report after both windows advance is still silent.
+        report(&mut client, 2050, first, 90, &[1], 0);
+        assert!(client.cancel(second));
+        assert_eq!(client.next_timeout(), Some(4040));
+        assert!(client.cancel(first));
+    });
+}
+
 #[test]
 fn non_q_pacing_sampled_upper_boundary_and_entropy_refusal_recover() {
     let mut client = randomized();
@@ -992,15 +1327,8 @@ fn non_q_pacing_clock_saturation_never_grants_same_tick_send_credit() {
 
 #[test]
 fn non_q_pacing_invalid_continue_cannot_retire_or_credit_current_set() {
-    use coaptic::message::BlockValue;
     for protected in [false, cfg!(feature = "oscore")] {
-        for q in [
-            Some(BlockValue::new(19, true, 6).unwrap()),
-            Some(BlockValue::new(8, true, 6).unwrap()),
-            None,
-            Some(BlockValue::new(9, true, 5).unwrap()),
-            Some(BlockValue::new(9, false, 6).unwrap()),
-        ] {
+        for q in invalid_continues() {
             let mut client = fixed();
             let mut server = fixed();
             protect(&mut client, &mut server, protected);

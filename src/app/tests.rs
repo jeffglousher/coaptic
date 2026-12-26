@@ -12710,7 +12710,13 @@ fn qblock1_missing_report_reissues_exact_ranges_and_retains_upload_until_final_r
             &BODY[offset..(offset + 1024).min(BODY.len())]
         );
     }
-    assert_eq!(app.engine().tx_body_transfer(id), Some(before));
+    // Only report history may change. Reissuing ranges never advances a set.
+    let retained = app.engine().tx_body_transfer(id).unwrap();
+    assert_eq!(retained.next_num(), before.next_num());
+    assert_eq!(retained.window_mask(), before.window_mask());
+    let mut expected = before;
+    assert_eq!(expected.admit_q1_repair(MessageId::new(500)), Ok(true));
+    assert_eq!(retained, expected);
     assert!(app.take_response(call).is_none());
     let reply = Message::new(Type::NonConfirmable, Code::CHANGED, MessageId::new(501))
         .with_token(call.token());
@@ -12839,6 +12845,36 @@ fn qblock1_invalid_missing_reports_are_silent_and_preserve_later_recovery() {
     assert_eq!(app.transport().send_n, 1);
     assert_eq!(last_wide(&app).q_block1().unwrap().unwrap().num(), 1);
     assert!(app.take_response(call).is_none());
+    // A fresh report can still request the same range after a lost repair.
+    // A delayed copy of either report cannot trigger another transmission.
+    for (mid, sends) in [
+        (0, 1),
+        (560, 0),
+        (u16::MAX, 1),
+        (0, 0),
+        (u16::MAX, 0),
+        (1, 1),
+        (2, 1),
+        (3, 1),
+        (560, 0),
+        (0, 0),
+        (3, 0),
+    ] {
+        let report = Message::new(
+            Type::NonConfirmable,
+            Code::REQUEST_ENTITY_INCOMPLETE,
+            MessageId::new(mid),
+        )
+        .with_token(call.token())
+        .with_options(&opts)
+        .with_payload(&[1]);
+        let n = encode(&report, &mut wire).unwrap();
+        app.transport_mut().inbox = Some((peer, wire, n));
+        app.transport_mut().send_n = 0;
+        app.poll(12).unwrap();
+        assert_eq!(app.transport().send_n, sends);
+        assert!(app.take_response(call).is_none());
+    }
     // An ordinary 4.08 without the missing-blocks format remains a final error.
     let reply = Message::new(
         Type::NonConfirmable,
@@ -12854,6 +12890,84 @@ fn qblock1_invalid_missing_reports_are_silent_and_preserve_later_recovery() {
         Code::REQUEST_ENTITY_INCOMPLETE
     );
     assert!(app.engine().tx_body_transfer(id).is_none());
+}
+
+#[test]
+fn qblock1_report_capacity_preserves_options_then_refuses_and_reuses() {
+    let peer = Endpoint::v4([192, 0, 2, 1], 5683);
+    let mut app = App::profile::<profiles::Default>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .allow_unprotected()
+        .bind(WideLoopback::default())
+        .unwrap();
+    let tag = crate::storage::BodyTag::new(b"tag").unwrap();
+    let number = Experimental::new().number();
+    let value = [0x5a; 460];
+    let controls = [Opt::new(number, &value)];
+    let cf = ContentFormat::MISSING_BLOCKS.encode();
+    let opts = [Opt::content_format(&cf)];
+    // The saved FETCH header and elective option use 4 + 5 + 460 bytes.
+    // Leave an odd byte at the end and exercise the counter bound separately.
+    for (options, limit) in [(&controls[..], 5 + (512 - 469) / 2), (&[][..], 255)] {
+        app.transport_mut().send_n = 0;
+        let call = app
+            .put("upload")
+            .q_block1()
+            .non()
+            .request_tag(tag)
+            .custom_options(options)
+            .payload(&[7; 1850])
+            .to(peer)
+            .send(0)
+            .unwrap();
+        let key = BlockKey::new(call.token(), peer).with_identity(tag);
+        for (mid, fresh) in (0..limit).map(|id| (id, true)).chain([
+            (0, false),
+            (5, false),
+            (limit - 1, false),
+            (limit, true),
+        ]) {
+            let report = Message::new(
+                Type::NonConfirmable,
+                Code::REQUEST_ENTITY_INCOMPLETE,
+                MessageId::new(mid),
+            )
+            .with_token(call.token())
+            .with_options(&opts)
+            .with_payload(&[1]);
+            let mut wire = [0; WIRE];
+            let n = encode(&report, &mut wire).unwrap();
+            app.transport_mut().inbox = Some((peer, wire, n));
+            app.transport_mut().send_n = 0;
+            let result = app.poll(1);
+            if mid == limit {
+                assert!(matches!(
+                    result,
+                    Err(Error::Block(crate::error::BlockTransferError::Overflow))
+                ));
+                assert_eq!(app.transport().send_n, 0);
+                break;
+            }
+            result.unwrap();
+            assert_eq!(app.transport().send_n, usize::from(fresh));
+            if fresh {
+                let repair = last_wide(&app);
+                assert_eq!(
+                    repair.get_option(number).map(Opt::value),
+                    options.first().map(|o| o.value())
+                );
+                assert_eq!(repair.q_block1().unwrap().unwrap().num(), 1);
+            }
+        }
+        assert_eq!(
+            app.take_response(call).unwrap().unwrap_err(),
+            crate::CallFailure::ContinuationFailed
+        );
+        assert!(app.engine().lookup_tx_body(key).is_none());
+        assert_eq!(app.engine_mut().rx_occupied(), 0);
+        assert_eq!(app.engine_mut().tx_occupied(), 0);
+    }
 }
 
 #[test]

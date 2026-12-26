@@ -2101,9 +2101,15 @@ where
     /// Requires [`Self::request_tag`]; absent tags are refused before I/O.
     /// CON uploads keep one payload outstanding and advance on its matching
     /// empty ACK. [`Self::non`] keeps each payload NON and sends bounded sets.
+    /// A NON upload waits one randomized interval between sets unless a
+    /// matching Continue arrives first. A timeout does not acknowledge data.
     /// Valid 4.08 missing-block reports for NON uploads reissue at most one
     /// payload set, preserving the original ranges and request options.
     /// Malformed, oversized or unsent-range reports are silently discarded.
+    /// An unprotected NON upload remembers five distinct report Message IDs
+    /// plus one per two unused control bytes, up to 255 in total. Duplicates
+    /// are silent. If another report cannot fit, polling returns
+    /// `Error::Block(BlockTransferError::Overflow)` and retires the Call.
     /// This per-upload limit does not establish endpoint-wide congestion control.
     #[must_use]
     pub const fn q_block1(mut self) -> Self {
@@ -4126,7 +4132,7 @@ impl<S: super::AppStorage, T: crate::storage::DatagramTransport, const C: usize,
                 replace_reply(self.engine, slot, None);
             }
             live.arm_lifetime(self.now_ms);
-            arm_q_pacing(self.engine, &mut live, body, self.ids, self.now_ms);
+            arm_q_pacing(self.engine, &mut live, body, self.now_ms);
             // Preparation exclusively borrows the App through transport acceptance.
             self.lives.set_row(index, Some(live));
         }
@@ -4639,6 +4645,9 @@ where
         }
     };
     let mut transfer = engine.tx_body_transfer(body).expect("admitted upload");
+    if q_block1 && ty == Type::NonConfirmable {
+        transfer.set_q1_pacing(crate::message::QBlockTransmission::NON_TIMEOUT_MS + ids.jitter());
+    }
     if let Err(error) = transfer.retain_upload_controls(controls).and_then(|()| {
         engine
             .storage_mut()
@@ -5744,7 +5753,7 @@ where
     let Ok(count) = crate::message::MissingBlocks::decode(parsed.payload(), &mut nums) else {
         return Ok(()); // RFC 9177 section 5: silently drop malformed ordering.
     };
-    let Some(transfer) = engine.tx_body_transfer(body) else {
+    let Some(mut transfer) = engine.tx_body_transfer(body) else {
         return Ok(());
     };
     // Preflight the entire report, including only previously issued payloads.
@@ -5757,6 +5766,20 @@ where
     let Some(live) = lives.get_mut(Call::new(parsed.token(), peer)) else {
         return Ok(());
     };
+    // A duplicate NON report must not spend another repair burst or move
+    // the timer. Protected responses already pass authenticated replay checks.
+    if parsed.ty() == Type::NonConfirmable && !super::oscore::is_active(oscore) {
+        if !transfer
+            .admit_q1_repair(parsed.message_id())
+            .map_err(Error::Block)?
+        {
+            return Ok(());
+        }
+        engine
+            .storage_mut()
+            .set_tx_body_transfer(body, transfer)
+            .map_err(Error::Slot)?;
+    }
     for &num in &nums[..count] {
         let issued = engine.reissue_q_block1(body, num).map_err(Error::Block)?;
         send_block1_issued(
@@ -5784,40 +5807,24 @@ where
     }
     if count != 0 {
         let completed = super::completion_time(io, now_ms);
-        arm_q_pacing(engine, live, Some(body), ids, completed);
+        arm_q_pacing(engine, live, Some(body), completed);
     }
     Ok(())
 }
 
-// Only success-suppressed NON uploads use timer progression. The last packet's
-// bounded unbiased 0..=1000ms jitter sample also schedules its next payload set.
+// A Continue can be lost even when the client wants success responses.
+// Start each delay from transport acceptance of the last payload or repair.
 fn arm_q_pacing<Mem: Storage + BodySlots>(
     engine: &Engine<Mem>,
     live: &mut LiveCall<Mem::Token>,
     body: Option<SlotId>,
-    ids: &AppIds,
     now_ms: u64,
 ) {
-    live.q_pace_ms = if live.ty == Type::NonConfirmable
-        && live
-            .no_response
-            .is_some_and(|mask| mask.suppresses(Code::CONTINUE))
-        && body
-            .and_then(|id| engine.tx_body_transfer(id))
-            .is_some_and(|transfer| {
-                transfer.role() == BlockRole::OutgoingQBlock1
-                    && !transfer.is_complete()
-                    && transfer.window_mask()
-                        == (1u16 << crate::storage::BlockTransfer::MAX_PAYLOADS) - 1
-            }) {
-        now_ms
-            .checked_add(u64::from(
-                crate::message::QBlockTransmission::NON_TIMEOUT_MS + ids.jitter(),
-            ))
-            .unwrap_or(0)
-    } else {
-        0
-    };
+    live.q_pace_ms = body
+        .and_then(|id| engine.with_tx_body_transfer(id, |t| t.q1_pacing_interval()))
+        .flatten()
+        .and_then(|interval| now_ms.checked_add(u64::from(interval)))
+        .unwrap_or(0);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6017,9 +6024,9 @@ where
             )
         }
         BlockRole::OutgoingQBlock1 => {
-            let paced = ty == Type::NonConfirmable
-                && no_response.is_some_and(|mask| mask.suppresses(Code::CONTINUE));
-            if paced {
+            // A delayed NON Continue can still match the upload token after
+            // the next set was sent. Only the current set can grant credit.
+            if ty == Type::NonConfirmable {
                 if let Some(q) = q_ack {
                     if transfer
                         .window_base()
@@ -6064,7 +6071,7 @@ where
             .map(|_| ())?;
             let completed = super::completion_time(io, now_ms);
             if let Some(live) = row {
-                arm_q_pacing(engine, live, Some(body), ids, completed);
+                arm_q_pacing(engine, live, Some(body), completed);
             }
             Ok(())
         }
