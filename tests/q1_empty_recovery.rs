@@ -599,6 +599,39 @@ fn q1_future_and_duplicate_traffic_cannot_reset_retry_budget_then_storage_recove
 }
 #[cfg(feature = "oscore")]
 #[test]
+fn q1_empty_reset_cannot_discard_a_protected_partial_upload() {
+    let mut server = fixed();
+    let mut peer = Peer::new(&mut server, true);
+    let effects = Cell::new(0);
+    server.transport_mut().incoming = Some(valid(&mut peer, 1, 1));
+    poll(&mut server, 0, &effects);
+    poll(&mut server, 4000, &effects);
+    let frame = server.transport_mut().take().expect("protected report");
+    let mid = decode(&frame.bytes[..frame.len]).unwrap().message_id();
+    let opened = peer.open(frame);
+    assert_eq!(
+        decode(&opened.bytes[..opened.len]).unwrap().code(),
+        Code::REQUEST_ENTITY_INCOMPLETE
+    );
+    let before = transfer(&server);
+    let mut rst = Frame::default();
+    rst.len = encode(&Message::empty_rst(mid), &mut rst.bytes).unwrap();
+    server.transport_mut().incoming = Some(rst);
+    poll(&mut server, 4001, &effects);
+    assert_eq!(transfer(&server), before);
+    assert!(server.transport_mut().take().is_none());
+    report(
+        &mut server,
+        &peer,
+        12000,
+        &[0, 2, 3, 4, 5, 6, 7, 8, 9],
+        &effects,
+    );
+    assert_eq!(effects.get(), 0);
+}
+
+#[cfg(feature = "oscore")]
+#[test]
 fn q1_repeated_request_tags_keep_protected_recovery_with_each_owner() {
     // A duplicate and a valid future packet may each update B's report
     // context. Neither may change A's authenticated reply or its deadline.

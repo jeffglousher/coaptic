@@ -3205,7 +3205,7 @@ where
     // exhausted partial body. No stale pre-dispatch opportunity is retained.
     let (recover, expired) = engine.next_qblock_recovery(now_ms);
     if let Some(key) = expired {
-        client::qblock_give_up(engine, inbox, lives, oscore, key);
+        client::fail_qblock_download(engine, inbox, lives, oscore, key, CallFailure::TimedOut);
     }
     if let Some(recover) =
         recover.filter(|recover| oscore::route_allowed(oscore, recover.key().endpoint()))
@@ -3612,7 +3612,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-#[coaptic_io::dual_io(send_qblock_recover_io_async, bound(crate::app::async_server::ProtocolIo), calls(send_response => send_response_async, client::recover_qblock2 => client::recover_qblock2_async, oscore::send_qblock1_recover => oscore::send_qblock1_recover_async), methods(send_owned_packet => send_owned_packet_async))]
+#[coaptic_io::dual_io(send_qblock_recover_io_async, bound(crate::app::async_server::ProtocolIo), calls(completion_time => async_server::completion_time_async, admission::send_control_packet => admission::send_control_packet_async, client::recover_qblock2 => client::recover_qblock2_async, oscore::send_qblock1_recover => oscore::send_qblock1_recover_async), methods(send_owned_packet => send_owned_packet_async))]
 fn send_qblock_recover<Mem, T, const CALLS: usize, const REQUESTS: usize>(
     engine: &mut Engine<Mem>,
     io: &mut T,
@@ -3669,16 +3669,25 @@ where
                 oscore: oscore::no_request(),
                 request: Code::GET,
             };
-            send_response(
+            let mid = meta.mid;
+            admission::send_control_packet(
                 engine,
                 io,
-                ids,
+                now_ms,
                 meta,
                 &Response::missing_blocks(nums.into_iter().take(n)),
-                now_ms,
                 oscore,
                 dedup_closed,
-            )
+            )?;
+            let accepted_ms = completion_time(io, now_ms);
+            let mut transfer = engine
+                .rx_body_transfer(recover.id())
+                .ok_or(Error::CommitAfterSend)?;
+            transfer.remember_q1_report(mid, accepted_ms);
+            engine
+                .storage_mut()
+                .set_rx_body_transfer(recover.id(), transfer)
+                .map_err(|_| Error::CommitAfterSend)
         }
         _ => Ok(()),
     }
@@ -4024,6 +4033,11 @@ where
             let Some((peer, exchange, pending_tx)) =
                 control_route(engine, deferred, peer, mid, now_ms)
             else {
+                // RFC 9177 §4.3. An unauthenticated Reset cannot discard a
+                // protected upload. Those retain their bounded retry timer.
+                if !is_ack && !oscore::is_active(oscore) {
+                    engine.reject_q1_report(peer, mid, now_ms);
+                }
                 let _ = engine.release_rx(rx);
                 return Ok(());
             };

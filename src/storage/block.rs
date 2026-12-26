@@ -449,6 +449,13 @@ pub struct QBlockReceiveWait {
 }
 
 impl QBlockReceiveWait {
+    // Only receive waits use the bounded exponential backoff. This also
+    // lets a report retain both absolute deadlines in the existing slot.
+    const fn backoff_ms(attempts: u8) -> u32 {
+        const { assert!(QBlockTransmission::NON_MAX_RETRANSMIT < 32) };
+        QBlockTransmission::NON_RECEIVE_TIMEOUT_MS.saturating_mul(1 << attempts)
+    }
+
     /// Initial wait: recover counter 0, due at `now_ms + NON_RECEIVE_TIMEOUT`.
     #[must_use]
     pub const fn new(now_ms: u64) -> Self {
@@ -494,7 +501,7 @@ impl QBlockReceiveWait {
         if self.attempts >= QBlockTransmission::NON_MAX_RETRANSMIT {
             return None;
         }
-        let timeout_ms = self.timeout_ms.saturating_mul(2);
+        let timeout_ms = Self::backoff_ms(self.attempts + 1);
         Some(Self {
             attempts: self.attempts.saturating_add(1),
             timeout_ms,
@@ -541,6 +548,12 @@ struct NotificationSnapshot {
 enum BodyRetention {
     None,
     Wait(QBlockReceiveWait),
+    Q1Report {
+        next_timeout_ms: u64,
+        expires_ms: u64,
+        mid: crate::message::MessageId,
+        attempts: u8,
+    },
     Q2Non,
     Q2NonWait(QBlockReceiveWait),
     Q2Con,
@@ -552,6 +565,15 @@ impl BodyRetention {
     const fn wait(self) -> Option<QBlockReceiveWait> {
         match self {
             Self::Wait(wait) | Self::Q2NonWait(wait) | Self::Q2ConWait(wait) => Some(wait),
+            Self::Q1Report {
+                next_timeout_ms,
+                attempts,
+                ..
+            } => Some(QBlockReceiveWait {
+                next_timeout_ms,
+                attempts,
+                timeout_ms: QBlockReceiveWait::backoff_ms(attempts),
+            }),
             Self::None | Self::Q2Non | Self::Q2Con | Self::Static(_) => None,
         }
     }
@@ -559,7 +581,9 @@ impl BodyRetention {
     fn wait_mut(&mut self) -> Option<&mut QBlockReceiveWait> {
         match self {
             Self::Wait(wait) | Self::Q2NonWait(wait) | Self::Q2ConWait(wait) => Some(wait),
-            Self::None | Self::Q2Non | Self::Q2Con | Self::Static(_) => None,
+            Self::None | Self::Q1Report { .. } | Self::Q2Non | Self::Q2Con | Self::Static(_) => {
+                None
+            }
         }
     }
 
@@ -577,6 +601,14 @@ impl core::fmt::Debug for BodyRetention {
         match self {
             Self::None => f.write_str("None"),
             Self::Wait(wait) => wait.fmt(f),
+            Self::Q1Report {
+                mid, expires_ms, ..
+            } => f
+                .debug_struct("Q1Report")
+                .field("wait", &self.wait())
+                .field("mid", mid)
+                .field("expires_ms", expires_ms)
+                .finish(),
             Self::Q2Non => f.write_str("Q2Non"),
             Self::Q2Con => f.write_str("Q2Con"),
             Self::Q2NonWait(wait) => f.debug_tuple("Q2NonWait").field(wait).finish(),
@@ -1623,6 +1655,28 @@ impl<T: OwnedToken> BlockTransfer<T> {
         self.q_receive = self.q_receive.with_wait(wait);
     }
 
+    // Remember only the accepted, unprotected NON report. Any new body
+    // progress replaces this state in note_q_receive. A delayed Reset must
+    // not cancel a subsequent repair or a new occupant of the same slot.
+    pub(crate) fn remember_q1_report(&mut self, mid: crate::message::MessageId, now_ms: u64) {
+        if self.role == BlockRole::IncomingQBlock1
+            && let Some(wait) = self.q_receive()
+        {
+            self.q_receive = BodyRetention::Q1Report {
+                next_timeout_ms: wait.next_timeout_ms,
+                attempts: wait.attempts,
+                mid,
+                expires_ms: now_ms
+                    .saturating_add(u64::from(crate::message::Transmission::NON_LIFETIME_MS)),
+            };
+        }
+    }
+
+    pub(crate) fn matches_q1_report(&self, mid: crate::message::MessageId, now_ms: u64) -> bool {
+        matches!(self.q_receive, BodyRetention::Q1Report { mid: sent, expires_ms, .. }
+            if mid == sent && now_ms < expires_ms)
+    }
+
     /// Record a due recover: doubled wait, or `None` when max retransmit is
     /// already reached (caller should drop the partial body).
     pub fn note_q_recover(&mut self, now_ms: u64) -> Option<QBlockReceiveWait> {
@@ -1630,7 +1684,19 @@ impl<T: OwnedToken> BlockTransfer<T> {
             .q_receive
             .wait()
             .and_then(|wait| wait.next_attempt(now_ms))?;
-        self.q_receive = self.q_receive.with_wait(Some(next));
+        // A due retry is not a new report until the transport accepts it.
+        // Keep the last sent MID and its original NON lifetime on refusal.
+        if let BodyRetention::Q1Report {
+            next_timeout_ms,
+            attempts,
+            ..
+        } = &mut self.q_receive
+        {
+            *next_timeout_ms = next.next_timeout_ms;
+            *attempts = next.attempts;
+        } else {
+            self.q_receive = self.q_receive.with_wait(Some(next));
+        }
         Some(next)
     }
 

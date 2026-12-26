@@ -35,8 +35,11 @@ unchanged.
 App distinguishes concurrent Block1 and Q-Block1 uploads by the ordered
 Request-Tag list, including empty values. A duplicate or future Q-Block1
 payload uses the selected upload for recovery. The raw RX slot API still
-reserves one upload per peer and first tag. Verify parallel proxy-tagged
-uploads independently, including refusal, protected reports and reuse.
+reserves one upload per peer and first tag. An unprotected client resets
+a valid Q-Block1 missing-block report for a forgotten token. The server
+can release the partial upload on a Reset for its current report. Protected
+uploads retain their authenticated recovery path. Verify cancellation,
+delayed Resets, concurrent proxy-tagged uploads and slot reuse independently.
 
 For ordinary NON GET Q-Block2, a fresh-token Continue can resume a unique
 retained response with one TX slot. A repair uses its own token.

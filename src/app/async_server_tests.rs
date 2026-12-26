@@ -744,6 +744,160 @@ fn qblock1_missing_report_clock_failure_preserves_a_client_call_with_the_same_to
 }
 
 #[test]
+fn qblock1_async_reset_matches_only_an_accepted_missing_report() {
+    struct ReportIo(Option<MessageId>);
+    impl DatagramTransport for ReportIo {
+        type Error = ();
+    }
+    impl AsyncDatagramIo for ReportIo {
+        async fn recv(&mut self, _: &mut [u8]) -> Result<(usize, Endpoint), ()> {
+            pending().await
+        }
+        async fn send(&mut self, peer: Endpoint, bytes: &[u8]) -> Result<usize, ()> {
+            let report = crate::message::decode(bytes).unwrap();
+            assert_eq!(peer, PEER);
+            assert_eq!(report.code(), Code::REQUEST_ENTITY_INCOMPLETE);
+            assert!(self.0.replace(report.message_id()).is_none());
+            Ok(bytes.len())
+        }
+    }
+    let mut app = App::profile::<profiles::Constrained>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .allow_unprotected()
+        .bind(ReportIo(None))
+        .unwrap();
+    let block = BlockValue::new(0, true, 0).unwrap().encode();
+    let size = crate::message::encode_uint(32);
+    let opts = [
+        Opt::uri_path("upload"),
+        Opt::q_block1(&block),
+        Opt::size1(&size),
+        Opt::request_tag(b"body"),
+    ];
+    let put = Message::new(Type::NonConfirmable, Code::PUT, MessageId::new(901))
+        .with_options(&opts)
+        .with_payload(&[1; 16]);
+    let rx = app.engine.acquire_rx().unwrap();
+    app.engine.encode_rx(rx, &put).unwrap();
+    app.engine.set_rx_endpoint(rx, PEER).unwrap();
+    let upload = app.engine.apply_q_block1_rx(rx).unwrap().id();
+    app.engine.release_rx(rx).unwrap();
+    let before = app.engine.note_q_receive(upload, 0).unwrap();
+    let due = before.q_receive().unwrap().next_timeout_ms();
+    let mut timer = Timer;
+    let mut cx = Context::from_waker(Waker::noop());
+    {
+        let mut clock = || Err(());
+        let mut retry = pin!(app.progress_async(due, &mut clock, &mut timer, due + 1000));
+        assert!(matches!(
+            retry.as_mut().poll(&mut cx),
+            Poll::Ready(Err(Error::Io(DatagramIoError::Io(
+                AsyncIoError::ClockBeforeSend(())
+            ))))
+        ));
+    }
+    assert_eq!(app.engine.rx_body_transfer(upload), Some(before));
+    assert!(app.transport().0.is_none());
+    let mut clock = || Ok::<_, ()>(due + 20);
+    {
+        let mut retry = pin!(app.progress_async(due, &mut clock, &mut timer, due + 1000));
+        assert!(matches!(retry.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+    }
+    let wait = app
+        .engine
+        .rx_body_transfer(upload)
+        .unwrap()
+        .q_receive()
+        .unwrap();
+    assert_eq!(
+        wait,
+        before.q_receive().unwrap().next_attempt(due + 20).unwrap()
+    );
+    let rst = Message::empty_rst(app.transport().0.unwrap());
+    let rx = app.engine.acquire_rx().unwrap();
+    app.engine.encode_rx(rx, &rst).unwrap();
+    app.engine.set_rx_endpoint(rx, PEER).unwrap();
+    {
+        let mut receive = pin!(app.progress_async(due + 20, &mut clock, &mut timer, due + 1000));
+        assert!(matches!(
+            receive.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+    }
+    assert!(app.engine.rx_body_transfer(upload).is_none());
+    assert_eq!(app.engine.rx_occupied(), 0);
+    assert_eq!(app.engine.tx_occupied(), 0);
+}
+
+#[test]
+fn qblock2_async_accepted_repair_clock_failure_retires_download() {
+    let ready = Cell::new(true);
+    let accepted = Cell::new(0);
+    let mut app = App::profile::<profiles::Constrained>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .allow_unprotected()
+        .bind(Io {
+            ready: &ready,
+            accepted: &accepted,
+        })
+        .unwrap();
+    let mut timer = Timer;
+    let mut cx = Context::from_waker(Waker::noop());
+    let call = {
+        let mut send = pin!(app.get("large").q_block2().non().to(PEER).send_async(
+            0,
+            || Ok::<_, ()>(0),
+            &mut timer
+        ));
+        match send.as_mut().poll(&mut cx) {
+            Poll::Ready(Ok(call)) => call,
+            other => panic!("initial send: {other:?}"),
+        }
+    };
+    let block = BlockValue::new(0, true, 0).unwrap().encode();
+    let size = crate::message::encode_uint(32);
+    let opts = [Opt::etag(b"v1"), Opt::size2(&size), Opt::q_block2(&block)];
+    let response = Message::new(Type::NonConfirmable, Code::CONTENT, MessageId::new(303))
+        .with_token(call.token())
+        .with_options(&opts)
+        .with_payload(&[1; 16]);
+    let rx = app.engine.acquire_rx().unwrap();
+    app.engine.encode_rx(rx, &response).unwrap();
+    app.engine.set_rx_endpoint(rx, PEER).unwrap();
+    {
+        let mut clock = || Ok::<_, ()>(0);
+        let mut receive = pin!(app.progress_async(0, &mut clock, &mut timer, 1000));
+        assert!(matches!(
+            receive.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+    }
+    assert_eq!(app.engine.rx_body_occupied_hint(), Some(1));
+    let due = u64::from(crate::message::QBlockTransmission::NON_RECEIVE_TIMEOUT_MS);
+    let mut samples = [Ok(due), Err(())].into_iter();
+    let mut clock = || samples.next().unwrap();
+    {
+        let mut retry = pin!(app.progress_async(due, &mut clock, &mut timer, due + 1000));
+        assert!(matches!(
+            retry.as_mut().poll(&mut cx),
+            Poll::Ready(Err(Error::Io(DatagramIoError::Io(
+                AsyncIoError::ClockAfterSend(())
+            ))))
+        ));
+    }
+    assert_eq!(accepted.get(), 2);
+    assert_eq!(
+        app.take_response(call).unwrap().unwrap_err(),
+        CallFailure::ContinuationFailed
+    );
+    assert_eq!(app.engine.rx_body_occupied_hint(), Some(0));
+    assert_eq!(app.engine.rx_occupied(), 0);
+    assert_eq!(app.engine.tx_occupied(), 0);
+}
+
+#[test]
 fn accepted_retry_with_failed_clock_retires_call_without_automatic_resend() {
     let ready = Cell::new(true);
     let accepted = Cell::new(0);

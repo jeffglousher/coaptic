@@ -452,6 +452,70 @@ fn non_q_pacing_optional_continue_rearms_and_stale_continue_cannot_advance() {
     }
 }
 #[test]
+fn q1_delayed_reset_precedes_an_overdue_retry() {
+    exercise_report_reset(false, 12001, true);
+}
+
+#[test]
+fn q1_refused_retry_preserves_the_last_accepted_report() {
+    exercise_report_reset(true, 12001, true);
+}
+
+#[test]
+fn q1_expired_report_mid_cannot_release_the_partial_body() {
+    exercise_report_reset(
+        false,
+        4000 + u64::from(coaptic::message::Transmission::NON_LIFETIME_MS),
+        false,
+    );
+}
+
+fn exercise_report_reset(refuse_retry: bool, reset_at: u64, released: bool) {
+    use coaptic::message::{Message, encode};
+    let mut client = fixed();
+    let mut server = fixed();
+    without_allocating(|| {
+        let tag = BodyTag::new(b"lost").unwrap();
+        let call = client
+            .put("upload")
+            .to(PEER)
+            .non()
+            .payload(&BODY[..3072])
+            .q_block1()
+            .request_tag(tag)
+            .send(0)
+            .unwrap();
+        let key = coaptic::storage::BlockKey::new(call.token(), PEER).with_identity(tag);
+        server.transport_mut().incoming = client.transport_mut().take();
+        server.poll(0).unwrap();
+        server.poll(4000).unwrap();
+        let frame = server.transport_mut().take().unwrap();
+        let report = decode(&frame.bytes[..frame.len]).unwrap();
+        assert_eq!(report.code(), Code::REQUEST_ENTITY_INCOMPLETE);
+        if refuse_retry {
+            server.transport_mut().refuse = true;
+            assert!(server.poll(12000).is_err());
+            server.transport_mut().refuse = false;
+        }
+        assert!(server.engine().lookup_rx_body(key).is_some());
+        let mut rst = Frame::default();
+        rst.len = encode(&Message::empty_rst(report.message_id()), &mut rst.bytes).unwrap();
+        server.transport_mut().incoming = Some(rst);
+        server.poll(reset_at).unwrap();
+        assert_eq!(server.engine().lookup_rx_body(key).is_none(), released);
+        if released {
+            assert_eq!(server.transport_mut().len, 0);
+        } else {
+            let next = server.transport_mut().take().unwrap();
+            assert_ne!(
+                decode(&next.bytes[..next.len]).unwrap().message_id(),
+                report.message_id()
+            );
+        }
+    });
+}
+
+#[test]
 fn non_q_pacing_missing_report_reissue_delays_next_set_and_recovers() {
     for protected in [false, cfg!(feature = "oscore")] {
         let mut client = fixed();
@@ -485,6 +549,16 @@ fn non_q_pacing_missing_report_reissue_delays_next_set_and_recovers() {
             wrong.peer = Endpoint::v4([192, 0, 2, 99], 5683);
             client.transport_mut().incoming = Some(wrong);
             let _ = client.poll(1000);
+            if !protected {
+                let reset = client.transport_mut().take().expect("unbound report");
+                assert_eq!(reset.peer, wrong.peer);
+                let reply = decode(&reset.bytes[..reset.len]).unwrap();
+                assert!(reply.is_empty_rst());
+                assert_eq!(
+                    reply.message_id(),
+                    decode(&wrong.bytes[..wrong.len]).unwrap().message_id()
+                );
+            }
             assert_eq!(client.transport_mut().len, 0);
             client.transport_mut().incoming = Some(report);
             client.poll(4009).unwrap();
@@ -531,6 +605,16 @@ fn non_q_pacing_missing_report_reissue_delays_next_set_and_recovers() {
             );
             client.transport_mut().incoming = Some(report);
             let _ = client.poll(7000);
+            if !protected {
+                let reset = client.transport_mut().take().expect("forgotten report");
+                assert_eq!(reset.peer, report.peer);
+                let reply = decode(&reset.bytes[..reset.len]).unwrap();
+                assert!(reply.is_empty_rst());
+                assert_eq!(
+                    reply.message_id(),
+                    decode(&report.bytes[..report.len]).unwrap().message_id()
+                );
+            }
             assert_eq!(client.transport_mut().len, 0);
             let fresh = client
                 .put("upload")

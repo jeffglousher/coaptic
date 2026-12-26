@@ -12503,6 +12503,140 @@ fn qblock2_confirmable_request_gets_empty_ack_then_all_non_payloads() {
 }
 
 #[test]
+fn qblock1_cancelled_upload_resets_the_missing_report_and_releases_both_owners() {
+    static BODY: [u8; 3000] = [b'Q'; 3000];
+    let uploader = Endpoint::v4([192, 0, 2, 1], 5683);
+    let receiver = Endpoint::v4([192, 0, 2, 2], 5683);
+    let mut server = App::profile::<profiles::Default>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .route("upload", put(|_| panic!("incomplete body")))
+        .allow_unprotected()
+        .bind(WideLoopback::default())
+        .unwrap();
+    let mut client = App::profile::<profiles::Default>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .allow_unprotected()
+        .bind(WideLoopback::default())
+        .unwrap();
+    let tag = crate::storage::BodyTag::new(b"missing").unwrap();
+    let call = client
+        .put("upload")
+        .q_block1()
+        .non()
+        .request_tag(tag)
+        .payload(&BODY)
+        .to(receiver)
+        .send(0)
+        .unwrap();
+    let send = client.transport();
+    assert_eq!(send.send_n, 3);
+    server.transport_mut().inbox = Some((uploader, send.sends[0], send.send_lens[0]));
+    server.poll(0).unwrap();
+    let key = BlockKey::new(call.token(), uploader).with_identity(tag);
+    assert!(server.engine().lookup_rx_body(key).is_some());
+    assert!(client.cancel(call));
+    assert!(matches!(
+        client.take_response(call),
+        Some(Err(crate::CallFailure::Cancelled))
+    ));
+    client.transport_mut().send_n = 0;
+    let due = u64::from(QBlockTransmission::NON_RECEIVE_TIMEOUT_MS);
+    server.poll(due).unwrap();
+    let report = last_wide(&server);
+    assert_eq!(report.code(), Code::REQUEST_ENTITY_INCOMPLETE);
+    assert_eq!(
+        report.content_format(),
+        Some(Ok(ContentFormat::MISSING_BLOCKS))
+    );
+    let mid = report.message_id();
+    let send = server.transport();
+    client.transport_mut().inbox = Some((receiver, send.sends[0], send.send_lens[0]));
+    client.poll(due).unwrap();
+    assert_eq!(client.transport().send_n, 1);
+    assert!(last_wide(&client).is_empty_rst());
+    assert_eq!(last_wide(&client).message_id(), mid);
+    let send = client.transport();
+    server.transport_mut().inbox = Some((uploader, send.sends[0], send.send_lens[0]));
+    server.poll(due + 1).unwrap();
+    assert!(server.engine().lookup_rx_body(key).is_none());
+    assert_eq!(client.engine().tx_body_occupied_hint(), Some(0));
+    server.poll(3 * due).unwrap();
+    assert_eq!(server.transport().send_n, 1);
+}
+
+#[test]
+fn qblock1_reset_matches_only_the_current_report_and_peer() {
+    let uploader = Endpoint::v4([192, 0, 2, 1], 5683);
+    let stranger = Endpoint::v4([192, 0, 2, 2], 5683);
+    let mut app = App::profile::<profiles::Constrained>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .route(LED_PATH, put(put_body))
+        .allow_unprotected()
+        .bind(Loopback::default())
+        .unwrap();
+    let (mut first, n) = encode_block_req(q_block1(&[1; 16], 0, true, 100, 48));
+    first[0] |= 0x10;
+    let key = BlockKey::new(decode(&first[..n]).unwrap().token(), uploader)
+        .with_identity(crate::storage::BodyTag::new(b"upload-1").unwrap());
+    app.transport_mut().inbox = Some((uploader, first, n));
+    app.poll(0).unwrap();
+    let due = u64::from(QBlockTransmission::NON_RECEIVE_TIMEOUT_MS);
+    app.poll(due).unwrap();
+    let (_, sent, len) = app.transport_mut().last_send.take().unwrap();
+    let original = decode(&sent[..len]).unwrap().message_id();
+    // Accepting another payload retires the old report even with holes left.
+    let (mut second, n2) = encode_block_req(q_block1(&[2; 16], 1, true, 101, 48));
+    second[0] |= 0x10;
+    app.transport_mut().inbox = Some((uploader, second, n2));
+    app.poll(due + 1).unwrap();
+    let mut wire = [0; 256];
+    let len = encode(&Message::empty_rst(original), &mut wire).unwrap();
+    app.transport_mut().inbox = Some((uploader, wire, len));
+    app.poll(due + 2).unwrap();
+    assert!(app.engine().lookup_rx_body(key).is_some());
+    let now = 2 * due + 1;
+    app.poll(now).unwrap();
+    let (_, sent, len) = app.transport_mut().last_send.take().unwrap();
+    let current = decode(&sent[..len]).unwrap().message_id();
+    assert_ne!(current, original);
+    for (from, control) in [
+        (uploader, Message::empty_rst(original)),
+        (uploader, Message::empty_ack(current)),
+        (stranger, Message::empty_rst(current)),
+    ] {
+        let len = encode(&control, &mut wire).unwrap();
+        app.transport_mut().inbox = Some((from, wire, len));
+        app.poll(now + 1).unwrap();
+        assert!(app.engine().lookup_rx_body(key).is_some());
+    }
+    // A successful retry supersedes its predecessor even with no progress.
+    let now = now + 2 * due;
+    app.poll(now).unwrap();
+    let (_, sent, len) = app.transport_mut().last_send.take().unwrap();
+    let retry = decode(&sent[..len]).unwrap().message_id();
+    assert_ne!(retry, current);
+    let len = encode(&Message::empty_rst(current), &mut wire).unwrap();
+    app.transport_mut().inbox = Some((uploader, wire, len));
+    app.poll(now + 1).unwrap();
+    assert!(app.engine().lookup_rx_body(key).is_some());
+    let len = encode(&Message::empty_rst(retry), &mut wire).unwrap();
+    app.transport_mut().inbox = Some((uploader, wire, len));
+    app.poll(now + 2).unwrap();
+    assert!(app.engine().lookup_rx_body(key).is_none());
+    // Delayed duplicate Reset must not delete a new occupant of the slot.
+    let (mut fresh, len_fresh) = encode_block_req(q_block1(&[4; 16], 0, true, 102, 48));
+    fresh[0] |= 0x10;
+    app.transport_mut().inbox = Some((uploader, fresh, len_fresh));
+    app.poll(now + 3).unwrap();
+    app.transport_mut().inbox = Some((uploader, wire, len));
+    app.poll(now + 4).unwrap();
+    assert!(app.engine().lookup_rx_body(key).is_some());
+}
+
+#[test]
 fn qblock1_missing_report_reissues_exact_ranges_and_retains_upload_until_final_response() {
     static BODY: [u8; 3000] = [b'Q'; 3000];
     let peer = Endpoint::v4([192, 0, 2, 1], 5683);
@@ -12646,9 +12780,31 @@ fn qblock1_invalid_missing_reports_are_silent_and_preserve_later_recovery() {
         assert_eq!(app.engine().tx_body_transfer(id), before);
         assert!(app.take_response(call).is_none());
     }
+    let unknown = Token::new(b"wrong").unwrap();
+    let repeated = [Opt::content_format(&cf), Opt::content_format(&cf)];
+    for (options, payload) in [
+        (&opts[..], &[2, 1][..]),
+        (&opts[..], &[][..]),
+        (&[][..], &[1][..]),
+        (&repeated[..], &[1][..]),
+    ] {
+        let report = Message::new(
+            Type::NonConfirmable,
+            Code::REQUEST_ENTITY_INCOMPLETE,
+            MessageId::new(549),
+        )
+        .with_token(unknown)
+        .with_options(options)
+        .with_payload(payload);
+        let n = encode(&report, &mut wire).unwrap();
+        app.transport_mut().inbox = Some((peer, wire, n));
+        app.poll(10).unwrap();
+        assert_eq!(app.transport().send_n, 0);
+        assert_eq!(app.engine().tx_body_transfer(id), before);
+    }
     for (from, token) in [
         (Endpoint::v4([192, 0, 2, 9], 5683), call.token()),
-        (peer, Token::new(b"wrong").unwrap()),
+        (peer, unknown),
     ] {
         let report = Message::new(
             Type::NonConfirmable,
@@ -12661,7 +12817,12 @@ fn qblock1_invalid_missing_reports_are_silent_and_preserve_later_recovery() {
         let n = encode(&report, &mut wire).unwrap();
         app.transport_mut().inbox = Some((from, wire, n));
         app.poll(11).unwrap();
-        assert_eq!(app.transport().send_n, 0);
+        // A valid report for an unknown (peer, token) is reset. It cannot
+        // cause a reissue on the still-live upload or change its occupancy.
+        assert_eq!(app.transport().send_n, 1);
+        assert!(last_wide(&app).is_empty_rst());
+        assert_eq!(last_wide(&app).message_id(), MessageId::new(550));
+        app.transport_mut().send_n = 0;
         assert_eq!(app.engine().tx_body_transfer(id), before);
     }
     let report = Message::new(

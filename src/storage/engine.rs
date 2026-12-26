@@ -1578,6 +1578,28 @@ impl<S: Storage + BodySlots> Engine<S> {
         Some(transfer)
     }
 
+    pub(crate) fn reject_q1_report(&mut self, peer: Endpoint, mid: MessageId, now_ms: u64) {
+        if self.rx_body_occupied_hint() == Some(0) {
+            return;
+        }
+        let mut owner = None;
+        for index in 0..self.capacities().rx_body_slots.unwrap_or(0) {
+            let id = SlotId::from_index(index);
+            if self.with_rx_body_transfer(id, |transfer| {
+                transfer.endpoint() == peer && transfer.matches_q1_report(mid, now_ms)
+            }) == Some(true)
+            {
+                if owner.is_some() {
+                    return;
+                }
+                owner = Some(id);
+            }
+        }
+        if let Some(id) = owner {
+            let _ = self.release_rx_body(id);
+        }
+    }
+
     /// Remember the first accepted Q-Block2 response's transport mode and arm
     /// its receive wait. Known-size NON responses recover missing suffixes;
     /// CON and unspecified modes retain observed-hole recovery. Later packets

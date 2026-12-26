@@ -1022,18 +1022,26 @@ where
         && !expected
             .is_some_and(|wait| engine.commit_qblock_recovery(recover, wait, io.completed_at()));
     if accepted_failure || commit_failed {
-        // A Q-Block1 report belongs to a server upload. The remote sender
-        // can independently choose the token of an unrelated local Call.
-        if recover.role() == BlockRole::IncomingQBlock2 {
-            client::qblock_give_up(
+        // The client continuation already records a failed send. Only a
+        // later timer commit failure still needs to retire the download.
+        // A server Q-Block1 upload can share a token with an unrelated Call.
+        if commit_failed && recover.role() == BlockRole::IncomingQBlock2 {
+            client::fail_qblock_download(
                 engine,
                 inbox,
                 lives,
                 oscore,
                 crate::storage::ExchangeKey::new(recover.key().token(), recover.key().endpoint()),
+                CallFailure::ContinuationFailed,
             );
         }
-        let _ = engine.release_rx_body(recover.id());
+        // Client cleanup can already have reclaimed the body.
+        if engine.with_rx_body_transfer(recover.id(), |row| {
+            row.role() == recover.role() && row.key() == recover.key()
+        }) == Some(true)
+        {
+            let _ = engine.release_rx_body(recover.id());
+        }
     }
     limit_engine_deadlines(engine, io);
     if commit_failed {

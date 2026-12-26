@@ -114,11 +114,34 @@ pub(super) fn acquire_tx_or_evict<S: Storage + DatagramSlots + DedupSlots>(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[coaptic_io::dual_io(send_control_response_async, bound(crate::app::async_server::ProtocolIo), calls(finish_send => finish_send_async))]
+#[coaptic_io::dual_io(send_control_response_async, bound(crate::app::async_server::ProtocolIo), calls(send_control_packet => send_control_packet_async))]
 pub(super) fn send_control_response<S, T, const REQUESTS: usize>(
     engine: &mut Engine<S>,
     io: &mut T,
     ids: &mut AppIds,
+    now_ms: u64,
+    meta: SendResponse<'_, S::Token>,
+    response: &Response<'_, S::Token>,
+    oscore: &mut oscore::Field<REQUESTS, S::Token>,
+    dedup_closed: &mut Option<DedupClosed>,
+) -> Result<(), Error<T::Error>>
+where
+    S: Storage + DatagramSlots + PendingCons + DedupSlots,
+    T: DatagramIo,
+{
+    let mut meta = meta;
+    if meta.ty == Type::NonConfirmable {
+        meta.mid = ids.next_for(engine, io, now_ms)?;
+    }
+    send_control_packet(engine, io, now_ms, meta, response, oscore, dedup_closed)
+}
+
+// The caller has selected the wire MID. A timed missing-block report has
+// no incoming message to reply to and needs that exact MID for Reset.
+#[coaptic_io::dual_io(send_control_packet_async, bound(crate::app::async_server::ProtocolIo), calls(finish_send => finish_send_async))]
+pub(super) fn send_control_packet<S, T, const REQUESTS: usize>(
+    engine: &mut Engine<S>,
+    io: &mut T,
     now_ms: u64,
     meta: SendResponse<'_, S::Token>,
     response: &Response<'_, S::Token>,
@@ -134,11 +157,7 @@ where
         Type::NonConfirmable => Type::NonConfirmable,
         _ => return Ok(()),
     };
-    let mid = if ty == Type::NonConfirmable {
-        ids.next_for(engine, io, now_ms)?
-    } else {
-        meta.mid
-    };
+    let mid = meta.mid;
     let tx = control_tx(engine).ok_or(Error::Saturated)?;
     if let Err(error) = encode_response::<S, T::Error, REQUESTS>(
         engine,
