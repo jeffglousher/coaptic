@@ -43,9 +43,10 @@ verified unprotected cancellation and slot reuse on the #883 tree with a
 shared token per upload. Unprotected NON uploads can now select
 `q_block1_distinct_tokens()` for a fresh token per payload and repair.
 The first token identifies the Call. Later tokens and their payload-set
-indices use the remaining space in its 512-byte request buffer. Verify
-the distinct-token client independently, including completion on earlier
-tokens and cancellation during repair. NON Q-Block1 clients check
+indices use the remaining space in its 512-byte request buffer. Independent
+unprotected loopback checks covered completion on earlier tokens, repair,
+cancellation and Q-Block2 replies on the answering token. Keep multi-set
+loss and async checks open. NON Q-Block1 clients check
 Continue against the current payload set and use
 one randomized interval per upload when feedback is lost. Timer progress
 does not acknowledge data. Unprotected uploads retain missing-block report
@@ -53,6 +54,21 @@ IDs for the life of the upload. Duplicate reports cannot postpone the next
 set. Exhausting the bounded history retires that Call before another send.
 Verify lost, delayed and repeated Continue and repair reports, protected
 recovery and concurrent proxy-tagged uploads independently.
+
+For tagged NON writes, retain the Q-Block2 result for repair
+without dispatching the write again. An empty request can retrieve the
+result by its ordered options, including all Request-Tags. The prepared
+result survives a failed send or cancellation of the send future until
+its deadline. When a full slot cannot store the selection, refuse a
+possible repair with 5.03 before dispatch. A different selection can
+still identify another retained reply. A deferred write also refuses
+repairs until its result exists. A partial send leaves the result
+available for repair and the handle available for completion retry.
+The independent suite checked
+the write count and reply bytes for unprotected static and borrowed
+results, including reordered conditional uploads. Verify interrupted
+sends, full-slot refusal, expiry, protected and deferred replies with
+independent peers.
 
 For ordinary NON GET Q-Block2, a fresh-token Continue can resume a unique
 retained response with one TX slot. A repair uses its own token.

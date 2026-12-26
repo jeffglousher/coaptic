@@ -1082,6 +1082,387 @@ fn distinct_q1_qblock2_response_keeps_only_the_replying_payload_token() {
 }
 
 #[test]
+fn q1_upload_reply_repair_does_not_dispatch_the_write_twice() {
+    repair_write_result::<false>(false, true, None);
+    repair_write_result::<false>(false, false, None);
+}
+
+#[test]
+fn tagged_write_static_reply_survives_a_lost_block() {
+    repair_write_result::<true>(false, true, None);
+    repair_write_result::<true>(false, false, None);
+}
+
+#[test]
+fn conditional_q1_upload_reply_repair_preserves_block_zero_precondition() {
+    for order in [[0, 1, 2], [2, 1, 0]] {
+        repair_write_result::<false>(false, true, Some(order));
+    }
+}
+
+#[cfg(feature = "oscore")]
+#[test]
+fn protected_q1_upload_reply_repair_uses_the_authenticated_snapshot() {
+    repair_write_result::<false>(true, false, None);
+    repair_write_result::<false>(true, false, Some([0, 1, 2]));
+}
+
+fn repair_write_result<const STATIC: bool>(
+    protected: bool,
+    distinct: bool,
+    conditional_order: Option<[usize; 3]>,
+) {
+    fn respond<const STATIC: bool>(request: Request<'_>) -> Response<'static> {
+        DISPATCHES.with(|count| count.set(count.get() + 1));
+        if request.body() != Some(&BODY[..2305]) {
+            return Response::bad_request();
+        }
+        let response = Response::new(Code::CHANGED).etag(b"result");
+        if STATIC {
+            response.with_static(&BODY[..2501])
+        } else {
+            response.payload_borrowed(&BODY[..2501])
+        }
+    }
+
+    let mut client = fixed();
+    let mut server = App::with_resources(
+        Resources::<Buffers>::new()
+            .routes::<1>()
+            .block_wise::<true>(),
+    )
+    .allow_unprotected()
+    .deterministic_for_tests()
+    .route("upload", put(respond::<STATIC>))
+    .bind(Io::default())
+    .unwrap();
+    protect(&mut client, &mut server, protected);
+    DISPATCHES.with(|count| count.set(0));
+    without_allocating(|| {
+        let request = client
+            .put("upload")
+            .to(PEER)
+            .non()
+            .payload(&BODY[..2305])
+            .q_block2()
+            .request_tag(BodyTag::new(b"reply").unwrap());
+        let request = if conditional_order.is_some() {
+            request.if_none_match()
+        } else {
+            request
+        };
+        let call = if distinct {
+            request.q_block1_distinct_tokens()
+        } else {
+            request.q_block1()
+        }
+        .send(0)
+        .unwrap();
+        assert_eq!(client.transport().len, 3);
+        for index in conditional_order.unwrap_or([0, 1, 2]) {
+            server.transport_mut().incoming = Some(client.transport().output[index]);
+            server.poll(1).unwrap();
+        }
+        drain(&mut client);
+        assert_eq!(DISPATCHES.with(Cell::get), 1);
+        assert_eq!(server.transport().len, 3);
+        for num in 0..3 {
+            let frame = server.transport_mut().take().unwrap();
+            let packet = decode(&frame.bytes[..frame.len]).unwrap();
+            if protected {
+                assert!(packet.oscore().is_some());
+            } else {
+                assert_eq!(packet.q_block2().next().unwrap().unwrap().num(), num);
+            }
+            if num != 1 {
+                client.transport_mut().incoming = Some(frame);
+                client.poll(2).unwrap();
+            }
+        }
+        let due = 2 + u64::from(coaptic::message::QBlockTransmission::NON_RECEIVE_TIMEOUT_MS);
+        client.poll(due).unwrap();
+        let repair = client.transport_mut().take().unwrap();
+        let packet = decode(&repair.bytes[..repair.len]).unwrap();
+        if protected {
+            assert!(packet.oscore().is_some());
+        } else {
+            assert_eq!(packet.code(), Code::PUT);
+            assert!(packet.payload().is_empty());
+            assert_eq!(packet.if_none_match(), conditional_order.is_some());
+            assert_eq!(packet.q_block2().next().unwrap().unwrap().num(), 1);
+        }
+        server.transport_mut().incoming = Some(repair);
+        server.poll(due + 1).unwrap();
+        assert_eq!(DISPATCHES.with(Cell::get), 1, "repair repeated the PUT");
+        client.transport_mut().incoming = server.transport_mut().take();
+        client.poll(due + 2).unwrap();
+        let response = client.take_response(call).unwrap().unwrap();
+        assert_eq!(response.token(), Some(call.token()));
+        assert_eq!(response.code(), Code::CHANGED);
+        assert_eq!(response.body(), Some(&BODY[..2501]));
+    });
+}
+
+#[test]
+fn tagged_write_first_empty_put_can_select_only_block_zero() {
+    for static_body in [false, true] {
+        check_empty_write_reply(21, false, 1, static_body);
+    }
+}
+
+#[test]
+fn tagged_write_one_block_result_survives_a_lost_reply() {
+    for static_body in [false, true] {
+        check_empty_write_reply(13, true, 0, static_body);
+    }
+}
+
+fn check_empty_write_reply(size: usize, whole: bool, missing: u32, static_body: bool) {
+    use coaptic::message::{BlockValue, Message, MessageId, Opt, Token, Type, encode};
+    let mut server = fixed();
+    let mut calls = 0;
+    for (mid, num, more) in [(21, 0, whole), (22, missing, false)] {
+        let block = BlockValue::new(num, more, 0).unwrap().encode();
+        let options = [
+            Opt::uri_path("upload"),
+            Opt::q_block2(&block),
+            Opt::request_tag(b"new"),
+        ];
+        let token = Token::new(&[mid as u8]).unwrap();
+        let message = Message::new(Type::NonConfirmable, Code::PUT, MessageId::new(mid))
+            .with_token(token)
+            .with_options(&options);
+        let mut frame = Frame::default();
+        frame.len = encode(&message, &mut frame.bytes).unwrap();
+        server.transport_mut().incoming = Some(frame);
+        server
+            .poll_with(u64::from(mid), |request, _| {
+                calls += 1;
+                assert!(request.payload().is_empty());
+                let response = Response::new(Code::CHANGED).etag(b"done");
+                if static_body {
+                    response.with_static(&BODY[..size])
+                } else {
+                    response.payload_borrowed(&BODY[..size])
+                }
+            })
+            .unwrap();
+        assert_eq!(calls, 1, "one write for both selections");
+        let frame = server.transport_mut().take().unwrap();
+        let msg = decode(&frame.bytes[..frame.len]).unwrap();
+        assert_eq!(msg.code(), Code::CHANGED);
+        assert_eq!(msg.token(), token);
+        assert_eq!(msg.q_block2().next().unwrap().unwrap().num(), num);
+        let offset = num as usize * 16;
+        assert_eq!(msg.payload(), &BODY[offset..size.min(offset + 16)]);
+        assert!(server.transport_mut().take().is_none());
+    }
+}
+
+#[test]
+fn tagged_write_repair_after_first_or_partial_send_failure() {
+    for sent in 0..3 {
+        check_interrupted_write_reply(Some(sent));
+    }
+}
+
+#[test]
+fn tagged_write_repair_after_dropping_pending_send() {
+    check_interrupted_write_reply(None);
+}
+
+fn check_interrupted_write_reply(fail_after: Option<usize>) {
+    use coaptic::message::{
+        BlockValue, Message, MessageId, Opt, Token, Transmission, Type, encode,
+    };
+    use std::task::{Context, Waker};
+
+    let request = |mid: u16, initial: bool| {
+        let block = BlockValue::new(0, initial, 0).unwrap().encode();
+        let options = [
+            Opt::uri_path("upload"),
+            Opt::q_block2(&block),
+            Opt::request_tag(b"write"),
+        ];
+        let message = Message::new(Type::NonConfirmable, Code::POST, MessageId::new(mid))
+            .with_token(Token::new(&mid.to_be_bytes()).unwrap())
+            .with_options(&options)
+            .with_payload(if initial { b"change" } else { b"" });
+        let mut frame = Frame::default();
+        frame.len = encode(&message, &mut frame.bytes).unwrap();
+        frame
+    };
+    let mut server = fixed();
+    let calls = Cell::new(0);
+    let respond = |_: Request<'_>, _| {
+        calls.set(calls.get() + 1);
+        Response::new(Code::CHANGED)
+            .etag(b"done")
+            .with_static(&BODY[..35])
+    };
+    without_allocating(|| {
+        server.transport_mut().incoming = Some(request(32, true));
+        if let Some(sent) = fail_after {
+            server.transport_mut().fail_after = Some(sent);
+            assert!(matches!(
+                server.poll_with(1, respond),
+                Err(coaptic::app::Error::Io(_))
+            ));
+            assert_eq!(server.transport().len, sent);
+            server.transport_mut().fail_after = None;
+            drain(&mut server);
+        } else {
+            ready(server.wait_async(1, &mut Timer, std::future::pending())).unwrap();
+            server.transport_mut().pause_send = true;
+            {
+                let mut timer = Timer;
+                let mut clock = || Ok::<_, ()>(1);
+                let mut future = std::pin::pin!(
+                    server.progress_with_async(1, &mut clock, &mut timer, 20, respond)
+                );
+                assert!(
+                    future
+                        .as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+            }
+            server.transport_mut().pause_send = false;
+        }
+        assert_eq!(calls.get(), 1);
+        assert_eq!(server.engine_mut().tx_occupied(), 0);
+        server.transport_mut().incoming = Some(request(33, false));
+        server.poll_with(2, respond).unwrap();
+        assert_eq!(calls.get(), 1, "repair repeated the POST");
+        let frame = server.transport_mut().take().unwrap();
+        let msg = decode(&frame.bytes[..frame.len]).unwrap();
+        assert_eq!(msg.code(), Code::CHANGED);
+        assert_eq!(msg.token(), Token::new(&33u16.to_be_bytes()).unwrap());
+        assert_eq!(msg.payload(), &BODY[..16]);
+        assert!(server.transport_mut().take().is_none());
+        assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 1);
+        server
+            .poll(2 + u64::from(Transmission::EXCHANGE_LIFETIME_MS))
+            .unwrap();
+        assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 0);
+    });
+}
+
+#[test]
+fn tagged_write_q2_matches_ordered_tags_across_windows_and_expires() {
+    use coaptic::message::{
+        BlockValue, Message, MessageId, Opt, Token, Transmission, Type, encode,
+    };
+    static A: [u8; 183] = [1; 183];
+    static B: [u8; 183] = [2; 183];
+    fn respond(request: Request<'_>) -> Response<'static> {
+        DISPATCHES.with(|count| count.set(count.get() + 1));
+        match request.payload() {
+            b"a" => Response::new(Code::CHANGED).etag(b"a").payload_borrowed(&A),
+            b"b" => Response::new(Code::CHANGED).etag(b"b").payload_borrowed(&B),
+            _ => Response::bad_request(),
+        }
+    }
+    let mut server = App::with_resources(
+        Resources::<Buffers>::new()
+            .routes::<1>()
+            .block_wise::<true>(),
+    )
+    .allow_unprotected()
+    .deterministic_for_tests()
+    .route("upload", coaptic::post(respond))
+    .bind(Io::default())
+    .unwrap();
+    DISPATCHES.with(|count| count.set(0));
+
+    let request = |mid, token: &[u8], tag: &[u8], num, more, payload: &[u8]| {
+        let block = BlockValue::new(num, more, 0).unwrap().encode();
+        let options = [
+            Opt::uri_path("upload"),
+            Opt::q_block2(&block),
+            Opt::request_tag(b""),
+            Opt::request_tag(tag),
+        ];
+        let msg = Message::new(Type::NonConfirmable, Code::POST, MessageId::new(mid))
+            .with_token(Token::new(token).unwrap())
+            .with_options(&options)
+            .with_payload(payload);
+        let mut frame = Frame::default();
+        frame.len = encode(&msg, &mut frame.bytes).unwrap();
+        frame
+    };
+    without_allocating(|| {
+        for (mid, tag) in [(10, b"a"), (11, b"b")] {
+            server.transport_mut().incoming = Some(request(mid, tag, tag, 0, true, tag));
+            server.poll(1).unwrap();
+            assert_eq!(server.transport().len, 10);
+            drain(&mut server);
+        }
+        assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 2);
+        server.transport_mut().incoming = Some(request(18, b"third", b"c", 0, true, b"a"));
+        let outcome = server.poll(2);
+        assert_eq!(
+            DISPATCHES.with(Cell::get),
+            2,
+            "third write ran with no reply slot"
+        );
+        outcome.unwrap();
+        let refused = server.transport_mut().take().unwrap();
+        assert_eq!(
+            decode(&refused.bytes[..refused.len]).unwrap().code(),
+            Code::SERVICE_UNAVAILABLE
+        );
+        server.transport_mut().incoming = Some(request(19, b"all", b"a", 0, true, b""));
+        server.poll(2).unwrap();
+        assert_eq!(DISPATCHES.with(Cell::get), 2);
+        assert_eq!(server.transport().len, 10);
+        drain(&mut server);
+        // The exact token never gives access to the other result.
+        server.transport_mut().incoming = Some(request(12, b"a", b"b", 1, false, b""));
+        server.poll(2).unwrap();
+        let refused = server.transport_mut().take().unwrap();
+        assert_eq!(
+            decode(&refused.bytes[..refused.len]).unwrap().code(),
+            Code::BAD_REQUEST
+        );
+
+        server.transport_mut().incoming = Some(request(13, b"pull", b"b", 10, true, b""));
+        server.poll(3).unwrap();
+        for (num, expected) in [(10, &B[160..176]), (11, &B[176..])] {
+            let frame = server.transport_mut().take().unwrap();
+            let msg = decode(&frame.bytes[..frame.len]).unwrap();
+            assert_eq!(msg.token(), Token::new(b"b").unwrap());
+            assert_eq!(msg.q_block2().next().unwrap().unwrap().num(), num);
+            assert_eq!(msg.payload(), expected);
+        }
+        for (mid, tag, expected) in [(14, b"a", &A), (15, b"b", &B)] {
+            server.transport_mut().incoming = Some(request(mid, b"fix", tag, 0, false, b""));
+            server.poll(4).unwrap();
+            let frame = server.transport_mut().take().unwrap();
+            let msg = decode(&frame.bytes[..frame.len]).unwrap();
+            assert_eq!(msg.token(), Token::new(b"fix").unwrap());
+            assert_eq!(msg.payload(), &expected[..16]);
+        }
+        assert_eq!(DISPATCHES.with(Cell::get), 2);
+        let expired = 4 + u64::from(Transmission::EXCHANGE_LIFETIME_MS);
+        server.poll(expired).unwrap();
+        assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 0);
+        server.transport_mut().incoming = Some(request(16, b"late", b"b", 1, false, b""));
+        server.poll(expired + 1).unwrap();
+        let refused = server.transport_mut().take().unwrap();
+        assert_eq!(
+            decode(&refused.bytes[..refused.len]).unwrap().code(),
+            Code::BAD_REQUEST
+        );
+        assert_eq!(DISPATCHES.with(Cell::get), 2);
+        server.transport_mut().incoming = Some(request(17, b"new", b"a", 0, true, b"a"));
+        server.poll(expired + 2).unwrap();
+        assert_eq!(server.transport().len, 10);
+        assert_eq!(DISPATCHES.with(Cell::get), 3);
+    });
+}
+
+#[test]
 fn distinct_q1_paces_every_set_without_continue() {
     let mut client = fixed();
     without_allocating(|| {

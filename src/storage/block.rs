@@ -1454,13 +1454,18 @@ impl<T: OwnedToken> BlockTransfer<T> {
     }
 
     pub(crate) fn plain_q_snapshot(&self) -> bool {
+        // Borrowed pool entries expose static backing while copied transfer
+        // metadata omits it. Both views identify the same retained response.
         matches!(
             self.q,
             Some(QWindow {
                 control: QControl::Plain { .. } | QControl::Unkeyed { .. },
                 ..
             })
-        ) && matches!(self.q_receive, BodyRetention::None)
+        ) && matches!(
+            self.q_receive,
+            BodyRetention::None | BodyRetention::Static(_)
+        )
     }
 
     pub(crate) const fn terminal_deadline(&self) -> Option<u64> {
