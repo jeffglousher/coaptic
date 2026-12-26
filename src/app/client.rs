@@ -371,7 +371,7 @@ impl ReplyMeta {
     ) -> Result<Self, CallFailure> {
         Ok(
             ReplyCapture::checked(parsed, peer, received_at_ms, &ResponseOptions::read(parsed))?
-                .retain(),
+                .retain(parsed.token()),
         )
     }
 
@@ -496,10 +496,13 @@ impl<'a, 'wire, K: OwnedToken> ReplyCapture<'a, 'wire, K> {
         })
     }
 
-    fn retain(self) -> ReplyMeta {
+    fn retain(self, call_token: K) -> ReplyMeta {
         let parsed = self.parsed;
-        let prefix = Message::new(parsed.ty(), parsed.code(), parsed.message_id())
-            .with_token(parsed.token());
+        // Snapshot identity follows the Call, even when a later request
+        // completed it. Every Token uses the App's configured length.
+        debug_assert_eq!(call_token.len(), parsed.token().len());
+        let prefix =
+            Message::new(parsed.ty(), parsed.code(), parsed.message_id()).with_token(call_token);
         let mut header = [0; RESPONSE_OPTION_BYTES];
         let start = prefix
             .encode(&mut header)
@@ -903,8 +906,13 @@ const NO_OBSERVED_SEQ: u32 = u32::MAX;
 #[derive(Clone, Copy, Debug)]
 struct LiveCall<K: OwnedToken = Token> {
     call: Call<K>,
-    // RFC 7959 §3.4. A GET for a later block is a separate exchange.
-    // The original Call still owns Observe, the assembly and the inbox.
+    // Zero for shared tokens. The first packet uses the Call token.
+    q1_tokens: u8,
+    // After the upload ends, keep its Tokens reserved until collection
+    // without admitting them to any subsequent response-body exchange.
+    q1_closed: bool,
+    // A later Observe GET or a Q-Block2 reply to a distinct upload Token
+    // uses its own exchange identity. The Call owns assembly and the inbox.
     block2_token: Option<K>,
     request: RetainedRequest,
     accept: Option<ContentFormat>,
@@ -934,6 +942,62 @@ struct LiveCall<K: OwnedToken = Token> {
 }
 
 impl<K: OwnedToken> LiveCall<K> {
+    // Append exact tokens and their payload-set indices after the canonical
+    // request. The packet prefix (including any FETCH body) stays unchanged.
+    fn q1_set(&self, token: K) -> Option<u8> {
+        if self.q1_tokens == 0 || self.call.token().len() != token.len() {
+            return None;
+        }
+        if token == self.call.token() {
+            return Some(0);
+        }
+        let request = self.request.identity()?;
+        request.bytes[usize::from(request.len)..]
+            .chunks_exact(token.len() + 1)
+            .take(usize::from(self.q1_tokens - 1))
+            .find(|entry| &entry[1..] == token.as_bytes())
+            .map(|entry| entry[0])
+    }
+
+    fn uses_token(&self, token: K) -> bool {
+        self.call.token() == token
+            || self.block2_token == Some(token)
+            || self.q1_set(token).is_some()
+    }
+
+    fn reserve_q1(&self, additional: usize) -> Result<(), BlockTransferError> {
+        let request = self
+            .request
+            .identity()
+            .ok_or(BlockTransferError::MissingIdentity)?;
+        let capacity =
+            (request.bytes.len() - usize::from(request.len)) / (self.call.token().len() + 1);
+        let total = usize::from(self.q1_tokens) + additional;
+        if total > capacity + 1 || total > usize::from(u8::MAX) {
+            return Err(BlockTransferError::Overflow);
+        }
+        Ok(())
+    }
+
+    fn remember_q1(&mut self, token: K, num: u32) -> Result<(), BlockTransferError> {
+        let RetainedRequest::Identity { request, .. } = &mut self.request else {
+            return Err(BlockTransferError::MissingIdentity);
+        };
+        let count = self
+            .q1_tokens
+            .checked_add(1)
+            .ok_or(BlockTransferError::Overflow)?;
+        let entry = request.bytes[usize::from(request.len)..]
+            .chunks_exact_mut(token.len() + 1)
+            .nth(usize::from(self.q1_tokens - 1))
+            .ok_or(BlockTransferError::Overflow)?;
+        entry[0] = u8::try_from(num / u32::from(crate::storage::BlockTransfer::MAX_PAYLOADS))
+            .map_err(|_| BlockTransferError::Overflow)?;
+        entry[1..].copy_from_slice(token.as_bytes());
+        self.q1_tokens = count;
+        Ok(())
+    }
+
     #[inline]
     const fn observed(&self) -> Option<(u32, u64)> {
         if self.observed_seq == NO_OBSERVED_SEQ {
@@ -1022,17 +1086,21 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
         &self,
         ids: &mut AppIds,
         mut random: impl FnMut(&mut [u8]) -> bool,
+        preparing: Option<&LiveCall<K>>,
     ) -> Result<K, Error<E>> {
-        if self.is_empty() {
+        if self.is_empty() && preparing.is_none() {
             return ids.token(&mut random).map_err(Error::Identity);
         }
         for _ in 0..8 {
             let token = ids.token(&mut random).map_err(Error::Identity)?;
+            if preparing.is_some_and(|live| live.uses_token(token)) {
+                continue;
+            }
             let mut clash = false;
             for index in 0..CALLS {
                 if self.present[index]
                     && let Some(live) = self.rows[index].as_ref()
-                    && (live.call.token() == token || live.block2_token == Some(token))
+                    && live.uses_token(token)
                 {
                     clash = true;
                     break;
@@ -1514,7 +1582,7 @@ pub struct Outgoing<
     if_none_match: bool,
     queries: [&'a str; MAX_PATH_SEGMENTS],
     query_n: u8,
-    q_block1: bool,
+    q_block1: Q1Mode,
     q_block2: bool,
     block2: Option<BlockValue>,
     observe: OutgoingObserve,
@@ -1638,7 +1706,7 @@ where
             if_none_match: false,
             queries: [""; MAX_PATH_SEGMENTS],
             query_n: 0,
-            q_block1: false,
+            q_block1: Q1Mode::Off,
             q_block2: false,
             block2: None,
             observe: OutgoingObserve::Off,
@@ -2113,7 +2181,23 @@ where
     /// This per-upload limit does not establish endpoint-wide congestion control.
     #[must_use]
     pub const fn q_block1(mut self) -> Self {
-        self.q_block1 = true;
+        self.q_block1 = Q1Mode::Shared;
+        self
+    }
+
+    /// Like [`Self::q_block1`], with a fresh Token per payload and repair
+    /// (RFC 9177 §6). Requires an unprotected NON request without Observe.
+    /// The first Token identifies the Call. A terminal response or missing
+    /// report can use any issued Token. Continue must match the current set.
+    ///
+    /// After the first payload each Token and one set byte share the
+    /// [`OBSERVE_REQUEST_BYTES`] buffer with the encoded request identity.
+    /// At most 255 payloads including repairs are tracked. If the original
+    /// upload cannot fit, send returns `Error::Block(BlockTransferError::Overflow)`
+    /// before transmitting. Exhaustion during repair retires the Call.
+    #[must_use]
+    pub const fn q_block1_distinct_tokens(mut self) -> Self {
+        self.q_block1 = Q1Mode::Distinct;
         self
     }
 
@@ -2348,10 +2432,18 @@ where
         if observe != OutgoingObserve::Off && !matches!(self.code, Code::GET | Code::FETCH) {
             return Err(Error::ObserveMethodUnsupported);
         }
+        let distinct = self.q_block1 == Q1Mode::Distinct;
+        if distinct
+            && (self.ty != Type::NonConfirmable
+                || observe != OutgoingObserve::Off
+                || super::oscore::is_active(&self.app.oscore))
+        {
+            return Err(Error::DistinctQBlock1Unsupported);
+        }
         if self
             .no_response
             .is_some_and(|value| value.suppresses(Code::REQUEST_ENTITY_INCOMPLETE))
-            && self.q_block1
+            && self.q_block1 != Q1Mode::Off
         {
             return Err(Error::NoResponseUploadUnsupported);
         }
@@ -2409,12 +2501,13 @@ where
             etag: self.etag,
             if_match: self.if_match,
             if_none_match: self.if_none_match,
-            q_block1: self.q_block1,
+            q_block1: self.q_block1 != Q1Mode::Off,
             q_block2: self.q_block2,
             block2: self.block2,
             observe,
         };
         let request_identity = if observe == OutgoingObserve::Off
+            && !distinct
             && self.code != Code::FETCH
             && self.custom_options.is_empty()
         {
@@ -2422,6 +2515,9 @@ where
         } else {
             Some(
                 request_identity_identity(&spec).map_err(|error| match error {
+                    EncodeError::BufferTooSmall if distinct => {
+                        Error::Block(BlockTransferError::Overflow)
+                    }
                     EncodeError::BufferTooSmall if !self.custom_options.is_empty() => {
                         Error::CustomRequestTooLarge
                     }
@@ -2523,7 +2619,7 @@ where
                 .ok_or(Error::Saturated)?;
             (index, self.app.next_token()?, None)
         };
-        if self.q_block1 && self.request_tag.is_absent() {
+        if self.q_block1 != Q1Mode::Off && self.request_tag.is_absent() {
             return Err(Error::RequestTagRequired);
         }
         if !self.request_tag.is_absent()
@@ -2590,6 +2686,8 @@ where
         let call = Call::new(token, dest);
         let live = LiveCall {
             call,
+            q1_tokens: u8::from(distinct && staged.body.is_some()),
+            q1_closed: false,
             block2_token: None,
             request: match request_identity {
                 Some(request) => RetainedRequest::Identity {
@@ -2649,6 +2747,23 @@ where
             replacing,
             owned: true,
         };
+        if distinct && let Some(body) = prepared.staged.as_ref().and_then(|s| s.body) {
+            let remaining = prepared
+                .engine
+                .with_tx_body_transfer(body, |t| {
+                    t.filled()
+                        .div_ceil(1usize << (t.szx() + 4))
+                        .saturating_sub(1)
+                })
+                .expect("staged upload");
+            prepared
+                .live
+                .as_ref()
+                .expect("staged upload")
+                .1
+                .reserve_q1(remaining)
+                .map_err(Error::Block)?;
+        }
         prepared.admit()?;
         Ok(prepared)
     }
@@ -2668,8 +2783,15 @@ impl<
 {
     fn next_token<E>(&mut self) -> Result<S::Token, Error<E>> {
         self.lives
-            .fresh_token(&mut self.ids, |bytes| self.io.fill_random(bytes))
+            .fresh_token(&mut self.ids, |bytes| self.io.fill_random(bytes), None)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Q1Mode {
+    Off,
+    Shared,
+    Distinct,
 }
 
 struct ClientSend<'a, K: OwnedToken = Token> {
@@ -4148,7 +4270,17 @@ impl<S: super::AppStorage, T: crate::storage::DatagramTransport, const C: usize,
             Err(BlockTransferError::OutsideWindow) => return Ok(None),
             Err(error) => return Err(Error::Block(error)),
         };
-        let (_, live) = self.live.as_ref().expect("prepared Q upload");
+        let (_, live) = self.live.as_mut().expect("prepared Q upload");
+        let token = if live.q1_tokens == 0 {
+            self.call.token()
+        } else {
+            let fresh =
+                self.lives
+                    .fresh_token(self.ids, |bytes| self.io.fill_random(bytes), Some(live))?;
+            live.remember_q1(fresh, issued.block().num())
+                .map_err(Error::Block)?;
+            fresh
+        };
         let staged = stage_block1_issued(
             self.engine,
             self.io,
@@ -4158,7 +4290,7 @@ impl<S: super::AppStorage, T: crate::storage::DatagramTransport, const C: usize,
             self.call.peer,
             live.ty,
             live.code,
-            self.call.token(),
+            token,
             live.request.uri(),
             live.accept,
             live.content_format,
@@ -4346,21 +4478,8 @@ where
             ids,
             oscore,
             now_ms,
-            spec.dest,
-            spec.ty,
-            spec.code,
-            spec.token,
-            spec.uri,
-            spec.accept,
-            spec.content_format,
-            spec.echo,
-            spec.no_response,
-            spec.if_match,
-            spec.etag,
-            spec.if_none_match,
+            spec,
             staged.body.expect("Q upload body"),
-            None,
-            None,
         )
         .map(|_| ());
     }
@@ -4700,7 +4819,7 @@ impl<'a> MatchedResponse<'a> {
     ) -> Self {
         let options = ResponseOptions::read(parsed);
         let observation = lives.classify_observation(
-            Call::new(parsed.token(), peer),
+            Call::new(target.exchange_token(lives, parsed.token()), peer),
             parsed.code(),
             &options,
             now_ms,
@@ -4799,7 +4918,7 @@ where
     };
     let exchange_mid = match *target {
         ResponseTarget::Exchange(mid) => Some(mid),
-        ResponseTarget::Observe => None,
+        ResponseTarget::Observe | ResponseTarget::Q1Alias(_) => None,
     };
     // A matching ACK still retires the retransmission. The rejected payload
     // and options must never advance the inbox, body or Observe state.
@@ -4818,7 +4937,8 @@ where
         let _ = engine.release_rx(rx);
         return outcome;
     }
-    let call = lives.owner(parsed.token(), peer);
+    let exchange_token = target.exchange_token(lives, parsed.token());
+    let call = lives.owner(exchange_token, peer);
     let observation = match *observation {
         Ok(observation) => observation,
         Err(failure) => {
@@ -4886,10 +5006,10 @@ where
     // matched exchange MID above can acknowledge an outbound request.
 
     if let Some(body) =
-        retain_upload_for_continuation(engine, lives, call, parsed.token(), parsed.code(), options)
+        retain_upload_for_continuation(engine, lives, call, exchange_token, parsed.code(), options)
     {
         let outcome = if parsed.code() != Code::CONTINUE {
-            reissue_qblock1_missing(engine, io, lives, ids, oscore, now_ms, parsed, peer, body)
+            reissue_qblock1_missing(engine, io, lives, ids, oscore, now_ms, parsed, call, body)
         } else {
             continue_block1_tx(
                 engine,
@@ -4898,7 +5018,8 @@ where
                 ids,
                 oscore,
                 now_ms,
-                parsed.token(),
+                exchange_token,
+                Some(parsed.token()),
                 options.block1.and_then(Result::ok),
                 options.q_block1.and_then(Result::ok),
                 peer,
@@ -4906,7 +5027,7 @@ where
             )
         };
         if outcome.is_err() {
-            abandon_send(engine, oscore, parsed.token(), peer);
+            abandon_send(engine, oscore, exchange_token, peer);
             fail_call(
                 engine,
                 inbox,
@@ -4951,8 +5072,8 @@ where
                     inbox,
                     lives,
                     oscore,
-                    parsed,
-                    peer,
+                    exchange_token,
+                    call,
                     rx,
                     progress.id(),
                     metadata,
@@ -4980,7 +5101,7 @@ where
                     let _ = engine.release_rx(rx);
                     return Err(Error::Saturated);
                 }
-                take_exchange(engine, parsed, peer);
+                take_exchange(engine, exchange_token, peer);
                 let outcome = send_block2_continue(
                     engine,
                     io,
@@ -5044,8 +5165,8 @@ where
                     inbox,
                     lives,
                     oscore,
-                    parsed,
-                    peer,
+                    exchange_token,
+                    call,
                     rx,
                     progress.id(),
                     metadata,
@@ -5055,6 +5176,33 @@ where
             }
             Ok(progress) => {
                 lives.record_observation(call, observation, now_ms);
+                // The peer sends the entire Q-Block2 stream on the Token
+                // of the payload it answered. Move the single exchange to
+                // that Token and stop accepting all other upload Tokens.
+                let exchange_token = if matches!(target, ResponseTarget::Q1Alias(_)) {
+                    let token = parsed.token();
+                    if engine
+                        .take_exchange(ExchangeKey::new(exchange_token, peer))
+                        .and_then(|entry| engine.insert_exchange(entry.with_token(token)))
+                        .is_none()
+                    {
+                        fail_call(
+                            engine,
+                            inbox,
+                            lives,
+                            oscore,
+                            call,
+                            CallFailure::ContinuationFailed,
+                            true,
+                        );
+                        let _ = engine.release_rx(rx);
+                        return Err(Error::Saturated);
+                    }
+                    lives.get_mut(call).expect("matched upload").block2_token = Some(token);
+                    token
+                } else {
+                    exchange_token
+                };
                 if store_block_reply(
                     engine,
                     inbox.slot_for(call),
@@ -5074,7 +5222,7 @@ where
                 let outcome = if parsed.ty() != Type::Confirmable
                     && needs_q_continue(engine, progress.id())
                 {
-                    take_exchange(engine, parsed, peer);
+                    take_exchange(engine, exchange_token, peer);
                     send_q_block2_continue(
                         engine,
                         io,
@@ -5082,7 +5230,7 @@ where
                         ids,
                         oscore,
                         now_ms,
-                        parsed,
+                        exchange_token,
                         peer,
                         progress.id(),
                     )
@@ -5090,13 +5238,13 @@ where
                     Ok(())
                 };
                 if outcome.is_err() {
-                    abandon_send(engine, oscore, parsed.token(), peer);
+                    abandon_send(engine, oscore, exchange_token, peer);
                     fail_call(
                         engine,
                         inbox,
                         lives,
                         oscore,
-                        Call::new(parsed.token(), peer),
+                        call,
                         CallFailure::ContinuationFailed,
                         true,
                     );
@@ -5114,7 +5262,7 @@ where
                     inbox,
                     lives,
                     oscore,
-                    Call::new(parsed.token(), peer),
+                    call,
                     CallFailure::BlockTransfer(e),
                     true,
                 );
@@ -5153,7 +5301,7 @@ where
         live.release_download(oscore);
     }
     accept_client_observe(engine, lives, call, metadata.observe_age, now_ms);
-    take_exchange(engine, parsed, peer);
+    take_exchange(engine, exchange_token, peer);
     if let Some(slot) = slot {
         replace_reply(
             engine,
@@ -5167,7 +5315,7 @@ where
                         ReplyStorage::Inline
                     },
                 },
-                Ok(metadata.retain()),
+                Ok(metadata.retain(call.token())),
             )),
         );
         if full_responses {
@@ -5184,8 +5332,8 @@ fn finish_assembled<Mem, const CALLS: usize, const REQUESTS: usize>(
     inbox: &mut ClientInbox<CALLS, Mem::Token>,
     lives: &mut ClientLives<CALLS, Mem::Token>,
     oscore: &mut super::oscore::Field<REQUESTS, Mem::Token>,
-    parsed: &ParsedMessage<'_, Mem::Token>,
-    peer: Endpoint,
+    exchange_token: Mem::Token,
+    call: Call<Mem::Token>,
     rx: SlotId,
     body: SlotId,
     metadata: ReplyCapture<'_, '_, Mem::Token>,
@@ -5193,7 +5341,6 @@ fn finish_assembled<Mem, const CALLS: usize, const REQUESTS: usize>(
 ) where
     Mem: Storage + DatagramSlots + PendingCons + Exchanges + BodySlots + ObserveSlots,
 {
-    let call = lives.owner(parsed.token(), peer);
     if !full_responses
         && engine
             .rx_body_payload(body)
@@ -5219,7 +5366,7 @@ fn finish_assembled<Mem, const CALLS: usize, const REQUESTS: usize>(
         live.release_download(oscore);
     }
     accept_client_observe(engine, lives, call, age, received_at_ms);
-    take_exchange(engine, parsed, peer);
+    take_exchange(engine, exchange_token, call.peer);
     let _ = engine.release_rx(rx);
 }
 
@@ -5294,7 +5441,7 @@ fn store_block_reply<Mem: Storage + BodySlots + DatagramSlots>(
     replace_reply(
         engine,
         slot,
-        Some((InboxRow { call, storage }, Ok(meta.retain()))),
+        Some((InboxRow { call, storage }, Ok(meta.retain(call.token())))),
     );
     Some((observe_age, received_at_ms))
 }
@@ -5303,7 +5450,47 @@ fn store_block_reply<Mem: Storage + BodySlots + DatagramSlots>(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ResponseTarget {
     Exchange(MessageId),
+    Q1Alias(usize),
     Observe,
+}
+
+impl ResponseTarget {
+    fn exchange_token<K: OwnedToken, const C: usize>(
+        self,
+        lives: &ClientLives<C, K>,
+        wire: K,
+    ) -> K {
+        match self {
+            Self::Q1Alias(i) => lives.rows[i].as_ref().expect("matched upload").call.token(),
+            _ => wire,
+        }
+    }
+}
+
+// Only an outstanding, unprotected NON upload can supply another Token.
+// A piggybacked ACK must never match by a payload Token.
+pub(super) fn q1_response_target<Mem: Storage + Exchanges, const C: usize>(
+    engine: &Engine<Mem>,
+    lives: &ClientLives<C, Mem::Token>,
+    parsed: &ParsedMessage<'_, Mem::Token>,
+    peer: Endpoint,
+) -> Option<ResponseTarget> {
+    if !parsed.code().is_response()
+        || !matches!(parsed.ty(), Type::Confirmable | Type::NonConfirmable)
+    {
+        return None;
+    }
+    let index = lives.rows.iter().position(|row| {
+        row.as_ref().is_some_and(|live| {
+            !live.retired
+                && !live.q1_closed
+                && live.call.peer == peer
+                && live.q1_set(parsed.token()).is_some()
+        })
+    })?;
+    let live = lives.rows[index].as_ref()?;
+    engine.lookup_exchange(ExchangeKey::new(live.call.token(), peer))?;
+    Some(ResponseTarget::Q1Alias(index))
 }
 
 pub(super) fn response_target<Mem: Storage + Exchanges + ObserveSlots + PendingCons>(
@@ -5365,10 +5552,10 @@ fn exchange_is_unsent<Mem: Storage + PendingCons>(
 
 fn take_exchange<Mem: Storage + Exchanges>(
     engine: &mut Engine<Mem>,
-    parsed: &ParsedMessage<'_, Mem::Token>,
+    token: Mem::Token,
     peer: Endpoint,
 ) {
-    let _ = engine.take_exchange(ExchangeKey::new(parsed.token(), peer));
+    let _ = engine.take_exchange(ExchangeKey::new(token, peer));
 }
 
 fn needs_q_continue<Mem: Storage + BodySlots>(engine: &Engine<Mem>, id: SlotId) -> bool {
@@ -5404,7 +5591,7 @@ where
         return Ok(());
     };
     let token = if lives.get(call).is_some_and(|row| row.observed().is_some()) {
-        let token = lives.fresh_token(ids, |bytes| io.fill_random(bytes))?;
+        let token = lives.fresh_token(ids, |bytes| io.fill_random(bytes), None)?;
         let live = lives.get_mut(call).expect("live observation");
         // The previous block was authenticated and accepted before this GET.
         // Retire its binding alone, keeping the observation for future updates.
@@ -5444,7 +5631,7 @@ fn send_q_block2_continue<Mem, T, const CALLS: usize, const REQUESTS: usize>(
     ids: &mut AppIds,
     oscore: &mut super::oscore::Field<REQUESTS, Mem::Token>,
     now_ms: u64,
-    parsed: &ParsedMessage<'_, Mem::Token>,
+    token: Mem::Token,
     peer: Endpoint,
     body: SlotId,
 ) -> Result<(), Error<T::Error>>
@@ -5461,11 +5648,11 @@ where
     send_followup(
         engine,
         io,
-        lives.get(Call::new(parsed.token(), peer)),
+        lives.get(lives.owner(token, peer)),
         ids,
         oscore,
         now_ms,
-        parsed.token(),
+        token,
         peer,
         None,
         &[block],
@@ -5509,7 +5696,7 @@ where
         ids,
         oscore,
         now_ms,
-        call.token(),
+        live.block2_token.unwrap_or(call.token()),
         call.peer,
         None,
         &blocks[..count],
@@ -5733,7 +5920,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-#[coaptic_io::dual_io(reissue_qblock1_missing_async, bound(crate::app::async_server::ProtocolIo), calls(send_block1_issued => send_block1_issued_async, super::completion_time => super::async_server::completion_time_async))]
+#[coaptic_io::dual_io(reissue_qblock1_missing_async, bound(crate::app::async_server::ProtocolIo), calls(send_live_q1 => send_live_q1_async, super::completion_time => super::async_server::completion_time_async))]
 fn reissue_qblock1_missing<Mem, T, const CALLS: usize, const REQUESTS: usize>(
     engine: &mut Engine<Mem>,
     io: &mut T,
@@ -5742,7 +5929,7 @@ fn reissue_qblock1_missing<Mem, T, const CALLS: usize, const REQUESTS: usize>(
     oscore: &mut super::oscore::Field<REQUESTS, Mem::Token>,
     now_ms: u64,
     parsed: &ParsedMessage<'_, Mem::Token>,
-    peer: Endpoint,
+    call: Call<Mem::Token>,
     body: SlotId,
 ) -> Result<(), Error<T::Error>>
 where
@@ -5763,7 +5950,7 @@ where
             return Ok(());
         }
     }
-    let Some(live) = lives.get_mut(Call::new(parsed.token(), peer)) else {
+    let Some(live) = lives.get(call) else {
         return Ok(());
     };
     // A duplicate NON report must not spend another repair burst or move
@@ -5780,36 +5967,76 @@ where
             .set_tx_body_transfer(body, transfer)
             .map_err(Error::Slot)?;
     }
+    if live.q1_tokens != 0 {
+        // Leave room for the unsent tail before issuing even the first repair.
+        let total = transfer.filled().div_ceil(1usize << (transfer.szx() + 4));
+        let tail = total.saturating_sub(transfer.next_num() as usize);
+        live.reserve_q1(count + tail).map_err(Error::Block)?;
+    }
     for &num in &nums[..count] {
         let issued = engine.reissue_q_block1(body, num).map_err(Error::Block)?;
-        send_block1_issued(
-            engine,
-            io,
-            ids,
-            oscore,
-            now_ms,
-            peer,
-            Type::NonConfirmable,
-            live.code,
-            parsed.token(),
-            live.request.uri(),
-            live.accept,
-            live.content_format,
-            live.request.echo(),
-            live.no_response,
-            live.if_match.as_slice(),
-            live.etag.as_slice(),
-            live.if_none_match,
-            issued,
-            true,
-            None,
-        )?;
+        send_live_q1(engine, io, lives, ids, oscore, now_ms, call, issued)?;
     }
-    if count != 0 {
+    if count != 0
+        && let Some(live) = lives.get_mut(call)
+    {
         let completed = super::completion_time(io, now_ms);
         arm_q_pacing(engine, live, Some(body), completed);
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[coaptic_io::dual_io(send_live_q1_async, bound(crate::app::async_server::ProtocolIo), calls(send_block1_issued => send_block1_issued_async))]
+fn send_live_q1<Mem, T, const CALLS: usize, const REQUESTS: usize>(
+    engine: &mut Engine<Mem>,
+    io: &mut T,
+    lives: &mut ClientLives<CALLS, Mem::Token>,
+    ids: &mut AppIds,
+    oscore: &mut super::oscore::Field<REQUESTS, Mem::Token>,
+    now_ms: u64,
+    call: Call<Mem::Token>,
+    issued: OutgoingBlock,
+) -> Result<(), Error<T::Error>>
+where
+    Mem: Storage + DatagramSlots + PendingCons + Exchanges + BodySlots,
+    T: DatagramIo,
+{
+    let live = lives
+        .get(call)
+        .ok_or(Error::Block(BlockTransferError::MissingIdentity))?;
+    let (live, token) = if live.q1_tokens == 0 {
+        (live, call.token())
+    } else {
+        let token = lives.fresh_token(ids, |bytes| io.fill_random(bytes), None)?;
+        let row = lives.get_mut(call).expect("live upload");
+        row.remember_q1(token, issued.block().num())
+            .map_err(Error::Block)?;
+        (&*row, token)
+    };
+    send_block1_issued(
+        engine,
+        io,
+        ids,
+        oscore,
+        now_ms,
+        call.peer,
+        live.ty,
+        live.code,
+        call.token(),
+        token,
+        live.request.uri(),
+        live.accept,
+        live.content_format,
+        live.request.echo(),
+        live.no_response,
+        live.if_match.as_slice(),
+        live.etag.as_slice(),
+        live.if_none_match,
+        issued,
+        true,
+        None,
+    )
 }
 
 // A Continue can be lost even when the client wants success responses.
@@ -5856,6 +6083,7 @@ where
             oscore,
             now_ms,
             call.token(),
+            None,
             None,
             None,
             call.peer,
@@ -5933,6 +6161,7 @@ where
             call.token(),
             None,
             None,
+            None,
             peer,
             body,
         ),
@@ -5954,7 +6183,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-#[coaptic_io::dual_io(continue_block1_tx_async, bound(crate::app::async_server::ProtocolIo), calls(issue_block1 => issue_block1_async, issue_q_block1_window => issue_q_block1_window_async, super::completion_time => super::async_server::completion_time_async))]
+#[coaptic_io::dual_io(continue_block1_tx_async, bound(crate::app::async_server::ProtocolIo), calls(issue_block1 => issue_block1_async, send_live_q1 => send_live_q1_async, super::completion_time => super::async_server::completion_time_async))]
 fn continue_block1_tx<Mem, T, const CALLS: usize, const REQUESTS: usize>(
     engine: &mut Engine<Mem>,
     io: &mut T,
@@ -5963,6 +6192,7 @@ fn continue_block1_tx<Mem, T, const CALLS: usize, const REQUESTS: usize>(
     oscore: &mut super::oscore::Field<REQUESTS, Mem::Token>,
     now_ms: u64,
     token: Mem::Token,
+    response_token: Option<Mem::Token>,
     block1: Option<BlockValue>,
     q_ack: Option<BlockValue>,
     peer: Endpoint,
@@ -5986,8 +6216,8 @@ where
     if transfer.is_complete() {
         return Ok(());
     }
-    let row = lives.get_mut(lives.owner(token, peer));
-    let live = row.as_deref();
+    let call = lives.owner(token, peer);
+    let live = lives.get(call);
     let ty = live.map(|live| live.ty).unwrap_or(Type::Confirmable);
     let code = live.map(|live| live.code).unwrap_or(Code::PUT);
     let content_format = live.and_then(|live| live.content_format);
@@ -6028,6 +6258,18 @@ where
             // the next set was sent. Only the current set can grant credit.
             if ty == Type::NonConfirmable {
                 if let Some(q) = q_ack {
+                    if let Some(row) = live
+                        && row.q1_tokens != 0
+                        && response_token
+                            .and_then(|wire| row.q1_set(wire))
+                            .map(u32::from)
+                            != Some(
+                                transfer.window_base()
+                                    / u32::from(crate::storage::BlockTransfer::MAX_PAYLOADS),
+                            )
+                    {
+                        return Ok(());
+                    }
                     if transfer
                         .window_base()
                         .checked_add(u32::from(crate::storage::BlockTransfer::MAX_PAYLOADS) - 1)
@@ -6046,31 +6288,22 @@ where
             if let Some(q) = q_ack {
                 engine.ack_q_block1(body, q.num()).map_err(Error::Block)?;
             }
-            issue_q_block1_window(
-                engine,
-                io,
-                ids,
-                oscore,
-                now_ms,
-                peer,
-                ty,
-                code,
-                token,
-                uri,
-                accept,
-                content_format,
-                echo,
-                no_response,
-                if_match,
-                etag,
-                if_none_match,
-                body,
-                None,
-                Some((token, peer)),
-            )
-            .map(|_| ())?;
+            for i in 0..crate::storage::BlockTransfer::MAX_PAYLOADS {
+                let issued = match engine.next_q_block1(body) {
+                    Ok(issued) => issued,
+                    Err(BlockTransferError::OutsideWindow) => break,
+                    Err(error) => return Err(Error::Block(error)),
+                };
+                if i == 0 {
+                    take_exchange(engine, token, peer);
+                }
+                send_live_q1(engine, io, lives, ids, oscore, now_ms, call, issued)?;
+                if ty == Type::Confirmable || issued.complete() {
+                    break;
+                }
+            }
             let completed = super::completion_time(io, now_ms);
-            if let Some(live) = row {
+            if let Some(live) = lives.get_mut(call) {
                 arm_q_pacing(engine, live, Some(body), completed);
             }
             Ok(())
@@ -6117,6 +6350,7 @@ where
         ty,
         code,
         token,
+        token,
         uri,
         accept,
         content_format,
@@ -6139,66 +6373,47 @@ fn issue_q_block1_window<Mem, T, const REQUESTS: usize>(
     ids: &mut AppIds,
     oscore: &mut super::oscore::Field<REQUESTS, Mem::Token>,
     now_ms: u64,
-    dest: Endpoint,
-    first_ty: Type,
-    code: Code,
-    token: Mem::Token,
-    uri: RequestUri<'_>,
-    accept: Option<ContentFormat>,
-    content_format: Option<ContentFormat>,
-    echo: Option<&[u8]>,
-    no_response: Option<crate::message::NoResponse>,
-    if_match: Option<&[u8]>,
-    etag: Option<&[u8]>,
-    if_none_match: bool,
+    spec: &ClientSend<'_, Mem::Token>,
     body: SlotId,
-    mut tx: Option<SlotId>,
-    take_first: Option<(Mem::Token, Endpoint)>,
-) -> Result<bool, Error<T::Error>>
+) -> Result<(), Error<T::Error>>
 where
     Mem: Storage + DatagramSlots + PendingCons + Exchanges + BodySlots,
     T: DatagramIo,
 {
-    let mut sent = false;
-    loop {
+    for _ in 0..crate::storage::BlockTransfer::MAX_PAYLOADS {
         let issued = match engine.next_q_block1(body) {
             Ok(issued) => issued,
-            Err(BlockTransferError::OutsideWindow) => return Ok(sent),
+            Err(BlockTransferError::OutsideWindow) => break,
             Err(e) => return Err(Error::Block(e)),
         };
-        if !sent && let Some((tok, ep)) = take_first {
-            let _ = engine.take_exchange(ExchangeKey::new(tok, ep));
-        }
-        let ty = first_ty;
         send_block1_issued(
             engine,
             io,
             ids,
             oscore,
             now_ms,
-            dest,
-            ty,
-            code,
-            token,
-            uri,
-            accept,
-            content_format,
-            echo,
-            no_response,
-            if_match,
-            etag,
-            if_none_match,
+            spec.dest,
+            spec.ty,
+            spec.code,
+            spec.token,
+            spec.token,
+            spec.uri,
+            spec.accept,
+            spec.content_format,
+            spec.echo,
+            spec.no_response,
+            spec.if_match,
+            spec.etag,
+            spec.if_none_match,
             issued,
             true,
-            tx.take(),
+            None,
         )?;
-        sent = true;
-        // CON uploads have one outstanding payload; the matching empty ACK
-        // opens the next send. NON retains its bounded payload-set burst.
-        if first_ty == Type::Confirmable || issued.complete() {
-            return Ok(true);
+        if issued.complete() {
+            break;
         }
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6212,6 +6427,7 @@ fn send_block1_issued<Mem, T, const REQUESTS: usize>(
     dest: Endpoint,
     ty: Type,
     code: Code,
+    exchange_token: Mem::Token,
     token: Mem::Token,
     uri: RequestUri<'_>,
     accept: Option<ContentFormat>,
@@ -6263,7 +6479,7 @@ where
         dest,
         ty,
         now_ms,
-        token,
+        exchange_token,
         staged.mid,
         staged.jitter,
         recorded_echo,
@@ -6637,6 +6853,7 @@ fn retain_upload_for_continuation<Mem: Storage + BodySlots, const CALLS: usize>(
     }
     if let Some(live) = upload {
         live.q_pace_ms = 0;
+        live.q1_closed = true;
     }
     let _ = engine.release_tx_body(body);
     None

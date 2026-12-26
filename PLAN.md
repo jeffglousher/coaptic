@@ -40,8 +40,13 @@ a valid Q-Block1 missing-block report for a forgotten token. The server
 can release the partial upload on a Reset for its current report. Protected
 uploads retain their authenticated recovery path. The independent suite
 verified unprotected cancellation and slot reuse on the #883 tree with a
-shared token per upload. Distinct per-request tokens remain open. NON
-Q-Block1 clients check Continue against the current payload set and use
+shared token per upload. Unprotected NON uploads can now select
+`q_block1_distinct_tokens()` for a fresh token per payload and repair.
+The first token identifies the Call. Later tokens and their payload-set
+indices use the remaining space in its 512-byte request buffer. Verify
+the distinct-token client independently, including completion on earlier
+tokens and cancellation during repair. NON Q-Block1 clients check
+Continue against the current payload set and use
 one randomized interval per upload when feedback is lost. Timer progress
 does not acknowledge data. Unprotected uploads retain missing-block report
 IDs for the life of the upload. Duplicate reports cannot postpone the next

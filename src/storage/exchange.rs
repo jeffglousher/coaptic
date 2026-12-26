@@ -87,6 +87,13 @@ impl<T: OwnedToken> ExchangeEntry<T> {
         }
     }
 
+    pub(crate) const fn with_token(self, token: T) -> Self {
+        Self {
+            key: ExchangeKey::new(token, self.endpoint()),
+            ..self
+        }
+    }
+
     /// Same entry with the Echo challenge from a matched response.
     #[must_use]
     pub const fn with_challenge(self, challenge: Echo) -> Self {
