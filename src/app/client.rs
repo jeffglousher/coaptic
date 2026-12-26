@@ -908,8 +908,8 @@ struct LiveCall<K: OwnedToken = Token> {
     call: Call<K>,
     // Zero for shared tokens. The first packet uses the Call token.
     q1_tokens: u8,
-    // After the upload ends, keep its Tokens reserved until collection
-    // without admitting them to any subsequent response-body exchange.
+    // After the Q-Block1 upload ends, reserve its Tokens until collection.
+    // The answering Token may still carry a blockwise reply.
     q1_closed: bool,
     // A later Observe GET or a Q-Block2 reply to a distinct upload Token
     // uses its own exchange identity. The Call owns assembly and the inbox.
@@ -2171,12 +2171,16 @@ where
     /// empty ACK. [`Self::non`] keeps each payload NON and sends bounded sets.
     /// A NON upload waits one randomized interval between sets unless a
     /// matching Continue arrives first. A timeout does not acknowledge data.
-    /// Valid 4.08 missing-block reports for NON uploads reissue at most one
-    /// payload set, preserving the original ranges and request options.
+    /// A valid 4.08 report can name up to ten missing blocks. Repairs keep
+    /// the original ranges and options and send one payload set at a time.
+    /// Later sets wait for the same pacing interval, even after the final
+    /// block. New reports can merge into a wait for nine individual blocks
+    /// or one complete set. A report exceeding this temporary limit is
+    /// ignored without moving the timer or displacing earlier repairs.
     /// Malformed, oversized or unsent-range reports are silently discarded.
     /// An unprotected NON upload remembers five distinct report Message IDs
     /// plus one per two unused control bytes, up to 255 in total. Duplicates
-    /// are silent. If another report cannot fit, polling returns
+    /// are silent. If another report ID cannot fit, polling returns
     /// `Error::Block(BlockTransferError::Overflow)` and retires the Call.
     /// This per-upload limit does not establish endpoint-wide congestion control.
     #[must_use]
@@ -4818,13 +4822,30 @@ impl<'a> MatchedResponse<'a> {
         protected: bool,
     ) -> Self {
         let options = ResponseOptions::read(parsed);
-        let observation = lives.classify_observation(
-            Call::new(target.exchange_token(lives, parsed.token()), peer),
-            parsed.code(),
-            &options,
-            now_ms,
-            protected,
-        );
+        // A delayed Continue or missing-block report can share the Token
+        // of an in-progress reply. It belongs to the completed upload and
+        // must not replace the reply or take ownership of its repair timer.
+        let feedback = parsed.code() == Code::CONTINUE
+            || (parsed.code() == Code::REQUEST_ENTITY_INCOMPLETE
+                && options.format == Some(Ok(ContentFormat::MISSING_BLOCKS)));
+        let observation = if feedback
+            && parsed.ty() == Type::NonConfirmable
+            && lives.rows.iter().flatten().any(|live| {
+                live.q1_closed
+                    && live.ty == Type::NonConfirmable
+                    && live.call.peer == peer
+                    && live.block2_token.unwrap_or(live.call.token()) == parsed.token()
+            }) {
+            Ok(ResponseObservation::Stale)
+        } else {
+            lives.classify_observation(
+                Call::new(target.exchange_token(lives, parsed.token()), peer),
+                parsed.code(),
+                &options,
+                now_ms,
+                protected,
+            )
+        };
         Self {
             target,
             options,
@@ -5009,7 +5030,17 @@ where
         retain_upload_for_continuation(engine, lives, call, exchange_token, parsed.code(), options)
     {
         let outcome = if parsed.code() != Code::CONTINUE {
-            reissue_qblock1_missing(engine, io, lives, ids, oscore, now_ms, parsed, call, body)
+            reissue_qblock1_missing(
+                engine,
+                io,
+                lives,
+                ids,
+                oscore,
+                now_ms,
+                Some(parsed),
+                call,
+                body,
+            )
         } else {
             continue_block1_tx(
                 engine,
@@ -5928,7 +5959,7 @@ fn reissue_qblock1_missing<Mem, T, const CALLS: usize, const REQUESTS: usize>(
     ids: &mut AppIds,
     oscore: &mut super::oscore::Field<REQUESTS, Mem::Token>,
     now_ms: u64,
-    parsed: &ParsedMessage<'_, Mem::Token>,
+    report: Option<&ParsedMessage<'_, Mem::Token>>,
     call: Call<Mem::Token>,
     body: SlotId,
 ) -> Result<(), Error<T::Error>>
@@ -5937,42 +5968,52 @@ where
     T: DatagramIo,
 {
     let mut nums = [0; crate::storage::BlockTransfer::MAX_PAYLOADS as usize];
-    let Ok(count) = crate::message::MissingBlocks::decode(parsed.payload(), &mut nums) else {
-        return Ok(()); // RFC 9177 section 5: silently drop malformed ordering.
-    };
     let Some(mut transfer) = engine.tx_body_transfer(body) else {
         return Ok(());
     };
-    // Preflight the entire report, including only previously issued payloads.
-    // A valid first NUM cannot cause output before an invalid later NUM.
-    for &num in &nums[..count] {
-        if num >= transfer.next_num() || engine.reissue_q_block1(body, num).is_err() {
-            return Ok(());
+    let count = if let Some(parsed) = report {
+        let Ok(count) = crate::message::MissingBlocks::decode(parsed.payload(), &mut nums) else {
+            return Ok(()); // RFC 9177 section 5: silently drop malformed ordering.
+        };
+        // Preflight every NUM before admitting even the first repair set.
+        for &num in &nums[..count] {
+            if num >= transfer.next_num() || transfer.reissue_q_outgoing(num).is_err() {
+                return Ok(());
+            }
         }
-    }
-    let Some(live) = lives.get(call) else {
-        return Ok(());
-    };
-    // A duplicate NON report must not spend another repair burst or move
-    // the timer. Protected responses already pass authenticated replay checks.
-    if parsed.ty() == Type::NonConfirmable && !super::oscore::is_active(oscore) {
-        if !transfer
-            .admit_q1_repair(parsed.message_id())
-            .map_err(Error::Block)?
+        let Some(live) = lives.get(call) else {
+            return Ok(());
+        };
+        // Protected responses already pass authenticated replay checks.
+        if parsed.ty() == Type::NonConfirmable
+            && !super::oscore::is_active(oscore)
+            && !transfer
+                .admit_q1_repair(parsed.message_id())
+                .map_err(Error::Block)?
         {
             return Ok(());
         }
-        engine
-            .storage_mut()
-            .set_tx_body_transfer(body, transfer)
-            .map_err(Error::Slot)?;
-    }
-    if live.q1_tokens != 0 {
-        // Leave room for the unsent tail before issuing even the first repair.
-        let total = transfer.filled().div_ceil(1usize << (transfer.szx() + 4));
-        let tail = total.saturating_sub(transfer.next_num() as usize);
-        live.reserve_q1(count + tail).map_err(Error::Block)?;
-    }
+        let (send, outstanding) = match transfer.plan_q1_repairs(&nums[..count]) {
+            Ok(plan) => plan,
+            // Temporary queue pressure is not a fatal upload error. The
+            // uncommitted transfer also drops this report's MID reservation.
+            Err(BlockTransferError::Overflow) if transfer.has_q1_repairs() => return Ok(()),
+            Err(error) => return Err(Error::Block(error)),
+        };
+        if live.q1_tokens != 0 {
+            // Reserve tokens for every repair and the unsent tail before output.
+            let total = transfer.filled().div_ceil(1usize << (transfer.szx() + 4));
+            let tail = total.saturating_sub(transfer.next_num() as usize);
+            live.reserve_q1(outstanding + tail).map_err(Error::Block)?;
+        }
+        send
+    } else {
+        transfer.take_q1_repairs(&mut nums).map_err(Error::Block)?
+    };
+    engine
+        .storage_mut()
+        .set_tx_body_transfer(body, transfer)
+        .map_err(Error::Slot)?;
     for &num in &nums[..count] {
         let issued = engine.reissue_q_block1(body, num).map_err(Error::Block)?;
         send_live_q1(engine, io, lives, ids, oscore, now_ms, call, issued)?;
@@ -6055,7 +6096,7 @@ fn arm_q_pacing<Mem: Storage + BodySlots>(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[coaptic_io::dual_io(pace_qblock1_io_async, bound(crate::app::async_server::ProtocolIo), calls(continue_block1_tx => continue_block1_tx_async))]
+#[coaptic_io::dual_io(pace_qblock1_io_async, bound(crate::app::async_server::ProtocolIo), calls(continue_block1_tx => continue_block1_tx_async, reissue_qblock1_missing => reissue_qblock1_missing_async))]
 pub(crate) fn pace_qblock1<Mem, T, const CALLS: usize, const REQUESTS: usize>(
     engine: &mut Engine<Mem>,
     io: &mut T,
@@ -6071,25 +6112,30 @@ where
     T: DatagramIo,
 {
     let call = Call::new(key.token(), key.endpoint());
-    let Some((body, _)) = upload_body(engine, || key) else {
+    let Some((body, progress)) = upload_body(engine, || key) else {
         return Ok(());
     };
-    let result = match engine.pace_q_block1(body).map_err(Error::Block) {
-        Ok(()) => continue_block1_tx(
-            engine,
-            io,
-            lives,
-            ids,
-            oscore,
-            now_ms,
-            call.token(),
-            None,
-            None,
-            None,
-            call.peer,
-            body,
-        ),
-        Err(error) => Err(error),
+    let result = if progress.repairs {
+        // A repair burst consumes this timer without opening a new window.
+        reissue_qblock1_missing(engine, io, lives, ids, oscore, now_ms, None, call, body)
+    } else {
+        match engine.pace_q_block1(body).map_err(Error::Block) {
+            Ok(()) => continue_block1_tx(
+                engine,
+                io,
+                lives,
+                ids,
+                oscore,
+                now_ms,
+                call.token(),
+                None,
+                None,
+                None,
+                call.peer,
+                body,
+            ),
+            Err(error) => Err(error),
+        }
     };
     if result.is_err() {
         abandon_send(engine, oscore, call.token(), call.peer);
@@ -6213,7 +6259,7 @@ where
             .adopt_smaller_block1(body, preferred.szx())
             .map_err(Error::Block)?;
     }
-    if transfer.is_complete() {
+    if transfer.is_complete() || transfer.has_q1_repairs() {
         return Ok(());
     }
     let call = lives.owner(token, peer);
@@ -6787,6 +6833,7 @@ struct UploadProgress {
     num: u32,
     complete: bool,
     full_window: bool,
+    repairs: bool,
 }
 
 fn upload_body<Mem: Storage + BodySlots>(
@@ -6811,6 +6858,7 @@ fn upload_body<Mem: Storage + BodySlots>(
             role: transfer.role(),
             num: transfer.num(),
             complete: transfer.is_complete(),
+            repairs: transfer.has_q1_repairs(),
             full_window: transfer.window_mask()
                 == (1u16 << crate::storage::BlockTransfer::MAX_PAYLOADS) - 1,
         };
@@ -6853,7 +6901,7 @@ fn retain_upload_for_continuation<Mem: Storage + BodySlots, const CALLS: usize>(
     }
     if let Some(live) = upload {
         live.q_pace_ms = 0;
-        live.q1_closed = true;
+        live.q1_closed = transfer.role == BlockRole::OutgoingQBlock1;
     }
     let _ = engine.release_tx_body(body);
     None

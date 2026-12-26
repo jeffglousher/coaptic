@@ -557,6 +557,71 @@ struct NotificationSnapshot {
     max_age: Option<u32>,
 }
 
+// An upload has no receive timer. Reuse that space to hold all nine
+// remaining NUMs of a ten-block repair report without reducing MID history.
+// Each NUM uses 16 low bits and one upper nibble. The last spare nibble
+// holds the count. If later reports fill an entire set, store just its
+// first NUM and the count instead of storing each consecutive NUM.
+const Q1_DEFERRED: usize = BlockTransfer::MAX_PAYLOADS as usize - 1;
+const _: () = assert!(Q1_DEFERRED == 9);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Q1Repairs {
+    low: [[u8; 2]; Q1_DEFERRED],
+    high: [u8; 5],
+}
+
+impl Q1Repairs {
+    fn pack(nums: &[u32]) -> Result<Self, BlockTransferError> {
+        let len = nums.len();
+        let nums = if len <= Q1_DEFERRED {
+            nums
+        } else if len == usize::from(BlockTransfer::MAX_PAYLOADS) && first_repair_set(nums) == len {
+            // Input is sorted and unique. A full set has no gaps.
+            &nums[..1]
+        } else {
+            return Err(BlockTransferError::Overflow);
+        };
+        let mut out = Self {
+            low: [[0; 2]; Q1_DEFERRED],
+            high: [0; 5],
+        };
+        for (i, &num) in nums.iter().enumerate() {
+            if num > 0xfffff {
+                return Err(BlockTransferError::Overflow);
+            }
+            let [lo, mid, hi, _] = num.to_le_bytes();
+            out.low[i] = [lo, mid];
+            out.high[i / 2] |= hi << (4 * (i % 2));
+        }
+        out.high[4] |= (len as u8) << 4;
+        Ok(out)
+    }
+
+    fn unpack(self, nums: &mut [u32; BlockTransfer::MAX_PAYLOADS as usize]) -> usize {
+        let len = usize::from(self.high[4] >> 4);
+        let stored = if len > Q1_DEFERRED { 1 } else { len };
+        for (i, num) in nums[..stored].iter_mut().enumerate() {
+            let hi = (self.high[i / 2] >> (4 * (i % 2))) & 0xf;
+            let [lo, mid] = self.low[i];
+            *num = u32::from_le_bytes([lo, mid, hi, 0]);
+        }
+        if len > Q1_DEFERRED {
+            for i in 1..len {
+                nums[i] = nums[0] + i as u32;
+            }
+        }
+        len
+    }
+}
+
+fn first_repair_set(nums: &[u32]) -> usize {
+    let width = u32::from(BlockTransfer::MAX_PAYLOADS);
+    nums.iter()
+        .take_while(|&&num| num / width == nums[0] / width)
+        .count()
+}
+
 // Ordinary outgoing response bodies do not use a receive/retention timer.
 // Keep their immutable backing in that same role-exclusive owner.
 // Incoming Q2 keeps its first response mode in this discriminant, including
@@ -564,6 +629,7 @@ struct NotificationSnapshot {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum BodyRetention {
     None,
+    Q1Repairs(Q1Repairs),
     Wait(QBlockReceiveWait),
     Q1Report {
         next_timeout_ms: u64,
@@ -591,16 +657,19 @@ impl BodyRetention {
                 attempts,
                 timeout_ms: QBlockReceiveWait::backoff_ms(attempts),
             }),
-            Self::None | Self::Q2Non | Self::Q2Con | Self::Static(_) => None,
+            Self::None | Self::Q1Repairs(_) | Self::Q2Non | Self::Q2Con | Self::Static(_) => None,
         }
     }
 
     fn wait_mut(&mut self) -> Option<&mut QBlockReceiveWait> {
         match self {
             Self::Wait(wait) | Self::Q2NonWait(wait) | Self::Q2ConWait(wait) => Some(wait),
-            Self::None | Self::Q1Report { .. } | Self::Q2Non | Self::Q2Con | Self::Static(_) => {
-                None
-            }
+            Self::None
+            | Self::Q1Report { .. }
+            | Self::Q1Repairs(_)
+            | Self::Q2Non
+            | Self::Q2Con
+            | Self::Static(_) => None,
         }
     }
 
@@ -617,6 +686,7 @@ impl core::fmt::Debug for BodyRetention {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::None => f.write_str("None"),
+            Self::Q1Repairs(queue) => queue.fmt(f),
             Self::Wait(wait) => wait.fmt(f),
             Self::Q1Report {
                 mid, expires_ms, ..
@@ -1324,13 +1394,66 @@ impl<T: OwnedToken> BlockTransfer<T> {
 
     pub(crate) fn q1_pacing_interval(&self) -> Option<u32> {
         let q = self.q.as_ref()?;
-        if self.complete || q.mask != (1u16 << BlockTransfer::MAX_PAYLOADS) - 1 {
+        if !self.has_q1_repairs()
+            && (self.complete || q.mask != (1u16 << BlockTransfer::MAX_PAYLOADS) - 1)
+        {
             return None;
         }
         match q.control {
             QControl::Upload { interval_ms, .. } => Some(interval_ms),
             _ => None,
         }
+    }
+
+    pub(crate) fn has_q1_repairs(&self) -> bool {
+        matches!(self.q_receive, BodyRetention::Q1Repairs(_))
+    }
+
+    // Only the first set can be sent immediately (RFC 9177 §7.2).
+    // Merge fresh reports into a pending wait without postponing its expiry.
+    // Return the immediate prefix length and total outstanding repair count.
+    pub(crate) fn plan_q1_repairs(
+        &mut self,
+        nums: &[u32],
+    ) -> Result<(usize, usize), BlockTransferError> {
+        if let BodyRetention::Q1Repairs(queue) = self.q_receive {
+            let mut pending = [0; BlockTransfer::MAX_PAYLOADS as usize];
+            let mut len = queue.unpack(&mut pending);
+            for &num in nums {
+                if let Err(i) = pending[..len].binary_search(&num) {
+                    if len == pending.len() {
+                        return Err(BlockTransferError::Overflow);
+                    }
+                    pending.copy_within(i..len, i + 1);
+                    pending[i] = num;
+                    len += 1;
+                }
+            }
+            self.q_receive = BodyRetention::Q1Repairs(Q1Repairs::pack(&pending[..len])?);
+            return Ok((0, len));
+        }
+        let send = first_repair_set(nums);
+        if send < nums.len() {
+            self.q_receive = BodyRetention::Q1Repairs(Q1Repairs::pack(&nums[send..])?);
+        }
+        Ok((send, nums.len()))
+    }
+
+    pub(crate) fn take_q1_repairs(
+        &mut self,
+        nums: &mut [u32; BlockTransfer::MAX_PAYLOADS as usize],
+    ) -> Result<usize, BlockTransferError> {
+        let BodyRetention::Q1Repairs(queue) = self.q_receive else {
+            return Err(BlockTransferError::IdentityMismatch);
+        };
+        let len = queue.unpack(nums);
+        let send = first_repair_set(&nums[..len]);
+        self.q_receive = if send < len {
+            BodyRetention::Q1Repairs(Q1Repairs::pack(&nums[send..len])?)
+        } else {
+            BodyRetention::None
+        };
+        Ok(send)
     }
 
     // Keep exact MIDs for the life of this NON upload. Never evict a live
@@ -3039,6 +3162,42 @@ mod tests {
         .expect("gap fill");
         assert!(t.is_complete());
         assert_eq!(t.filled(), expected);
+    }
+
+    #[test]
+    fn q1_deferred_repairs_preserve_the_full_num_range_and_capacity() {
+        let source = [
+            0, 1, 0xffff, 0x10000, 0x2ff01, 0x45678, 0xab123, 0xefedc, 0xfffff,
+        ];
+        for len in 1..=source.len() {
+            let mut out = [0; BlockTransfer::MAX_PAYLOADS as usize];
+            let packed = super::Q1Repairs::pack(&source[..len]).unwrap();
+            assert_eq!(packed.unpack(&mut out), len);
+            assert_eq!(out[..len], source[..len]);
+        }
+        assert_eq!(
+            super::Q1Repairs::pack(&[0x100000]),
+            Err(BlockTransferError::Overflow)
+        );
+        let mut t = BlockTransfer::outgoing_q_block1(key(), 480, 0, 4096).unwrap();
+        t.set_q1_pacing(2345);
+        assert_eq!(
+            t.plan_q1_repairs(&[9, 11, 12, 13, 14, 15, 16, 17, 18, 20]),
+            Ok((1, 10))
+        );
+        assert_eq!(t.plan_q1_repairs(&[11, 12]), Ok((0, 9)));
+        let before = t;
+        assert_eq!(t.plan_q1_repairs(&[19]), Err(BlockTransferError::Overflow));
+        assert_eq!(t, before);
+        assert_eq!(t.q_receive(), None);
+        assert_eq!(t.q1_pacing_interval(), Some(2345));
+        let mut out = [0; 10];
+        assert_eq!(t.take_q1_repairs(&mut out), Ok(8));
+        assert_eq!(out[..8], [11, 12, 13, 14, 15, 16, 17, 18]);
+        assert_eq!(t.take_q1_repairs(&mut out), Ok(1));
+        assert_eq!(out[0], 20);
+        assert!(!t.has_q1_repairs());
+        assert_eq!(t.q1_pacing_interval(), None);
     }
 
     #[test]
