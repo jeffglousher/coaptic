@@ -328,6 +328,15 @@ struct DeferredRow<
 }
 
 impl<K: OwnedToken, Snap: response::DeferredSnapshotSlot> DeferredRow<K, Snap> {
+    // A partial send can already have exposed a write result. Serve the
+    // immutable snapshot without consuming the caller's completion handle.
+    fn can_serve_followup(&self) -> bool {
+        self.completed
+            || (self.q_selectors.plain_stream
+                && self.meta.request != Code::GET
+                && self.snapshot.is_some())
+    }
+
     fn matches_followup(
         &self,
         parsed: &ParsedMessage<'_, K>,
@@ -335,7 +344,9 @@ impl<K: OwnedToken, Snap: response::DeferredSnapshotSlot> DeferredRow<K, Snap> {
         meta: &SendResponse<'_, K>,
     ) -> bool {
         let plain = self.q_selectors.plain_stream;
-        if plain && meta.q_request.is_none_or(|r| r.plain_get.is_none()) {
+        if plain
+            && (meta.q_request.is_none_or(|r| r.snapshot_options.is_none()) || !payload.is_empty())
+        {
             return false;
         }
         #[cfg(feature = "oscore")]
@@ -467,18 +478,23 @@ impl DeferredSelection {
             )
     }
 
-    // For a plain GET only the Q-Block2 selector changes between windows.
-    // Keep every other option, including Request-Tag and cache validators.
-    fn plain_q_option(_: Code, number: crate::message::OptionNumber) -> bool {
-        number != crate::message::OptionNumber::Q_BLOCK2
+    // A repair selects reply bytes. It has no upload block or Size1.
+    // Keep the method and every ordered Request-Tag, even empty tags.
+    fn plain_q_option(code: Code, number: crate::message::OptionNumber) -> bool {
+        use crate::message::OptionNumber as N;
+        number != N::Q_BLOCK2 && (code == Code::GET || !matches!(number, N::Q_BLOCK1 | N::SIZE1))
     }
 
     // FNV-1a over the same ordered option numbers, lengths and values used
     // for exact matching. Only inequality is conclusive. A collision leaves
     // the owner unresolved and can never authorize a reply.
-    fn plain_q_exclusion(options: crate::message::Options<'_>) -> u32 {
-        let mut hash = 0x811c_9dc5u32;
-        for opt in options.filter(|o| Self::plain_q_option(Code::GET, o.number())) {
+    fn plain_q_exclusion(
+        code: Code,
+        options: crate::message::Options<'_>,
+        restore_if_none_match: bool,
+    ) -> u32 {
+        let mut hash = (0x811c_9dc5u32 ^ u32::from(code.as_raw())).wrapping_mul(0x0100_0193);
+        for opt in Self::plain_q_selection(code, options, restore_if_none_match) {
             for byte in opt
                 .number()
                 .get()
@@ -493,40 +509,75 @@ impl DeferredSelection {
         hash
     }
 
-    // Plain GET keys have no payload and the transfer already owns the token.
+    // The transfer owns the token. A reply selector carries no request body.
     // Stream the ordered options directly, without a second option-count bound.
-    fn plain_q_key(options: crate::message::Options<'_>, out: &mut [u8]) -> Option<u16> {
+    fn plain_q_selection(
+        code: Code,
+        options: crate::message::Options<'_>,
+        mut restore_if_none_match: bool,
+    ) -> impl Iterator<Item = Opt<'_>> {
+        // If another Q-Block1 fragment finishes assembly, its wire options
+        // omit the precondition carried only by block zero. Insert that
+        // retained option in order without allocating a second option list.
+        let mut selected = options
+            .filter(move |o| Self::plain_q_option(code, o.number()))
+            .peekable();
+        core::iter::from_fn(move || {
+            if restore_if_none_match
+                && selected.peek().is_none_or(|o| {
+                    o.number().get() > crate::message::OptionNumber::IF_NONE_MATCH.get()
+                })
+            {
+                restore_if_none_match = false;
+                return Some(Opt::if_none_match());
+            }
+            selected.next()
+        })
+    }
+
+    fn plain_q_key(
+        code: Code,
+        options: crate::message::Options<'_>,
+        restore_if_none_match: bool,
+        out: &mut [u8],
+    ) -> Option<u16> {
         let n = crate::message::encode_iter(
             out,
             Type::NonConfirmable,
-            Code::GET,
+            code,
             MessageId::new(0),
             crate::message::Token::EMPTY,
-            options.filter(|o| Self::plain_q_option(Code::GET, o.number())),
+            Self::plain_q_selection(code, options, restore_if_none_match),
             &[],
         )
         .ok()?;
         u16::try_from(n).ok()
     }
 
-    fn plain_q(options: crate::message::Options<'_>) -> Option<Self> {
+    fn plain_q(
+        code: Code,
+        options: crate::message::Options<'_>,
+        restore_if_none_match: bool,
+    ) -> Option<Self> {
         let mut bytes = [0; client::RESPONSE_OPTION_BYTES];
-        let len = Self::plain_q_key(options, &mut bytes)?;
+        let len = Self::plain_q_key(code, options, restore_if_none_match, &mut bytes)?;
         Some(Self { bytes, len })
     }
 
-    fn omitted_key(options: crate::message::Options<'_>) -> Option<u32> {
-        Self::plain_q(options.clone())
+    fn omitted_key(code: Code, options: crate::message::Options<'_>) -> Option<u32> {
+        Self::plain_q(code, options.clone(), false)
             .is_none()
-            .then(|| Self::plain_q_exclusion(options))
+            .then(|| Self::plain_q_exclusion(code, options, false))
     }
 
     fn for_plain_body(
+        code: Code,
         options: crate::message::Options<'_>,
+        restore_if_none_match: bool,
         storage: &mut impl BodySlots,
         id: SlotId,
     ) -> Option<Self> {
-        if let Some(key) = Self::plain_q(options.clone()) {
+        if let Some(key) = Self::plain_q(code, options.clone(), restore_if_none_match) {
             return Some(key);
         }
         // A complete datagram is never empty. Zero inline key length means
@@ -535,7 +586,7 @@ impl DeferredSelection {
         let (size, spare) = storage
             .tx_body_spare_mut(id)?
             .split_first_chunk_mut::<2>()?;
-        let len = Self::plain_q_key(options, spare)?;
+        let len = Self::plain_q_key(code, options, restore_if_none_match, spare)?;
         size.copy_from_slice(&len.to_be_bytes());
         Some(Self {
             bytes: [0; client::RESPONSE_OPTION_BYTES],
@@ -2380,6 +2431,13 @@ where
     /// NON payloads get 2.31 only after a complete payload set, with the
     /// acknowledged Q-Block1 NUM. Successful Q-Block2 responses use all-NON
     /// payloads; a CON request receives a separate empty ACK before the set.
+    /// A tagged NON write requesting a Q-Block2 response needs a free
+    /// TX body slot before dispatch. Immediate Q-Block2 results
+    /// retain that slot for `EXCHANGE_LIFETIME` after preparing the result
+    /// or advancing a window, even if sending fails or is cancelled.
+    /// Bodyless repairs keep the method, ordered tags
+    /// and selection options. Use a new tag for a new write. A single
+    /// block-zero selector without a retained match can start an empty write.
     /// Q recovery and partial-body expiry run after
     /// ingress; exhausted client Q downloads complete with [`CallFailure::TimedOut`].
     /// Incomplete classic Block1 is 2.31 (handler not
@@ -2749,7 +2807,10 @@ where
     /// Failure leaves the handle available for
     /// retry until its deadline; remote effects can already have happened. Never
     /// re-run durable work on a send failure. OSCORE sequences are never rewound.
-    /// Once a Q snapshot is retained, retries must preserve its body, ETag, code and retained options;
+    /// A bodyless repair for a tagged NON write receives 5.03 while its
+    /// deferred result is pending. Once the Q snapshot exists, it can be
+    /// repaired even if the caller still needs to retry completion.
+    /// Retries must preserve the retained body, ETag, code and options;
     /// an error or Valid response cannot replace that attempted representation.
     /// Initial Q-Block2 deferral retains at most ten ordered, equal-size selectors.
     /// A larger selector list offers no deferred handle (5.03 if deferral is requested).
@@ -4435,16 +4496,18 @@ where
         let _ = engine.release_rx(rx);
         return outcome;
     }
-    let q_request = options.q_block2.map(|first| QBlock2Request {
-        first,
-        additional: options.additional_q,
-        plain_get: (parsed.code() == Code::GET
-            && parsed.payload().is_empty()
-            && options.observe.is_none()
-            && options.block1.is_none()
-            && options.q_block1.is_none())
-        .then_some(parsed.options()),
-    });
+    // A bodyless request can select the result of an earlier tagged write.
+    // Look up block zero too, including whole-body retries.
+    let tagged_write = options.q_block2.is_some()
+        && parsed.ty() == Type::NonConfirmable
+        && matches!(
+            parsed.code(),
+            Code::POST | Code::PUT | Code::PATCH | Code::IPATCH
+        )
+        && options.request_tag.is_some()
+        && options.observe.is_none()
+        && options.block1.is_none();
+    let write_lookup = tagged_write && options.q_block1.is_none() && parsed.payload().is_empty();
     let block2 = options.block2;
     let q_block2 = options.q_block2;
     let block1 = options.block1;
@@ -4456,7 +4519,7 @@ where
         no_response,
         block2,
         q_block2,
-        q_request: q_request.as_ref(),
+        q_request: None,
         block1: block1.map(UploadReply::Block1),
         oscore: oscore_req,
         request: parsed.code(),
@@ -4642,6 +4705,33 @@ where
         InboundBody::None | InboundBody::Complete(_) => {}
     }
 
+    let retained_condition = match assembled {
+        InboundBody::Complete(id) => engine
+            .with_rx_body_transfer(id, |t| t.if_none_match())
+            .unwrap_or(false),
+        _ => false,
+    };
+    let q_request = q_block2.map(|first| QBlock2Request {
+        first,
+        additional: options.additional_q,
+        snapshot_options: ((parsed.code() == Code::GET
+            && parsed.payload().is_empty()
+            && options.observe.is_none()
+            && options.block1.is_none()
+            && options.q_block1.is_none())
+            || tagged_write)
+            .then_some(parsed.options()),
+        restore_if_none_match: tagged_write
+            && retained_condition
+            && options
+                .q_block1
+                .is_some_and(|q| q.is_ok_and(|b| b.num() != 0)),
+    });
+    let meta = SendResponse {
+        q_request: q_request.as_ref(),
+        ..meta
+    };
+
     // Follow-up blocks belong to the retained selection, not merely its Token.
     if (block2.is_some() || q_block2.is_some()) && options.observe.is_none() {
         let mismatch = engine
@@ -4682,11 +4772,23 @@ where
 
     // RFC 7959 §3.4 and RFC 9177 §§4.4–4.5. A later GET has its own token. Only an
     // exact, unique representation at this peer may supply its bytes.
-    let snapshot = if (meta.block2.is_some_and(|block| block.num() > 0)
-        || meta.q_block2.is_some_and(|block| block.num() > 0))
-        && options.observe.is_none()
-        && matches!(parsed.code(), Code::GET | Code::FETCH)
-        && (parsed.code() == Code::FETCH || parsed.payload().is_empty())
+    let snapshot = if write_lookup
+        && deferred.rows.iter().flatten().any(|row| {
+            !row.completed
+                && !row.snapshot.is_some()
+                && row.meta.dest == peer
+                && row.q_selectors.plain_stream
+                && row.matches_followup(&parsed, &[], &meta)
+        }) {
+        // The application already owns this write, even before it has
+        // produced a result. A block-zero retry must not start it again.
+        RetainedSnapshot::Unavailable
+    } else if write_lookup
+        || (meta.block2.is_some_and(|block| block.num() > 0)
+            || meta.q_block2.is_some_and(|block| block.num() > 0))
+            && options.observe.is_none()
+            && matches!(parsed.code(), Code::GET | Code::FETCH)
+            && (parsed.code() == Code::FETCH || parsed.payload().is_empty())
     {
         retained_snapshot(engine, deferred, &parsed, assembled, &meta)
     } else {
@@ -4703,7 +4805,13 @@ where
     // Even if the handler must reconstruct missing reply options, a known
     // selection mismatch must not consume or advance this token's body.
     let mut retry_plain = false;
-    let snapshot = if let Some((id, transfer)) = owner.as_ref()
+    let snapshot = if write_lookup
+        && owner
+            .as_ref()
+            .is_some_and(|(_, t)| t.plain_q_snapshot() && t.notification_metadata().is_none())
+    {
+        RetainedSnapshot::Unavailable
+    } else if let Some((id, transfer)) = owner.as_ref()
         && transfer.plain_q_snapshot()
         && transfer.notification_metadata().is_none()
     {
@@ -4711,9 +4819,10 @@ where
         let matches = if let Some(key) = transfer.observe_selection() {
             snapshot_matches(engine, *id, transfer, &key, &parsed, assembled, &meta)
         } else {
-            plain_q_options(transfer, &meta)
-                .and_then(DeferredSelection::omitted_key)
-                .is_some_and(|value| Some(value) == transfer.plain_q_exclusion())
+            meta.request == Code::GET
+                && plain_q_options(transfer, &meta)
+                    .and_then(|options| DeferredSelection::omitted_key(meta.request, options))
+                    .is_some_and(|value| Some(value) == transfer.plain_q_exclusion())
         };
         if matches {
             snapshot
@@ -4876,7 +4985,7 @@ where
         && (meta.block2.is_some() || meta.q_block2.is_some())
         && let Some(index) = deferred.rows.iter().position(|row| {
             row.as_ref().is_some_and(|row| {
-                row.completed
+                row.can_serve_followup()
                     && row.meta.dest == peer
                     && (row.observe.is_none() || options.observe.is_none())
                     && match selected_snapshot {
@@ -4892,7 +5001,7 @@ where
         let (body, retained, admissible) = {
             let row = deferred.rows[index].as_ref().expect("matched snapshot");
             let response::DeferredSnapshot(body, retained) =
-                row.snapshot.as_ref().expect("completed snapshot");
+                row.snapshot.as_ref().expect("prepared snapshot");
             let admissible = (selected_snapshot == Some(*body)
                 || row.matches_followup(
                     &parsed,
@@ -5010,6 +5119,31 @@ where
         return outcome;
     }
 
+    // Without a matching owner a single block-zero selector can initiate
+    // an empty write. Later ranges must not repeat an expired write.
+    if write_lookup
+        && options
+            .q_block2
+            .is_some_and(|q| q.num() != 0 || !options.additional_q.is_empty())
+    {
+        let outcome = send_response(
+            engine,
+            io,
+            ids,
+            SendResponse {
+                q_block2: None,
+                q_request: None,
+                ..meta
+            },
+            &Response::bad_request(),
+            now_ms,
+            oscore,
+            dedup_closed,
+        );
+        let _ = engine.release_rx(rx);
+        return outcome;
+    }
+
     // Validate the path once, without borrowing body storage across mutations.
     let observe_action = matches!(parsed.code(), Code::GET | Code::FETCH)
         .then_some(options.observe)
@@ -5020,8 +5154,11 @@ where
     // Body assembly changes body slots only. Packet headroom proven on entry
     // still holds here. A continuation admitted under pressure needs a fresh
     // representation only if it reaches the handler.
-    if matches!(admission, admission::RequestAdmission::Continuation)
-        && admission::refuse_dispatch(engine)
+    // A tagged write can produce a multi-block result. Check after serving
+    // existing owners, before applying a new effect that needs a reply slot.
+    if (matches!(admission, admission::RequestAdmission::Continuation)
+        && admission::refuse_dispatch(engine))
+        || (tagged_write && !reply_body_available(engine))
     {
         // Authenticated cancellation can release its relation under pressure,
         // even when the accompanying fresh representation cannot be admitted.
@@ -5133,11 +5270,14 @@ where
         && dispatch.is_some()
         && deferred_lifetime_ms != 0
         && (options.observe.is_none() || deferred_observe.is_some());
-    let plain_stream = if can_defer && let Some(options) = meta.plain_q_stream_options() {
+    let plain_stream = if can_defer && let Some((options, restore)) = meta.plain_q_stream_options()
+    {
         // An oversized plain key must not fall back to the narrower Observe
         // selection, which can omit a Request-Tag or validator.
-        selection.encoded =
-            Some(DeferredSelection::plain_q(options).ok_or(EncodeError::BufferTooSmall));
+        selection.encoded = Some(
+            DeferredSelection::plain_q(meta.request, options, restore)
+                .ok_or(EncodeError::BufferTooSmall),
+        );
         true
     } else {
         false
@@ -5179,13 +5319,7 @@ where
         };
         match &mut request {
             Ok(parts) => {
-                let retained = match assembled {
-                    InboundBody::Complete(id) => engine
-                        .rx_body_transfer(id)
-                        .is_some_and(|t| t.if_none_match()),
-                    _ => false,
-                };
-                parts.set_handler_context(body, oscore.association(peer), retained);
+                parts.set_handler_context(body, oscore.association(peer), retained_condition);
                 let request = parts.view(parsed);
                 match dispatch {
                     Some(dispatch) => {
@@ -6950,7 +7084,7 @@ fn plain_q_options<'a, K: OwnedToken>(
     {
         return None;
     }
-    meta.q_request?.plain_get.clone()
+    meta.q_request?.snapshot_options.clone()
 }
 
 fn snapshot_matches<S: BodySlots>(
@@ -6967,7 +7101,11 @@ fn snapshot_matches<S: BodySlots>(
         return false;
     }
     let plain = q && transfer.q_observe_sequence().is_none();
-    if plain && plain_q_options(transfer, meta).is_none() {
+    if plain
+        && (plain_q_options(transfer, meta).is_none()
+            || !matches!(assembled, InboundBody::None)
+            || !parsed.payload().is_empty())
+    {
         return false;
     }
     let (encoded, payload) = if plain && selection.len == 0 {
@@ -7049,13 +7187,13 @@ fn retained_snapshot<
             // Only an oversized request could have lost its key. Check once
             // per request, even when more than one owner lacks a complete key.
             if !unresolved && let Some(options) = plain_q_options(&transfer, meta) {
-                let incoming =
-                    exclusion.get_or_insert_with(|| DeferredSelection::omitted_key(options));
+                let incoming = exclusion
+                    .get_or_insert_with(|| DeferredSelection::omitted_key(meta.request, options));
                 unresolved = *incoming == Some(omitted);
             }
             continue;
         } else if deferred.rows.iter().flatten().any(|row| {
-            row.completed
+            row.can_serve_followup()
                 && (row.observe.is_some() || row.q_selectors.plain_stream)
                 && row.meta.dest == peer
                 && row.meta.token == transfer.token()
@@ -7428,22 +7566,29 @@ where
     }
     let selective = meta.q_block2.is_some_and(|q| !q.more() || q.num() != 0)
         || meta.q_request.is_some_and(QBlock2Request::repeated);
-    if !selective
-        && meta.ty == Type::NonConfirmable
+    // A write cannot be replayed to reconstruct even one lost payload.
+    // A GET only needs a snapshot to resume across payload-set boundaries.
+    let retained_write = if meta.ty == Type::NonConfirmable
         && let Some(request) = meta.q_request
-        && let Some(options) = request.plain_get.clone()
-        && response.payload().len()
-            > usize::from(request.first.size())
-                * usize::from(crate::storage::BlockTransfer::MAX_PAYLOADS)
+        && let Some(options) = request.snapshot_options.clone()
+        && (meta.request != Code::GET
+            || (!selective
+                && response.payload().len()
+                    > usize::from(request.first.size())
+                        * usize::from(crate::storage::BlockTransfer::MAX_PAYLOADS)))
         && response.observe_seq().is_none()
         && response.code().is_success()
     {
         let mut transfer = engine.tx_body_transfer(id).expect("started Q body");
         let mut header_len = 0;
         let mut exclusion = None;
-        if let Some(mut selection) =
-            DeferredSelection::for_plain_body(options.clone(), engine.storage_mut(), id)
-        {
+        if let Some(mut selection) = DeferredSelection::for_plain_body(
+            meta.request,
+            options.clone(),
+            request.restore_if_none_match,
+            engine.storage_mut(),
+            id,
+        ) {
             // Retain the complete key even when only the original token can
             // use the handler and body-identity check to reconstruct a reply.
             let retained = if response.has_locations() || response.echo_option().is_some() {
@@ -7461,7 +7606,13 @@ where
             }
             transfer.retain_observe_selection(Some(selection.stored()));
         } else {
-            exclusion = Some(DeferredSelection::plain_q_exclusion(options));
+            // A fresh-token block-zero repair can look like a new empty write.
+            // Keep a possible owner visible even when its key did not fit.
+            exclusion = Some(DeferredSelection::plain_q_exclusion(
+                meta.request,
+                options,
+                request.restore_if_none_match,
+            ));
         }
         #[cfg(feature = "oscore")]
         {
@@ -7473,7 +7624,16 @@ where
             exclusion,
         );
         engine.storage_mut().set_tx_body_transfer(id, transfer)?;
+        meta.request != Code::GET
+    } else {
+        false
+    };
+    if retained_write {
+        // The handler has already applied the write. Its result belongs to
+        // the expiry timer before the first potentially pending send.
+        body_owner.disarm();
     }
+    let engine = &mut *body_owner.engine;
     let outcome = if selective {
         issue_q_selection(
             engine,
@@ -7535,15 +7695,13 @@ where
             .tx_body_transfer(id)
             .is_some_and(|transfer| transfer.q_observe_last_mid().is_some());
     }
-    // Selective requests are independent exchanges. A fresh handler body is
-    // only a temporary snapshot; retaining it would leave an unadvanced window
-    // occupying a body slot forever. Existing full-transfer state is handled
-    // separately by continue_outgoing and survives recovery selections.
-    if outcome.is_err()
-        || (selective
-            && engine
-                .tx_body_transfer(id)
-                .is_none_or(|body| body.q_observe_sequence().is_none()))
+    // A selective GET only needs a temporary body.
+    if !retained_write
+        && (outcome.is_err()
+            || (selective
+                && engine
+                    .tx_body_transfer(id)
+                    .is_none_or(|body| body.q_observe_sequence().is_none())))
     {
         let _ = engine.release_tx_body(id);
     }
@@ -7622,19 +7780,25 @@ where
     if response.payload().len() > capacity || u32::try_from(response.payload().len()).is_err() {
         return Err(Error::Block(BlockTransferError::Overflow));
     }
+    if !reply_body_available(engine) {
+        return Err(Error::Block(BlockTransferError::Saturated));
+    }
+    encode_classic_slice::<S, T, REQUESTS>(engine, meta, response, ty, oscore_ctx)
+}
+
+fn reply_body_available<S: Storage + BodySlots>(engine: &mut Engine<S>) -> bool {
     let tx_slots = engine.capacities().tx_body_slots.unwrap_or(0);
     if let Some(occupied) = engine.tx_body_occupied_hint() {
         if occupied >= tx_slots {
             Metrics::inc(&mut engine.metrics_mut().saturated);
-            return Err(Error::Block(BlockTransferError::Saturated));
+            return false;
         }
+        true
     } else {
-        let body = engine
+        engine
             .acquire_tx_body()
-            .ok_or(Error::Block(BlockTransferError::Saturated))?;
-        let _ = engine.release_tx_body(body);
+            .is_some_and(|body| engine.release_tx_body(body).is_ok())
     }
-    encode_classic_slice::<S, T, REQUESTS>(engine, meta, response, ty, oscore_ctx)
 }
 
 fn encode_classic_slice<S, T, const REQUESTS: usize>(
@@ -8436,7 +8600,13 @@ where
         }
         extra = extra.saturating_add(1);
         if issued.complete() {
-            if !retained_observe {
+            // A lost fragment of a write result must be recoverable after
+            // the last send. Its existing snapshot deadline frees the slot.
+            let retained_write = meta.request != Code::GET
+                && engine
+                    .with_tx_body_transfer(id, |t| t.plain_q_snapshot())
+                    .unwrap_or(false);
+            if !retained_observe && !retained_write {
                 let _ = engine.release_tx_body(id);
             }
             return Ok(());
@@ -9519,7 +9689,8 @@ enum UploadReply {
 struct QBlock2Request<'a> {
     first: BlockValue,
     additional: crate::message::OptionTail<'a>,
-    plain_get: Option<crate::message::Options<'a>>,
+    snapshot_options: Option<crate::message::Options<'a>>,
+    restore_if_none_match: bool,
 }
 
 impl QBlock2Request<'_> {
@@ -9554,16 +9725,18 @@ struct SendResponse<'a, K: OwnedToken = crate::message::Token> {
 }
 
 impl<K: OwnedToken> SendResponse<'_, K> {
-    fn plain_q_stream_options(&self) -> Option<crate::message::Options<'_>> {
+    fn plain_q_stream_options(&self) -> Option<(crate::message::Options<'_>, bool)> {
         let request = self.q_request?;
         if self.ty != Type::NonConfirmable
-            || request.first.num() != 0
-            || !request.first.more()
-            || request.repeated()
+            || (self.request == Code::GET
+                && (request.first.num() != 0 || !request.first.more() || request.repeated()))
         {
             return None;
         }
-        request.plain_get.clone()
+        Some((
+            request.snapshot_options.clone()?,
+            request.restore_if_none_match,
+        ))
     }
 
     fn q_continue(&self) -> bool {
