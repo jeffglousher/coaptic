@@ -16,6 +16,26 @@ pub struct ParsedMessage<'a, T: OwnedToken = Token> {
     payload: &'a [u8],
 }
 
+/// Borrow only the validated selection fields, independently of the token.
+/// Keeping references to the two slice descriptors avoids copying them into
+/// suspended sends. A token that is Send need not also be Sync.
+#[derive(Clone, Copy)]
+pub(crate) struct MessageSelection<'a> {
+    pub(crate) code: Code,
+    options: &'a &'a [u8],
+    payload: &'a &'a [u8],
+}
+
+impl<'a> MessageSelection<'a> {
+    pub(crate) fn options(self) -> Options<'a> {
+        Options::new(self.options)
+    }
+
+    pub(crate) fn payload(self) -> &'a [u8] {
+        self.payload
+    }
+}
+
 /// Offsets and owned metadata from a fully validated datagram. App may use this
 /// to borrow the identical retained RX bytes after releasing its scratch borrow.
 /// This is not a validator for another packet, even one of the same length.
@@ -48,6 +68,14 @@ impl<T: OwnedToken> MessageLayout<T> {
 }
 
 impl<'a, T: OwnedToken> ParsedMessage<'a, T> {
+    pub(crate) fn selection(&self) -> MessageSelection<'_> {
+        MessageSelection {
+            code: self.header.code(),
+            options: &self.options,
+            payload: &self.payload,
+        }
+    }
+
     /// Detach ranges from the original, fully validated wire of `wire_len` bytes.
     pub(crate) fn layout(self, wire_len: usize) -> MessageLayout<T> {
         MessageLayout {

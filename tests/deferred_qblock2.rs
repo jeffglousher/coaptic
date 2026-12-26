@@ -142,6 +142,9 @@ impl DatagramIo for Io {
 type Server<S = coaptic::storage::Memory<Buffers, coaptic::storage::WithBodies<Buffers>>> =
     App<Buffers, Io, 1, true, S, 2>;
 fn fixed() -> Server {
+    fixed_for(40)
+}
+fn fixed_for(lifetime: u64) -> Server {
     App::with_resources(
         Resources::<Buffers>::new()
             .routes::<1>()
@@ -150,7 +153,7 @@ fn fixed() -> Server {
     )
     .allow_unprotected()
     .deterministic_for_tests()
-    .deferred_lifetime(40)
+    .deferred_lifetime(lifetime)
     .bind(Io::default())
     .unwrap()
 }
@@ -158,6 +161,8 @@ fn fixed() -> Server {
 struct Peer {
     #[cfg(feature = "oscore")]
     context: Option<coaptic::oscore::SecurityContext>,
+    #[cfg(feature = "oscore")]
+    stream: Option<(Token, coaptic::oscore::RequestRef)>,
 }
 impl Peer {
     fn new<S: AppStorage<Token = coaptic::message::Token>>(
@@ -181,6 +186,7 @@ impl Peer {
             }
             Self {
                 context: protected.then(|| make(&[1], &[2])),
+                stream: None,
             }
         }
         #[cfg(not(feature = "oscore"))]
@@ -270,13 +276,22 @@ impl Peer {
                 .with_payload(b"query"),
         )
     }
+    #[cfg(feature = "oscore")]
+    fn stream_binding(&self, token: Token) -> Option<(Token, coaptic::oscore::RequestRef)> {
+        self.context
+            .as_ref()
+            .map(|context| (token, context.lookup(token).unwrap()))
+    }
     fn open(&self, frame: Frame) -> Frame {
         #[cfg(feature = "oscore")]
         if let Some(context) = self.context.as_ref() {
             let protected = decode(&frame.bytes[..frame.len]).unwrap();
             assert!(protected.oscore().is_some());
             let mut opened = Frame::default();
-            let request = context.lookup(protected.token()).unwrap();
+            let request = match self.stream {
+                Some((token, original)) if token == protected.token() => original,
+                _ => context.lookup(protected.token()).unwrap(),
+            };
             let parsed = context
                 .unprotect_response(&protected, request, &mut opened.bytes)
                 .unwrap();
@@ -361,6 +376,10 @@ fn campaign<S: AppStorage<Token = coaptic::message::Token>>(
             .unwrap();
         bytes.fill(0x33);
         packets(&mut server, &peer, 0, 10, 6);
+        // Reusing the token replaces the peer's latest request. Continue
+        // belongs to the first request, while a repair has its own binding.
+        #[cfg(feature = "oscore")]
+        let original = peer.stream_binding(Token::new(b"owner").unwrap());
         for (mid, num, more, szx, end) in [
             (2, 10, true, 6, 11),
             (3, 4, false, 6, 5),
@@ -374,6 +393,10 @@ fn campaign<S: AppStorage<Token = coaptic::message::Token>>(
                 })
                 .unwrap();
             ack(&mut server, mid);
+            #[cfg(feature = "oscore")]
+            {
+                peer.stream = original.filter(|_| matches!(num, 10 | 20));
+            }
             packets(&mut server, &peer, num, end, szx);
         }
     });
@@ -906,7 +929,7 @@ fn check_unavailable_reply(protected: bool, num: u32, expected: Code) {
                 .with_options(&options);
             server.transport_mut().incoming = Some(peer.encode(&msg));
             server
-                .poll_with(u64::from(mid), |_, _| {
+                .poll_with(if mid == 1 { 1 } else { 3000 + u64::from(mid) }, |_, _| {
                     if mid != 2 {
                         Response::content(&FULL)
                             .etag(b"old")
@@ -934,6 +957,16 @@ fn check_unavailable_reply(protected: bool, num: u32, expected: Code) {
                 }
             }
             assert!(server.transport_mut().take().is_none());
+            if mid == 1 {
+                // The full slot cannot retain both the selection and the
+                // Location option. Never invent a reply or repeat the handler
+                // on a timer. Exact-token delivery can still recover.
+                server
+                    .poll_with(3001, |_, _| panic!("no timer redispatch"))
+                    .unwrap();
+                assert!(server.transport_mut().take().is_none());
+                assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 1);
+            }
         }
     });
 }
@@ -1213,6 +1246,861 @@ fn plain_q_followups(deferred: bool) {
 }
 
 #[test]
+fn non_q2_three_repair_sets_preserve_binding_and_original_stream() {
+    check_non_q2_stream(false, false);
+}
+
+#[test]
+fn deferred_non_q2_three_repair_sets_preserve_binding_and_original_stream() {
+    check_non_q2_stream(false, true);
+}
+
+#[test]
+fn immediate_q2_continue_after_repair_of_interrupted_first_set() {
+    check_interrupted_set(0, false);
+}
+
+#[test]
+fn immediate_q2_continue_after_repair_of_interrupted_timer_set() {
+    check_interrupted_set(10, false);
+}
+
+#[test]
+fn immediate_q2_continue_after_paced_repair_of_interrupted_set() {
+    check_interrupted_set(10, true);
+}
+
+fn check_interrupted_set(base: u32, paced: bool) {
+    for protected in [false, true] {
+        if protected && !cfg!(feature = "oscore") {
+            continue;
+        }
+        for fresh in [false, true] {
+            let mut server = fixed_for(16000);
+            let mut peer = Peer::new(&mut server, protected);
+            let owner = Token::new(b"owner").unwrap();
+            let repair = Token::new(b"repair").unwrap();
+            let next = Token::new(b"next").unwrap();
+            let get = |peer: &mut Peer, mid, token, num| {
+                let q = BlockValue::new(num, true, 5).unwrap().encode();
+                let options = [Opt::uri_path("snapshot"), Opt::q_block2(&q)];
+                peer.encode(
+                    &Message::new(Type::NonConfirmable, Code::GET, MessageId::new(mid))
+                        .with_token(token)
+                        .with_options(&options),
+                )
+            };
+            without_allocating(|| {
+                server.transport_mut().fail_at = Some(base as usize + 8);
+                server.transport_mut().incoming = Some(get(&mut peer, 1, owner, 0));
+                #[cfg(feature = "oscore")]
+                {
+                    peer.stream = peer.stream_binding(owner);
+                }
+                let mut result = server.poll_with(0, |_, _| {
+                    Response::content(&BODY)
+                        .etag(b"snapshot")
+                        .content_format(ContentFormat::OCTET_STREAM)
+                });
+                if base != 0 {
+                    result.unwrap();
+                    packets(&mut server, &peer, 0, 10, 5);
+                    result = server.poll(2000);
+                }
+                assert!(matches!(result, Err(coaptic::app::Error::Io(_))));
+                packets(&mut server, &peer, base, base + 7, 5);
+                server.transport_mut().incoming = Some(if paced {
+                    let old = BlockValue::new(2, false, 5).unwrap().encode();
+                    let tail = BlockValue::new(base + 7, true, 5).unwrap().encode();
+                    let options = [
+                        Opt::uri_path("snapshot"),
+                        Opt::q_block2(&old),
+                        Opt::q_block2(&tail),
+                    ];
+                    peer.encode(
+                        &Message::new(Type::NonConfirmable, Code::GET, MessageId::new(2))
+                            .with_token(repair)
+                            .with_options(&options),
+                    )
+                } else {
+                    get(&mut peer, 2, repair, base + 7)
+                });
+                server
+                    .poll_with(2100, |_, _| panic!("repair redispatched"))
+                    .unwrap();
+                if paced {
+                    packets(&mut server, &peer, 2, 3, 5);
+                    assert_eq!(server.next_timeout(), Some(4100));
+                    server.poll(4100).unwrap();
+                }
+                for f in &server.transport().output[..server.transport().len] {
+                    assert_eq!(decode(&f.bytes[..f.len]).unwrap().token(), repair);
+                }
+                packets(&mut server, &peer, base + 7, base + 10, 5);
+                let token = if fresh { next } else { owner };
+                server.transport_mut().incoming = Some(get(&mut peer, 3, token, base + 10));
+                server
+                    .poll_with(if paced { 4200 } else { 2200 }, |_, _| {
+                        panic!("Continue redispatched")
+                    })
+                    .unwrap();
+                for f in &server.transport().output[..server.transport().len] {
+                    assert_eq!(decode(&f.bytes[..f.len]).unwrap().token(), owner);
+                }
+                packets(&mut server, &peer, base + 10, (base + 20).min(22), 5);
+                if base == 0 {
+                    server.poll(4200).unwrap();
+                    packets(&mut server, &peer, 20, 22, 5);
+                }
+                assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 0);
+            });
+        }
+    }
+}
+
+#[test]
+fn non_q2_timer_keeps_concurrent_streams_independent_after_partial_send() {
+    for protected in [false, true] {
+        if protected && !cfg!(feature = "oscore") {
+            continue;
+        }
+        let mut server = fixed();
+        let mut peer = Peer::new(&mut server, protected);
+        let first = Token::new(b"first").unwrap();
+        let second = Token::new(b"second").unwrap();
+        let mut calls = 0;
+        without_allocating(|| {
+            let mut get = |server: &mut Server, peer: &mut Peer, mid, now, token, num| {
+                let value = BlockValue::new(num, true, 5).unwrap().encode();
+                let options = [Opt::uri_path("object"), Opt::q_block2(&value)];
+                let req = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(mid))
+                    .with_token(token)
+                    .with_options(&options);
+                server.transport_mut().incoming = Some(peer.encode(&req));
+                server
+                    .poll_with(now, |_, _| {
+                        calls += 1;
+                        Response::content(&BODY)
+                            .etag(b"snapshot")
+                            .content_format(ContentFormat::OCTET_STREAM)
+                    })
+                    .unwrap();
+            };
+            let drain = |server: &mut Server, peer: &Peer, token, start, end| {
+                for f in &server.transport().output[..server.transport().len] {
+                    assert_eq!(decode(&f.bytes[..f.len]).unwrap().token(), token);
+                }
+                packets(server, peer, start, end, 5);
+            };
+            get(&mut server, &mut peer, 1, 0, first, 0);
+            drain(&mut server, &peer, first, 0, 10);
+            get(&mut server, &mut peer, 2, 100, second, 0);
+            drain(&mut server, &peer, second, 0, 10);
+            assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 2);
+            assert_eq!(server.next_timeout(), Some(2000));
+            server.transport_mut().fail_at = Some(24);
+            assert!(matches!(server.poll(2000), Err(coaptic::app::Error::Io(_))));
+            drain(&mut server, &peer, first, 10, 13);
+            assert_eq!(server.next_timeout(), Some(2100));
+            server.poll(2100).unwrap();
+            drain(&mut server, &peer, second, 10, 20);
+            // The original token selects the partially issued window
+            // unambiguously. Resume at the first uncommitted block.
+            // Encoding Continue replaces the peer's latest request for
+            // this token. The resumed response must still use the first.
+            #[cfg(feature = "oscore")]
+            if let Some(context) = &peer.context {
+                peer.stream = Some((first, context.lookup(first).unwrap()));
+            }
+            get(&mut server, &mut peer, 3, 2200, first, 10);
+            #[cfg(feature = "oscore")]
+            if let Some(context) = &peer.context {
+                assert_ne!(peer.stream.unwrap().1, context.lookup(first).unwrap());
+            }
+            drain(&mut server, &peer, first, 13, 20);
+            server.poll(4100).unwrap();
+            drain(&mut server, &peer, second, 20, 22);
+            assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 1);
+            server.poll(4200).unwrap();
+            drain(&mut server, &peer, first, 20, 22);
+            assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 0);
+            assert_eq!(server.next_timeout(), None);
+            assert_eq!(calls, 2);
+        });
+    }
+}
+
+#[test]
+fn non_q2_timer_keeps_original_binding_and_interval() {
+    check_non_q2_stream(true, false);
+}
+
+#[test]
+fn deferred_non_q2_timer_keeps_original_binding_and_interval() {
+    check_non_q2_stream(true, true);
+}
+
+#[test]
+fn deferred_q2_loss_at_either_boundary_and_interrupted_send_resume() {
+    for ty in [Type::Confirmable, Type::NonConfirmable] {
+        for (first, second, interrupt) in [
+            (true, true, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let mut server = fixed_for(16000);
+            let mut peer = Peer::new(&mut server, false);
+            let send = |server: &mut Server, peer: &mut Peer, num, at| {
+                let q = BlockValue::new(num, true, 5).unwrap().encode();
+                let options = [Opt::uri_path("large"), Opt::q_block2(&q)];
+                let mid = 110 + num as u16;
+                let req = Message::new(ty, Code::GET, MessageId::new(mid))
+                    .with_token(Token::new(b"orig").unwrap())
+                    .with_options(&options);
+                server.transport_mut().incoming = Some(peer.encode(&req));
+                let mut handle = None;
+                server
+                    .poll_with(at, |_, candidate| {
+                        assert_eq!(num, 0, "Continue redispatched");
+                        handle = candidate;
+                        Response::deferred()
+                    })
+                    .unwrap();
+                if ty == Type::Confirmable {
+                    ack(server, mid);
+                }
+                if num == 0 {
+                    server
+                        .complete(
+                            handle.unwrap(),
+                            Response::content(&BODY)
+                                .etag(b"snapshot")
+                                .content_format(ContentFormat::OCTET_STREAM),
+                            1,
+                        )
+                        .unwrap();
+                }
+            };
+            without_allocating(|| {
+                send(&mut server, &mut peer, 0, 0);
+                packets(&mut server, &peer, 0, 10, 5);
+                let mut at = if first { 101 } else { 2001 };
+                if first {
+                    send(&mut server, &mut peer, 10, at);
+                } else if interrupt {
+                    server.transport_mut().fail_at = Some(server.transport().sends + 4);
+                    assert!(matches!(server.poll(at), Err(coaptic::app::Error::Io(_))));
+                    packets(&mut server, &peer, 10, 13, 5);
+                    server.transport_mut().fail_at = None;
+                    at += 2000;
+                    assert_eq!(server.next_timeout(), Some(at));
+                    server.poll(at).unwrap();
+                } else {
+                    server.poll(at).unwrap();
+                }
+                packets(&mut server, &peer, if interrupt { 13 } else { 10 }, 20, 5);
+                assert_eq!(server.next_timeout(), Some(at + 2000));
+                if second {
+                    send(&mut server, &mut peer, 20, at + 100);
+                } else {
+                    server.poll(at + 1999).unwrap();
+                    assert_eq!(server.transport().len, 0);
+                    server.poll(at + 2000).unwrap();
+                }
+                packets(&mut server, &peer, 20, 22, 5);
+                assert_eq!(server.next_timeout(), Some(16000));
+                server.poll(16000).unwrap();
+                assert_eq!(server.transport().len, 0);
+                assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 0);
+            });
+        }
+    }
+}
+
+#[test]
+fn immediate_con_q2_fresh_continue_keeps_one_get_and_one_stream() {
+    check_con_fresh_continue(false);
+}
+
+#[test]
+fn deferred_con_q2_fresh_continue_keeps_one_get_and_one_stream() {
+    check_con_fresh_continue(true);
+}
+
+fn check_con_fresh_continue(deferred: bool) {
+    for protected in [false, true] {
+        if protected && !cfg!(feature = "oscore") {
+            continue;
+        }
+        for fresh in [1, 2, 3] {
+            let mut server = fixed_for(16000);
+            let mut peer = Peer::new(&mut server, protected);
+            let owner = Token::new(b"orig").unwrap();
+            without_allocating(|| {
+                for (num, mask, at, end) in [(0, 0, 0, 10), (10, 1, 101, 20), (20, 2, 201, 22)] {
+                    let q = BlockValue::new(num, true, 5).unwrap().encode();
+                    let options = [Opt::uri_path("large"), Opt::q_block2(&q)];
+                    let token = if mask & fresh == 0 {
+                        owner
+                    } else {
+                        Token::new(&[num as u8]).unwrap()
+                    };
+                    let mid = 110 + num as u16;
+                    let req = Message::new(Type::Confirmable, Code::GET, MessageId::new(mid))
+                        .with_token(token)
+                        .with_options(&options);
+                    server.transport_mut().incoming = Some(peer.encode(&req));
+                    #[cfg(feature = "oscore")]
+                    if num == 0 {
+                        peer.stream = peer.stream_binding(owner);
+                    }
+                    let reply = || {
+                        Response::content(&BODY)
+                            .etag(b"snapshot")
+                            .content_format(ContentFormat::OCTET_STREAM)
+                    };
+                    let mut handle = None;
+                    server
+                        .poll_with(at, |_, candidate| {
+                            assert_eq!(
+                                num, 0,
+                                "Continue redispatched, deferred={deferred}, fresh={fresh}"
+                            );
+                            if deferred {
+                                handle = Some(candidate.unwrap());
+                                Response::deferred()
+                            } else {
+                                reply()
+                            }
+                        })
+                        .unwrap();
+                    ack(&mut server, mid);
+                    if let Some(handle) = handle {
+                        server.complete(handle, reply(), 1).unwrap();
+                    }
+                    for n in num..end {
+                        let frame =
+                            peer.open(server.transport_mut().take().expect("missing stream block"));
+                        let reply = decode(&frame.bytes[..frame.len]).unwrap();
+                        assert_eq!(reply.ty(), Type::NonConfirmable);
+                        assert_eq!(reply.token(), owner);
+                        assert_eq!(reply.q_block2().next().unwrap().unwrap().num(), n);
+                        assert_eq!(reply.etag().next(), Some(b"snapshot".as_slice()));
+                        assert_eq!(reply.size2(), Some(Ok(BODY.len() as u32)));
+                        let start = n as usize * 512;
+                        assert_eq!(reply.payload(), &BODY[start..start + 512]);
+                    }
+                    assert_eq!(server.transport().len, 0);
+                }
+                for tick in [3202, 6404, 16000] {
+                    server.poll(tick).unwrap();
+                    assert_eq!(server.transport().len, 0);
+                }
+                assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 0);
+            });
+        }
+    }
+}
+
+#[test]
+fn deferred_q2_rejected_continue_con_out_of_range() {
+    check_rejected_continue(Type::Confirmable, false);
+}
+
+#[test]
+fn deferred_q2_rejected_continue_non_out_of_range() {
+    check_rejected_continue(Type::NonConfirmable, false);
+}
+
+#[test]
+fn deferred_q2_rejected_continue_con_busy() {
+    check_rejected_continue(Type::Confirmable, true);
+}
+
+#[test]
+fn deferred_q2_rejected_continue_non_busy() {
+    check_rejected_continue(Type::NonConfirmable, true);
+}
+
+fn start_deferred_stream(server: &mut Server, peer: &mut Peer) -> Token {
+    let owner = Token::new(b"owner").unwrap();
+    server.transport_mut().incoming = Some(peer.request(1, 0, true, 5));
+    #[cfg(feature = "oscore")]
+    {
+        peer.stream = peer.stream_binding(owner);
+    }
+    let mut handle = None;
+    server
+        .poll_with(0, |_, candidate| {
+            handle = candidate;
+            Response::deferred()
+        })
+        .unwrap();
+    ack(server, 1);
+    server
+        .complete(
+            handle.unwrap(),
+            Response::content(&BODY)
+                .etag(b"snapshot")
+                .content_format(ContentFormat::OCTET_STREAM),
+            1,
+        )
+        .unwrap();
+    packets(server, peer, 0, 10, 5);
+    owner
+}
+
+#[test]
+fn deferred_q2_crossing_continue_resumes_at_the_first_unsent_block() {
+    check_crossing_request(10, true, 5);
+}
+
+#[test]
+fn deferred_q2_crossing_continue_tracks_the_offset_after_downsize() {
+    check_crossing_request(20, true, 4);
+}
+
+#[test]
+fn deferred_q2_crossing_repair_keeps_its_own_token_and_the_stream_cursor() {
+    check_crossing_request(10, false, 5);
+}
+
+fn check_crossing_request(num: u32, more: bool, szx: u8) {
+    for ty in [Type::Confirmable, Type::NonConfirmable] {
+        for (protected, fresh) in [(false, true), (false, false), (true, true), (true, false)] {
+            if (protected && !cfg!(feature = "oscore")) || (!more && !fresh) {
+                continue;
+            }
+            let mut server = fixed_for(16000);
+            let mut peer = Peer::new(&mut server, protected);
+            without_allocating(|| {
+                let owner = start_deferred_stream(&mut server, &mut peer);
+                server.transport_mut().fail_at = Some(server.transport().sends + 4);
+                assert!(matches!(server.poll(2001), Err(coaptic::app::Error::Io(_))));
+                packets(&mut server, &peer, 10, 13, 5);
+                assert_eq!(server.next_timeout(), Some(4001));
+
+                // The request crossed the automatic send of blocks 10..12.
+                let q = BlockValue::new(num, more, szx).unwrap().encode();
+                let opts = [Opt::uri_path("snapshot"), Opt::q_block2(&q)];
+                let token = if fresh {
+                    Token::new(b"next").unwrap()
+                } else {
+                    owner
+                };
+                let request = Message::new(ty, Code::GET, MessageId::new(2))
+                    .with_token(token)
+                    .with_options(&opts);
+                server.transport_mut().incoming = Some(peer.encode(&request));
+                server
+                    .poll_with(2100, |_, _| panic!("follow-up redispatched"))
+                    .unwrap();
+                if ty == Type::Confirmable {
+                    ack(&mut server, 2);
+                }
+                for frame in &server.transport().output[..server.transport().len] {
+                    let expected = if more { owner } else { token };
+                    assert_eq!(decode(&frame.bytes[..frame.len]).unwrap().token(), expected);
+                }
+                match (more, szx) {
+                    (false, _) => packets(&mut server, &peer, 10, 11, 5),
+                    (true, 5) => packets(&mut server, &peer, 13, 20, 5),
+                    _ => packets(&mut server, &peer, 26, 30, 4),
+                }
+                assert_eq!(server.next_timeout(), Some(4100));
+                server.poll(4099).unwrap();
+                assert_eq!(server.transport().len, 0);
+                server.poll(4100).unwrap();
+                if szx == 4 {
+                    packets(&mut server, &peer, 30, 40, 4);
+                    server.poll(6100).unwrap();
+                    packets(&mut server, &peer, 40, 44, 4);
+                } else {
+                    if !more {
+                        packets(&mut server, &peer, 13, 20, 5);
+                        server.poll(6100).unwrap();
+                    }
+                    packets(&mut server, &peer, 20, 22, 5);
+                }
+                assert_eq!(server.next_timeout(), Some(16000));
+                server.poll(16000).unwrap();
+                assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 0);
+            });
+        }
+    }
+}
+
+fn check_rejected_continue(ty: Type, busy: bool) {
+    for protected in [false, true] {
+        if protected && !cfg!(feature = "oscore") {
+            continue;
+        }
+        let mut server = fixed_for(16000);
+        let mut peer = Peer::new(&mut server, protected);
+        let fresh = Token::new(b"next").unwrap();
+        let repair = Token::new(b"repair").unwrap();
+        without_allocating(|| {
+            let owner = start_deferred_stream(&mut server, &mut peer);
+            if busy {
+                let blocks = [1, 11].map(|num| BlockValue::new(num, false, 5).unwrap().encode());
+                let opts = [
+                    Opt::uri_path("snapshot"),
+                    Opt::q_block2(&blocks[0]),
+                    Opt::q_block2(&blocks[1]),
+                ];
+                let request = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(2))
+                    .with_token(repair)
+                    .with_options(&opts);
+                server.transport_mut().incoming = Some(peer.encode(&request));
+                server
+                    .poll_with(10, |_, _| panic!("repair redispatched"))
+                    .unwrap();
+                packets(&mut server, &peer, 1, 2, 5);
+            }
+            let due = server.next_timeout().unwrap();
+            let q = BlockValue::new(if busy { 10 } else { 30 }, true, 5)
+                .unwrap()
+                .encode();
+            let opts = [Opt::uri_path("snapshot"), Opt::q_block2(&q)];
+            if busy && ty == Type::NonConfirmable && !protected {
+                // A refusal on either active token could end its own transfer.
+                for (mid, token) in [(4, owner), (5, repair)] {
+                    let repeat = Message::new(ty, Code::GET, MessageId::new(mid))
+                        .with_token(token)
+                        .with_options(&opts);
+                    server.transport_mut().incoming = Some(peer.encode(&repeat));
+                    server
+                        .poll_with(50 + u64::from(mid), |_, _| panic!("repeat redispatched"))
+                        .unwrap();
+                    assert!(server.transport_mut().take().is_none());
+                    assert_eq!(server.next_timeout(), Some(due));
+                }
+            }
+            let request = Message::new(ty, Code::GET, MessageId::new(3))
+                .with_token(fresh)
+                .with_options(&opts);
+            server.transport_mut().incoming = Some(peer.encode(&request));
+            server
+                .poll_with(100, |_, _| panic!("Continue redispatched"))
+                .unwrap();
+            let frame = peer.open(server.transport_mut().take().expect("missing refusal"));
+            let reply = decode(&frame.bytes[..frame.len]).unwrap();
+            if ty == Type::Confirmable {
+                assert_eq!(reply.ty(), Type::Acknowledgement);
+                assert_eq!(reply.message_id(), MessageId::new(3));
+            } else {
+                assert_eq!(reply.ty(), Type::NonConfirmable);
+            }
+            assert_eq!(reply.token(), fresh);
+            assert_eq!(
+                reply.code(),
+                if busy {
+                    Code::SERVICE_UNAVAILABLE
+                } else {
+                    Code::BAD_REQUEST
+                }
+            );
+            assert!(reply.q_block2().next().is_none());
+            assert!(server.transport_mut().take().is_none());
+            assert_eq!(server.next_timeout(), Some(due));
+            if busy {
+                server.poll(due).unwrap();
+                let f = &server.transport().output[0];
+                assert_eq!(decode(&f.bytes[..f.len]).unwrap().token(), repair);
+                packets(&mut server, &peer, 11, 12, 5);
+            }
+            // Neither refusal consumes the stream or changes its next range.
+            let next = server.next_timeout().unwrap();
+            server.poll(next).unwrap();
+            for frame in &server.transport().output[..server.transport().len] {
+                assert_eq!(decode(&frame.bytes[..frame.len]).unwrap().token(), owner);
+            }
+            packets(&mut server, &peer, 10, 20, 5);
+            server.poll(16000).unwrap();
+            assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 0);
+        });
+    }
+}
+
+#[test]
+fn deferred_con_q2_continues_after_empty_ack_without_another_get() {
+    con_q2_without_continue(true);
+}
+
+#[test]
+fn immediate_con_q2_continues_after_empty_ack_without_another_get() {
+    con_q2_without_continue(false);
+}
+
+fn con_q2_without_continue(deferred: bool) {
+    for protected in [false, true] {
+        if protected && !cfg!(feature = "oscore") {
+            continue;
+        }
+        for late in [false, true] {
+            let mut server = fixed_for(16000);
+            let mut peer = Peer::new(&mut server, protected);
+            let q = BlockValue::new(0, true, 5).unwrap().encode();
+            let options = [Opt::uri_path("large"), Opt::q_block2(&q)];
+            let request = Message::new(Type::Confirmable, Code::GET, MessageId::new(110))
+                .with_token(Token::new(b"orig").unwrap())
+                .with_options(&options);
+            without_allocating(|| {
+                server.transport_mut().incoming = Some(peer.encode(&request));
+                let mut handle = None;
+                let reply = || {
+                    Response::content(&BODY)
+                        .etag(b"snapshot")
+                        .content_format(ContentFormat::OCTET_STREAM)
+                };
+                server
+                    .poll_with(0, |_, candidate| {
+                        if deferred {
+                            handle = Some(candidate.unwrap());
+                            Response::deferred()
+                        } else {
+                            reply()
+                        }
+                    })
+                    .unwrap();
+                ack(&mut server, 110);
+                if let Some(handle) = handle {
+                    server.complete(handle, reply(), 1).unwrap();
+                }
+                packets(&mut server, &peer, 0, 10, 5);
+                let due = if deferred { 2001 } else { 2000 };
+                server.poll(due - 1).unwrap();
+                assert_eq!(server.transport().len, 0);
+                let at = if late { 8000 } else { due };
+                server.poll(at).unwrap();
+                packets(&mut server, &peer, 10, 20, 5);
+                for tick in [at, at + 1, at + 1999] {
+                    server.poll(tick).unwrap();
+                    assert_eq!(server.transport().len, 0);
+                }
+                server.poll(at + 2000).unwrap();
+                packets(&mut server, &peer, 20, 22, 5);
+                if deferred {
+                    assert_eq!(server.next_timeout(), Some(16000));
+                    assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 1);
+                } else {
+                    assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 0);
+                }
+                server.poll(16000).unwrap();
+                assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 0);
+                assert_eq!(server.transport().len, 0);
+            });
+        }
+    }
+}
+
+fn check_non_q2_stream(withhold_continue: bool, deferred: bool) {
+    thread_local! {
+        static JITTER: Cell<u32> = const { Cell::new(0) };
+    }
+    fn sample(bytes: &mut [u8]) -> bool {
+        bytes.fill(0);
+        if bytes.len() == 4 {
+            bytes.copy_from_slice(&JITTER.with(Cell::get).to_be_bytes());
+        }
+        true
+    }
+    for protected in [false, true] {
+        if protected && !cfg!(feature = "oscore") {
+            continue;
+        }
+        for borrowed in [false, true] {
+            JITTER.with(|value| value.set(437));
+            let mut server = App::with_resources(
+                Resources::<Buffers>::new()
+                    .routes::<1>()
+                    .block_wise::<true>()
+                    .deferred::<2>(),
+            )
+            .allow_unprotected()
+            .randomness(sample)
+            .deferred_lifetime(13000)
+            .bind(Io::default())
+            .unwrap();
+            let mut peer = Peer::new(&mut server, protected);
+            let owner = Token::new(b"owner").unwrap();
+            let repair = Token::new(b"repair").unwrap();
+            let mut calls = 0;
+            without_allocating(|| {
+                let mut send = |server: &mut Server,
+                                peer: &mut Peer,
+                                mid,
+                                at,
+                                token,
+                                values: &[(u32, bool)]| {
+                    let blocks: [_; 6] = core::array::from_fn(|i| {
+                        let (n, more) = values.get(i).copied().unwrap_or_default();
+                        BlockValue::new(n, more, 5).unwrap().encode()
+                    });
+                    let mut opts = coaptic::message::OptionsBuilder::<7>::new();
+                    opts.push(Opt::uri_path("object")).unwrap();
+                    for block in &blocks[..values.len()] {
+                        opts.push(Opt::q_block2(block)).unwrap();
+                    }
+                    let req = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(mid))
+                        .with_token(token)
+                        .with_options(opts.as_slice());
+                    server.transport_mut().incoming = Some(peer.encode(&req));
+                    let reply = || {
+                        let response = if borrowed {
+                            Response::new(Code::CONTENT).payload_borrowed(&BODY)
+                        } else {
+                            Response::content(&BODY)
+                        };
+                        response
+                            .etag(b"v1")
+                            .location_query("item=2")
+                            .echo(coaptic::message::Echo::new(b"challenge").unwrap())
+                    };
+                    let mut handle = None;
+                    server
+                        .poll_with(at, |_, candidate| {
+                            calls += 1;
+                            if deferred {
+                                handle = Some(candidate.unwrap());
+                                Response::deferred()
+                            } else {
+                                reply()
+                            }
+                        })
+                        .unwrap();
+                    if let Some(handle) = handle {
+                        server.complete(handle, reply(), at).unwrap();
+                    }
+                };
+                let take = |server: &mut Server, peer: &Peer, token, numbers: &[u32]| {
+                    for &n in numbers {
+                        let frame = peer.open(server.transport_mut().take().unwrap());
+                        let msg = decode(&frame.bytes[..frame.len]).unwrap();
+                        assert_eq!(msg.token(), token);
+                        assert_eq!(msg.code(), Code::CONTENT, "NUM {n}, protected {protected}");
+                        assert_eq!(msg.location_query().next(), Some(Ok("item=2")));
+                        assert_eq!(msg.echo(), Some(b"challenge".as_slice()));
+                        assert_eq!(msg.etag().next(), Some(b"v1".as_slice()));
+                        assert!(msg.observe().is_none());
+                        assert_eq!(msg.q_block2().next().unwrap().unwrap().num(), n);
+                        let offset = n as usize * 512;
+                        assert_eq!(msg.payload(), &BODY[offset..offset + 512]);
+                    }
+                    assert_eq!(server.transport().len, 0);
+                };
+                send(&mut server, &mut peer, 1, 0, owner, &[(0, true)]);
+                take(&mut server, &peer, owner, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+                assert_eq!(server.next_timeout(), Some(2437));
+                if withhold_continue {
+                    JITTER.with(|value| value.set(919));
+                    server.poll(2436).unwrap();
+                    assert_eq!(server.transport().len, 0);
+                    server.poll(2440).unwrap();
+                    take(
+                        &mut server,
+                        &peer,
+                        owner,
+                        &[10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
+                    );
+                    assert_eq!(server.next_timeout(), Some(4877));
+                    server.poll(4876).unwrap();
+                    assert_eq!(server.transport().len, 0);
+                    server.poll(4877).unwrap();
+                    take(&mut server, &peer, owner, &[20, 21]);
+                    if deferred {
+                        assert_eq!(server.next_timeout(), Some(13000));
+                        assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 1);
+                        server.poll(13000).unwrap();
+                    }
+                    assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 0);
+                    assert_eq!(server.next_timeout(), None);
+                    assert_eq!(calls, 1);
+                    return;
+                }
+                send(
+                    &mut server,
+                    &mut peer,
+                    2,
+                    10,
+                    Token::new(b"next").unwrap(),
+                    &[(10, true)],
+                );
+                take(
+                    &mut server,
+                    &peer,
+                    owner,
+                    &[10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
+                );
+                send(
+                    &mut server,
+                    &mut peer,
+                    3,
+                    4010,
+                    repair,
+                    &[
+                        (8, true),
+                        (9, false),
+                        (10, false),
+                        (16, false),
+                        (20, false),
+                        (21, true),
+                    ],
+                );
+                take(&mut server, &peer, repair, &[8, 9]);
+                assert_eq!(server.next_timeout(), Some(6447));
+                // Other exchanges and later sends draw different jitter. RFC
+                // 9177 §7.2 keeps the first interval for this entire body.
+                JITTER.with(|value| value.set(919));
+                let busy = Token::new(b"busy").unwrap();
+                send(
+                    &mut server,
+                    &mut peer,
+                    4,
+                    5000,
+                    busy,
+                    &[(2, false), (11, false)],
+                );
+                let frame = peer.open(server.transport_mut().take().unwrap());
+                let refusal = decode(&frame.bytes[..frame.len]).unwrap();
+                assert_eq!(refusal.code(), Code::SERVICE_UNAVAILABLE);
+                assert_eq!(refusal.token(), busy);
+                #[cfg(feature = "oscore")]
+                if let Some(context) = peer.context.as_mut() {
+                    assert!(context.take(busy).is_some());
+                }
+                assert_eq!(server.next_timeout(), Some(6447));
+                server.poll(6446).unwrap();
+                assert_eq!(server.transport().len, 0);
+                server.poll(6449).unwrap();
+                take(&mut server, &peer, repair, &[10, 16]);
+                assert_eq!(server.next_timeout(), Some(8886));
+                server.poll(8885).unwrap();
+                assert_eq!(server.transport().len, 0);
+                server.poll(8886).unwrap();
+                take(&mut server, &peer, repair, &[20, 21]);
+                send(
+                    &mut server,
+                    &mut peer,
+                    5,
+                    12012,
+                    Token::new(b"end").unwrap(),
+                    &[(20, true)],
+                );
+                take(&mut server, &peer, owner, &[20, 21]);
+                assert_eq!(calls, 1);
+                if deferred {
+                    assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 1);
+                    server.poll(13000).unwrap();
+                }
+                assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 0);
+            });
+        }
+    }
+}
+
+#[test]
 fn deferred_qblock2_single_selection_preserves_full_snapshot() {
     campaign(fixed(), false);
 }
@@ -1357,6 +2245,10 @@ fn partial_send(initial_repeated: bool) {
                 )
                 .unwrap();
             packets(&mut server, &peer, 0, 10, 6);
+            #[cfg(feature = "oscore")]
+            if !initial_repeated {
+                peer.stream = peer.stream_binding(Token::new(b"owner").unwrap());
+            }
             server.transport_mut().incoming = Some(peer.request(2, 10, true, 6));
             server
                 .poll_with(4, |_, _| panic!("no repeated effect"))
@@ -1584,6 +2476,516 @@ fn deferred_qblock2_unsupported_admission_and_selection_refuse_then_recover() {
 }
 
 #[test]
+fn immediate_get_q2_repairs_first_block_on_a_fresh_token() {
+    first_block_repair(Code::GET, false);
+}
+
+#[test]
+fn deferred_get_q2_repairs_first_block_on_a_fresh_token() {
+    first_block_repair(Code::GET, true);
+}
+
+#[test]
+fn immediate_fetch_q2_repairs_first_block_on_a_fresh_token() {
+    first_block_repair(Code::FETCH, false);
+}
+
+#[test]
+fn deferred_fetch_q2_repairs_first_block_on_a_fresh_token() {
+    first_block_repair(Code::FETCH, true);
+}
+
+fn first_block_repair(method: Code, deferred: bool) {
+    for ty in [Type::NonConfirmable, Type::Confirmable] {
+        for protected in [false, true] {
+            if protected && !cfg!(feature = "oscore") {
+                continue;
+            }
+            let mut server = fixed_for(12000);
+            let mut peer = Peer::new(&mut server, protected);
+            let owner = Token::new(b"initial").unwrap();
+            let request = |peer: &mut Peer, mid, token, more, repeated| {
+                let q = BlockValue::new(0, more, 5).unwrap().encode();
+                let next = BlockValue::new(1, false, 5).unwrap().encode();
+                let format = ContentFormat::CBOR.encode();
+                let mut opts = coaptic::message::OptionsBuilder::<4>::new();
+                opts.push(Opt::uri_path("selected")).unwrap();
+                let body = if method == Code::FETCH {
+                    opts.push(Opt::content_format(&format)).unwrap();
+                    &b"query"[..]
+                } else {
+                    &[]
+                };
+                opts.push(Opt::q_block2(&q)).unwrap();
+                if repeated {
+                    opts.push(Opt::q_block2(&next)).unwrap();
+                }
+                peer.encode(
+                    &Message::new(ty, method, MessageId::new(mid))
+                        .with_token(token)
+                        .with_options(opts.as_slice())
+                        .with_payload(body),
+                )
+            };
+            without_allocating(|| {
+                server.transport_mut().incoming = Some(request(&mut peer, 1, owner, true, false));
+                let reply = || {
+                    Response::content(&BODY)
+                        .etag(b"snapshot")
+                        .content_format(ContentFormat::OCTET_STREAM)
+                };
+                let mut handle = None;
+                server
+                    .poll_with(0, |_, candidate| {
+                        if deferred {
+                            handle = Some(candidate.unwrap());
+                            Response::deferred()
+                        } else {
+                            reply()
+                        }
+                    })
+                    .unwrap();
+                if ty == Type::Confirmable {
+                    ack(&mut server, 1);
+                }
+                if let Some(handle) = handle {
+                    server.complete(handle, reply(), 1).unwrap();
+                }
+                packets(&mut server, &peer, 0, 10, 5);
+                for (mid, at, repeated) in [(2u16, 50, false), (3, 250, true)] {
+                    let repair = Token::new(&mid.to_be_bytes()).unwrap();
+                    server.transport_mut().incoming =
+                        Some(request(&mut peer, mid, repair, false, repeated));
+                    server
+                        .poll_with(at, |_, _| panic!("first-block repair redispatched"))
+                        .unwrap();
+                    if ty == Type::Confirmable {
+                        ack(&mut server, mid);
+                    }
+                    for f in &server.transport().output[..server.transport().len] {
+                        assert_eq!(decode(&f.bytes[..f.len]).unwrap().token(), repair);
+                    }
+                    packets(&mut server, &peer, 0, if repeated { 2 } else { 1 }, 5);
+                    assert_eq!(server.next_timeout(), Some(at + 2000));
+                }
+                // NUM=0 with M set still begins an independent whole read.
+                let fresh = Token::new(b"new").unwrap();
+                server.transport_mut().incoming = Some(request(&mut peer, 4, fresh, true, false));
+                server
+                    .poll_with(500, |_, _| Response::content(b"new"))
+                    .unwrap();
+                let f = peer.open(server.transport_mut().take().unwrap());
+                let message = decode(&f.bytes[..f.len]).unwrap();
+                assert_eq!(message.token(), fresh);
+                assert_eq!(message.payload(), b"new");
+                assert_eq!(server.next_timeout(), Some(2250));
+                server.poll(2249).unwrap();
+                assert_eq!(server.transport().len, 0);
+                server.poll(2250).unwrap();
+                for f in &server.transport().output[..server.transport().len] {
+                    assert_eq!(decode(&f.bytes[..f.len]).unwrap().token(), owner);
+                }
+                packets(&mut server, &peer, 10, 20, 5);
+                server.poll(4250).unwrap();
+                packets(&mut server, &peer, 20, 22, 5);
+                server.poll(12000).unwrap();
+                assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 0);
+            });
+        }
+    }
+}
+
+#[test]
+fn immediate_fetch_q2_out_of_range_repair_preserves_stream() {
+    check_rejected_repair(false, None, Some(b"filter"));
+    check_rejected_repair(false, None, None);
+}
+
+#[test]
+fn deferred_fetch_q2_out_of_range_repair_preserves_stream() {
+    check_rejected_repair(true, None, Some(b"filter"));
+    check_rejected_repair(true, None, None);
+}
+
+#[test]
+fn immediate_fetch_q2_out_of_range_repair_in_list_is_atomic() {
+    // Validate both the single-set path and a paced list spanning sets.
+    check_rejected_repair(false, Some(20), None);
+    check_rejected_repair(false, Some(3), None);
+}
+
+fn check_rejected_repair(deferred: bool, prefix: Option<u32>, validator: Option<&[u8]>) {
+    check_past_end(
+        Code::FETCH,
+        deferred,
+        prefix,
+        validator,
+        BlockValue::new(22, false, 5).unwrap(),
+    );
+}
+
+#[test]
+fn immediate_get_q2_past_end_continue_preserves_stream() {
+    check_past_end(
+        Code::GET,
+        false,
+        None,
+        None,
+        BlockValue::new(30, true, 5).unwrap(),
+    );
+}
+
+#[test]
+fn immediate_fetch_q2_past_end_continue_preserves_stream() {
+    check_past_end(
+        Code::FETCH,
+        false,
+        None,
+        None,
+        BlockValue::new(30, true, 5).unwrap(),
+    );
+}
+
+#[test]
+fn deferred_fetch_q2_past_end_continue_preserves_stream() {
+    check_past_end(
+        Code::FETCH,
+        true,
+        None,
+        None,
+        BlockValue::new(30, true, 5).unwrap(),
+    );
+}
+
+fn check_past_end(
+    method: Code,
+    deferred: bool,
+    prefix: Option<u32>,
+    validator: Option<&[u8]>,
+    past_end: BlockValue,
+) {
+    for ty in [Type::Confirmable, Type::NonConfirmable] {
+        for protected in [false, true] {
+            if protected && !cfg!(feature = "oscore") {
+                continue;
+            }
+            let mut server: Server = App::with_resources(
+                Resources::<Buffers>::new()
+                    .routes::<1>()
+                    .block_wise::<true>()
+                    .deferred::<2>(),
+            )
+            .allow_unprotected()
+            .randomness(|bytes| {
+                bytes.fill(0);
+                if bytes.len() == 4 {
+                    bytes.copy_from_slice(&625u32.to_be_bytes());
+                }
+                true
+            })
+            .deferred_lifetime(12000)
+            .bind(Io::default())
+            .unwrap();
+            let mut peer = Peer::new(&mut server, protected);
+            let owner = Token::new(b"original").unwrap();
+            let repair = Token::new(b"gap").unwrap();
+            let request = |peer: &mut Peer, mid, token, initial| {
+                let format = ContentFormat::CBOR.encode();
+                let first = BlockValue::new(0, true, 5).unwrap().encode();
+                let valid = prefix.map(|num| BlockValue::new(num, false, 5).unwrap().encode());
+                let past = past_end.encode();
+                let mut options = coaptic::message::OptionsBuilder::<5>::new();
+                if let Some(value) = validator {
+                    options.push(Opt::etag(value)).unwrap();
+                }
+                options.push(Opt::uri_path("series")).unwrap();
+                let payload = if method == Code::FETCH {
+                    options.push(Opt::content_format(&format)).unwrap();
+                    &b"selection"[..]
+                } else {
+                    &[]
+                };
+                if initial {
+                    options.push(Opt::q_block2(&first)).unwrap();
+                } else {
+                    if let Some(value) = valid.as_ref() {
+                        options.push(Opt::q_block2(value)).unwrap();
+                    }
+                    options.push(Opt::q_block2(&past)).unwrap();
+                }
+                peer.encode(
+                    &Message::new(ty, method, MessageId::new(mid))
+                        .with_token(token)
+                        .with_options(options.as_slice())
+                        .with_payload(payload),
+                )
+            };
+            without_allocating(|| {
+                server.transport_mut().incoming = Some(request(&mut peer, 1, owner, true));
+                let mut handle = None;
+                let reply = || {
+                    Response::content(&BODY)
+                        .etag(b"snapshot")
+                        .content_format(ContentFormat::OCTET_STREAM)
+                };
+                server
+                    .poll_with(10, |_, candidate| {
+                        if deferred {
+                            handle = Some(candidate.unwrap());
+                            Response::deferred()
+                        } else {
+                            reply()
+                        }
+                    })
+                    .unwrap();
+                if ty == Type::Confirmable {
+                    ack(&mut server, 1);
+                }
+                if let Some(handle) = handle {
+                    server.complete(handle, reply(), 10).unwrap();
+                }
+                packets(&mut server, &peer, 0, 10, 5);
+                for (mid, due, start, end) in [(2, 2635, 10, 20), (3, 5260, 20, 22)] {
+                    assert_eq!(server.next_timeout(), Some(due));
+                    server.transport_mut().incoming = Some(request(&mut peer, mid, repair, false));
+                    server
+                        .poll_with(due - 1, |_, _| panic!("invalid repair redispatched"))
+                        .unwrap();
+                    let frame = peer.open(server.transport_mut().take().unwrap());
+                    let refusal = decode(&frame.bytes[..frame.len]).unwrap();
+                    assert_eq!(refusal.code(), Code::BAD_REQUEST);
+                    assert_eq!(refusal.token(), repair);
+                    if ty == Type::Confirmable {
+                        assert_eq!(refusal.ty(), Type::Acknowledgement);
+                        assert_eq!(refusal.message_id(), MessageId::new(mid));
+                    } else {
+                        assert_eq!(refusal.ty(), Type::NonConfirmable);
+                    }
+                    assert!(refusal.q_block2().next().is_none());
+                    assert!(refusal.size2().is_none());
+                    assert_eq!(server.transport().len, 0);
+                    assert_eq!(server.next_timeout(), Some(due));
+                    server.poll(due).unwrap();
+                    for f in &server.transport().output[..server.transport().len] {
+                        assert_eq!(decode(&f.bytes[..f.len]).unwrap().token(), owner);
+                    }
+                    packets(&mut server, &peer, start, end, 5);
+                }
+                assert_eq!(
+                    server.storage_usage().tx_body.unwrap().occupied,
+                    usize::from(deferred)
+                );
+                server.poll(12010).unwrap();
+                assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 0);
+            });
+        }
+    }
+}
+
+#[test]
+fn immediate_fetch_q2_advances_if_continue_is_lost() {
+    check_fetch_stream(false, false);
+}
+
+#[test]
+fn deferred_fetch_q2_advances_if_continue_is_lost() {
+    check_fetch_stream(true, false);
+}
+
+#[test]
+fn immediate_fetch_q2_fresh_continue_selects_the_query() {
+    check_fetch_stream(false, true);
+}
+
+#[test]
+fn deferred_fetch_q2_fresh_continue_selects_the_query() {
+    check_fetch_stream(true, true);
+}
+
+fn check_fetch_stream(deferred: bool, explicit: bool) {
+    for ty in [Type::NonConfirmable, Type::Confirmable] {
+        for protected in [false, true] {
+            if protected && !cfg!(feature = "oscore") {
+                continue;
+            }
+            let mut server = fixed_for(16000);
+            let mut peer = Peer::new(&mut server, protected);
+            let owner = Token::new(b"owner").unwrap();
+            let request = |peer: &mut Peer, mid, token, num, more, body: &[u8]| {
+                let q = BlockValue::new(num, more, 5).unwrap().encode();
+                let format = ContentFormat::CBOR.encode();
+                let opts = [
+                    Opt::etag(b"filter"),
+                    Opt::uri_path("series"),
+                    Opt::content_format(&format),
+                    Opt::q_block2(&q),
+                ];
+                peer.encode(
+                    &Message::new(ty, Code::FETCH, MessageId::new(mid))
+                        .with_token(token)
+                        .with_options(&opts)
+                        .with_payload(body),
+                )
+            };
+            without_allocating(|| {
+                let query = b"selection";
+                server.transport_mut().incoming =
+                    Some(request(&mut peer, 1, owner, 0, true, query));
+                #[cfg(feature = "oscore")]
+                {
+                    peer.stream = peer.stream_binding(owner);
+                }
+                let mut handle = None;
+                let reply = || {
+                    Response::content(&BODY)
+                        .etag(b"snapshot")
+                        .content_format(ContentFormat::OCTET_STREAM)
+                };
+                server
+                    .poll_with(0, |req, candidate| {
+                        assert_eq!(req.payload(), query);
+                        if deferred {
+                            handle = Some(candidate.unwrap());
+                            Response::deferred()
+                        } else {
+                            reply()
+                        }
+                    })
+                    .unwrap();
+                if ty == Type::Confirmable {
+                    ack(&mut server, 1);
+                }
+                if let Some(handle) = handle {
+                    server.complete(handle, reply(), 1).unwrap();
+                }
+                packets(&mut server, &peer, 0, 10, 5);
+                let due = if deferred { 2001 } else { 2000 };
+                let at = if explicit {
+                    // A different query of the same length cannot read this
+                    // snapshot, even when reusing the original token.
+                    server.transport_mut().incoming =
+                        Some(request(&mut peer, 3, owner, 10, true, b"selectioN"));
+                    server
+                        .poll_with(20, |_, _| panic!("wrong query redispatched"))
+                        .unwrap();
+                    #[cfg(feature = "oscore")]
+                    let stream = peer.stream.take();
+                    let frame = peer.open(server.transport_mut().take().unwrap());
+                    #[cfg(feature = "oscore")]
+                    {
+                        peer.stream = stream;
+                    }
+                    let error = decode(&frame.bytes[..frame.len]).unwrap();
+                    assert_eq!(error.code(), Code::BAD_REQUEST);
+                    assert_eq!(error.token(), owner);
+                    assert!(error.q_block2().next().is_none());
+                    assert_eq!(server.next_timeout(), Some(due));
+
+                    let repair = Token::new(b"repair").unwrap();
+                    server.transport_mut().incoming =
+                        Some(request(&mut peer, 4, repair, 3, false, query));
+                    server
+                        .poll_with(50, |_, _| panic!("FETCH repair redispatched"))
+                        .unwrap();
+                    if ty == Type::Confirmable {
+                        ack(&mut server, 4);
+                    }
+                    let f = &server.transport().output[0];
+                    assert_eq!(decode(&f.bytes[..f.len]).unwrap().token(), repair);
+                    packets(&mut server, &peer, 3, 4, 5);
+
+                    let next = Token::new(b"next").unwrap();
+                    server.transport_mut().incoming =
+                        Some(request(&mut peer, 2, next, 10, true, query));
+                    server
+                        .poll_with(100, |_, _| panic!("FETCH Continue redispatched"))
+                        .unwrap();
+                    if ty == Type::Confirmable {
+                        ack(&mut server, 2);
+                    }
+                    100
+                } else {
+                    assert_eq!(server.next_timeout(), Some(due));
+                    server.poll(due - 1).unwrap();
+                    assert_eq!(server.transport().len, 0);
+                    server.poll(due).unwrap();
+                    due
+                };
+                for f in &server.transport().output[..server.transport().len] {
+                    assert_eq!(decode(&f.bytes[..f.len]).unwrap().token(), owner);
+                }
+                packets(&mut server, &peer, 10, 20, 5);
+                server.poll(at + 1999).unwrap();
+                assert_eq!(server.transport().len, 0);
+                server.poll(at + 2000).unwrap();
+                packets(&mut server, &peer, 20, 22, 5);
+                assert_eq!(
+                    server.storage_usage().tx_body.unwrap().occupied,
+                    usize::from(deferred)
+                );
+                server.poll(16000).unwrap();
+                assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 0);
+            });
+        }
+    }
+}
+
+#[test]
+fn immediate_fetch_q2_spare_query_storage_refuses_then_recovers() {
+    let mut server = fixed_for(16000);
+    let mut peer = Peer::new(&mut server, false);
+    let q = BlockValue::new(0, true, 5).unwrap();
+    let reply = || {
+        Response::new(Code::CONTENT)
+            .payload_borrowed(&BODY)
+            .etag(b"snapshot")
+            .content_format(ContentFormat::OCTET_STREAM)
+    };
+    without_allocating(|| {
+        // The borrowed representation leaves 1,024 bytes of spare storage.
+        // A query larger than both bounds must fail before any partial set.
+        server.transport_mut().incoming =
+            Some(peer.custom(1, Code::FETCH, "series", &[q], false, None, &[1; 1100]));
+        server.poll_with(0, |_, _| reply()).unwrap();
+        let frame = server.transport_mut().take().unwrap();
+        let refused = decode(&frame.bytes[..frame.len]).unwrap();
+        assert_eq!(refused.code(), Code::SERVICE_UNAVAILABLE);
+        assert_eq!(refused.ty(), Type::Acknowledgement);
+        assert_eq!(refused.message_id(), MessageId::new(1));
+        assert!(refused.q_block2().next().is_none());
+        assert!(server.transport_mut().take().is_none());
+        assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 0);
+
+        let mut query = [2; 600];
+        server.transport_mut().incoming =
+            Some(peer.custom(2, Code::FETCH, "series", &[q], false, None, &query));
+        server.poll_with(10, |_, _| reply()).unwrap();
+        ack(&mut server, 2);
+        packets(&mut server, &peer, 0, 10, 5);
+        let next = BlockValue::new(10, true, 5).unwrap();
+        for mid in [3, 4] {
+            query[599] = if mid == 3 { 3 } else { 2 };
+            server.transport_mut().incoming =
+                Some(peer.custom(mid, Code::FETCH, "series", &[next], false, None, &query));
+            server
+                .poll_with(20 + u64::from(mid), |_, _| panic!("query redispatched"))
+                .unwrap();
+            if mid == 3 {
+                let f = server.transport_mut().take().unwrap();
+                assert_eq!(decode(&f.bytes[..f.len]).unwrap().code(), Code::BAD_REQUEST);
+                assert_eq!(server.next_timeout(), Some(2010));
+            } else {
+                ack(&mut server, mid);
+                packets(&mut server, &peer, 10, 20, 5);
+            }
+        }
+        server.poll(2024).unwrap();
+        packets(&mut server, &peer, 20, 22, 5);
+        assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 0);
+    });
+}
+
+#[test]
 fn deferred_qblock2_fetch_validator_and_payload_bind_snapshot() {
     fetch_selection(false, false);
 }
@@ -1597,7 +2999,7 @@ fn deferred_qblock2_initial_fetch_validator_and_payload_bind_snapshot() {
 }
 fn fetch_selection(repeated: bool, initial_repeated: bool) {
     for protected in [false, cfg!(feature = "oscore")] {
-        let mut server = fixed();
+        let mut server = fixed_for(6000);
         let mut peer = Peer::new(&mut server, protected);
         without_allocating(|| {
             let q = BlockValue::new(0, false, 6).unwrap();
@@ -1671,7 +3073,14 @@ fn fetch_selection(repeated: bool, initial_repeated: bool) {
                 .poll_with(5, |_, _| panic!("matching FETCH cannot redispatch"))
                 .unwrap();
             ack(&mut server, 5);
-            packets(&mut server, &peer, if repeated { 9 } else { 10 }, 11, 6);
+            let elapsed = if repeated {
+                packets(&mut server, &peer, 9, 10, 6);
+                wait_for_set(&mut server, 5);
+                2000
+            } else {
+                0
+            };
+            packets(&mut server, &peer, 10, 11, 6);
             for (mid, tags, q, expected) in [
                 (
                     6,
@@ -1685,7 +3094,7 @@ fn fetch_selection(repeated: bool, initial_repeated: bool) {
             ] {
                 server.transport_mut().incoming = Some(peer.invalid_fetch(mid, tags, q));
                 server
-                    .poll_with(u64::from(mid), |_, _| {
+                    .poll_with(elapsed + u64::from(mid), |_, _| {
                         panic!("invalid selection cannot redispatch")
                     })
                     .unwrap();
@@ -1701,10 +3110,16 @@ fn fetch_selection(repeated: bool, initial_repeated: bool) {
                 b"query",
             ));
             server
-                .poll_with(10, |_, _| panic!("recovered selection cannot redispatch"))
+                .poll_with(elapsed + 10, |_, _| {
+                    panic!("recovered selection cannot redispatch")
+                })
                 .unwrap();
             ack(&mut server, 10);
-            packets(&mut server, &peer, if repeated { 9 } else { 10 }, 11, 6);
+            if repeated {
+                packets(&mut server, &peer, 9, 10, 6);
+                wait_for_set(&mut server, elapsed + 10);
+            }
+            packets(&mut server, &peer, 10, 11, 6);
         });
     }
 }
@@ -1954,6 +3369,8 @@ fn deferred_qblock2_whole_body_datagram_size_miss_requires_identity() {
     let mut peer = Peer {
         #[cfg(feature = "oscore")]
         context: None,
+        #[cfg(feature = "oscore")]
+        stream: None,
     };
 
     without_allocating(|| {
@@ -2172,6 +3589,598 @@ fn deferred_qblock2_cancel_reclaims_attempted_snapshot_and_fresh_work() {
 }
 
 #[test]
+fn immediate_con_q2_fresh_repair_cannot_redispatch_or_displace_one_owner() {
+    use coaptic::storage::{BlockKey, BodyTag, profiles};
+    static DATA: [u8; 184] = [0xa5; 184];
+    enum Finish {
+        Send,
+        Fail,
+        Expire,
+    }
+    for method in [Code::GET, Code::FETCH] {
+        for preloaded in [false, true] {
+            for finish in [Finish::Send, Finish::Fail, Finish::Expire] {
+                let mut app = App::profile::<profiles::Constrained>()
+                    .block_wise::<true>()
+                    .allow_unprotected()
+                    .deterministic_for_tests()
+                    .bind(Io::default())
+                    .unwrap();
+                assert_eq!(app.engine_mut().capacities().tx_body_slots, Some(1));
+                let owner = Token::new(b"A").unwrap();
+                let fresh = Token::new(b"B").unwrap();
+                let key = BlockKey::new(owner, PEER).with_identity(BodyTag::new(b"v1").unwrap());
+                let original = preloaded.then(|| {
+                    let id = app.engine_mut().start_q_block2(key, &DATA, 0).unwrap();
+                    (id, app.engine_mut().tx_body_transfer(id).unwrap())
+                });
+                let a = BlockValue::new(8, false, 0).unwrap().encode();
+                let b = BlockValue::new(10, false, 0).unwrap().encode();
+                let format = ContentFormat::CBOR.encode();
+                let request = |mid, token, path: &str, payload: &[u8]| {
+                    let mut opts = coaptic::message::OptionsBuilder::<4>::new();
+                    opts.push(Opt::uri_path(path)).unwrap();
+                    if method == Code::FETCH {
+                        opts.push(Opt::content_format(&format)).unwrap();
+                    }
+                    if !matches!(mid, 6 | 7) {
+                        opts.push(Opt::q_block2(&a)).unwrap();
+                    }
+                    if mid == 1 {
+                        opts.push(Opt::q_block2(&b)).unwrap();
+                    }
+                    let msg = Message::new(
+                        if matches!(mid, 1 | 4 | 6) {
+                            Type::Confirmable
+                        } else {
+                            Type::NonConfirmable
+                        },
+                        method,
+                        MessageId::new(mid),
+                    )
+                    .with_token(token)
+                    .with_options(opts.as_slice())
+                    .with_payload(payload);
+                    let mut frame = Frame::default();
+                    frame.len = encode(&msg, &mut frame.bytes).unwrap();
+                    frame
+                };
+                let payload = if method == Code::FETCH {
+                    b"query".as_slice()
+                } else {
+                    &[]
+                };
+                without_allocating(|| {
+                    app.transport_mut().incoming = Some(request(1, owner, "value", payload));
+                    app.poll_with(0, |_, _| Response::content(&DATA).etag(b"v1"))
+                        .unwrap();
+                    let ack = app.transport_mut().take().unwrap();
+                    assert!(decode(&ack.bytes[..ack.len]).unwrap().is_empty_ack());
+                    let data = app.transport_mut().take().unwrap();
+                    assert_eq!(
+                        decode(&data.bytes[..data.len])
+                            .unwrap()
+                            .q_block2()
+                            .next()
+                            .unwrap()
+                            .unwrap()
+                            .num(),
+                        8
+                    );
+                    app.transport_mut().incoming = Some(request(2, fresh, "value", payload));
+                    app.poll_with(1, |_, _| panic!("busy repair redispatched"))
+                        .unwrap();
+                    let f = app.transport_mut().take().unwrap();
+                    let refused = decode(&f.bytes[..f.len]).unwrap();
+                    assert_eq!(refused.token(), fresh);
+                    assert_eq!(refused.code(), Code::SERVICE_UNAVAILABLE);
+                    assert_eq!(app.next_timeout(), Some(2000));
+                    let (path, other) = if method == Code::FETCH {
+                        ("value", b"other".as_slice())
+                    } else {
+                        ("other", payload)
+                    };
+                    app.transport_mut().incoming = Some(request(3, fresh, path, other));
+                    app.poll_with(2, |_, _| Response::bad_request()).unwrap();
+                    let f = app.transport_mut().take().unwrap();
+                    assert_eq!(decode(&f.bytes[..f.len]).unwrap().code(), Code::BAD_REQUEST);
+                    // Reusing the active token without a block selector
+                    // cannot restart the original window or run a handler.
+                    for mid in [6, 7] {
+                        app.transport_mut().incoming = Some(request(mid, owner, path, other));
+                        app.poll_with(3, |_, _| panic!("active token redispatched"))
+                            .unwrap();
+                        if mid == 6 {
+                            let f = app.transport_mut().take().unwrap();
+                            let refused = decode(&f.bytes[..f.len]).unwrap();
+                            assert_eq!(refused.ty(), Type::Acknowledgement);
+                            assert_eq!(refused.token(), owner);
+                            assert_eq!(refused.code(), Code::SERVICE_UNAVAILABLE);
+                        }
+                        assert_eq!(app.transport().len, 0);
+                        assert_eq!(app.next_timeout(), Some(2000));
+                    }
+                    match finish {
+                        Finish::Send => {
+                            // A different selection can dispatch, but a tagged
+                            // success needs the sole slot just as A is due.
+                            app.transport_mut().incoming = Some(request(4, fresh, path, other));
+                            app.poll_with(2000, |_, _| Response::content(&DATA).etag(b"v2"))
+                                .unwrap();
+                            let f = app.transport_mut().take().unwrap();
+                            let busy = decode(&f.bytes[..f.len]).unwrap();
+                            assert_eq!(busy.code(), Code::SERVICE_UNAVAILABLE);
+                            assert_eq!(busy.ty(), Type::Acknowledgement);
+                            assert_eq!(busy.message_id(), MessageId::new(4));
+                            assert_eq!(busy.token(), fresh);
+                            assert!(busy.q_block2().next().is_none());
+                            let f = app.transport_mut().take().unwrap();
+                            let tail = decode(&f.bytes[..f.len]).unwrap();
+                            assert_eq!(tail.token(), owner);
+                            assert_eq!(tail.q_block2().next().unwrap().unwrap().num(), 10);
+                            if !preloaded {
+                                app.transport_mut().incoming = Some(request(5, fresh, path, other));
+                                app.poll_with(2001, |_, _| Response::content(&DATA).etag(b"v2"))
+                                    .unwrap();
+                                let f = app.transport_mut().take().unwrap();
+                                let retry = decode(&f.bytes[..f.len]).unwrap();
+                                assert_eq!(retry.code(), Code::CONTENT);
+                                assert_eq!(retry.token(), fresh);
+                                assert_eq!(retry.q_block2().next().unwrap().unwrap().num(), 8);
+                            }
+                        }
+                        Finish::Fail => {
+                            app.transport_mut().fail_at = Some(app.transport().sends + 1);
+                            assert!(matches!(app.poll(2000), Err(coaptic::app::Error::Io(_))));
+                            app.poll(4000).unwrap();
+                        }
+                        Finish::Expire => app.poll(247000).unwrap(),
+                    }
+                    assert_eq!(app.transport().len, 0);
+                    if let Some((id, before)) = original {
+                        assert_eq!(app.engine_mut().tx_body_transfer(id), Some(before));
+                    } else {
+                        assert_eq!(app.storage_usage().tx_body.unwrap().occupied, 0);
+                    }
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn due_q2_set_survives_competing_classic_reads() {
+    use coaptic::storage::profiles;
+    static DATA: [u8; 1200] = [0x42; 1200];
+    for (classic, separate) in [(true, false), (false, false), (false, true)] {
+        let mut app = App::profile::<profiles::Constrained>()
+            .block_wise::<true>()
+            .allow_unprotected()
+            .deterministic_for_tests()
+            .bind(Io::default())
+            .unwrap();
+        let owner = Token::new(b"A").unwrap();
+        let other = Token::new(b"B").unwrap();
+        let a = BlockValue::new(8, false, 0).unwrap().encode();
+        let b = BlockValue::new(10, false, 0).unwrap().encode();
+        let frame = |mid, token, opts: &[Opt<'_>]| {
+            let mut f = Frame::default();
+            let msg = Message::new(Type::Confirmable, Code::GET, MessageId::new(mid))
+                .with_token(token)
+                .with_options(opts);
+            f.len = encode(&msg, &mut f.bytes).unwrap();
+            f
+        };
+        without_allocating(|| {
+            app.transport_mut().incoming = Some(frame(
+                1,
+                owner,
+                &[Opt::uri_path("q"), Opt::q_block2(&a), Opt::q_block2(&b)],
+            ));
+            app.poll_with(0, |_, _| Response::content(&DATA).etag(b"A"))
+                .unwrap();
+            assert_eq!(app.transport().len, 2);
+            app.transport_mut().take().unwrap();
+            app.transport_mut().take().unwrap();
+            let block = BlockValue::new(0, false, 0).unwrap().encode();
+            let opts = [Opt::uri_path("classic"), Opt::block2(&block)];
+            app.transport_mut().incoming =
+                Some(frame(2, other, &opts[..if classic { 2 } else { 1 }]));
+            app.poll_with(2000, |_, _| {
+                let bytes = if classic {
+                    &DATA[..184]
+                } else {
+                    DATA.as_slice()
+                };
+                let reply = Response::content(bytes).etag(b"B");
+                if separate { reply.separate() } else { reply }
+            })
+            .unwrap();
+            if separate {
+                let f = app.transport_mut().take().unwrap();
+                assert!(decode(&f.bytes[..f.len]).unwrap().is_empty_ack());
+            }
+            let f = app.transport_mut().take().unwrap();
+            let reply = decode(&f.bytes[..f.len]).unwrap();
+            assert_eq!(reply.code(), Code::SERVICE_UNAVAILABLE);
+            assert_eq!(reply.token(), other);
+            assert_eq!(
+                reply.ty(),
+                if separate {
+                    Type::NonConfirmable
+                } else {
+                    Type::Acknowledgement
+                }
+            );
+            assert!(reply.block2().is_none());
+            let f = app.transport_mut().take().unwrap();
+            let tail = decode(&f.bytes[..f.len]).unwrap();
+            assert_eq!(tail.token(), owner);
+            assert_eq!(tail.q_block2().next().unwrap().unwrap().num(), 10);
+            assert_eq!(app.transport().len, 0);
+            assert_eq!(app.storage_usage().tx_body.unwrap().occupied, 0);
+        });
+    }
+}
+
+#[test]
+fn duplicate_non_fetch_does_not_interrupt_timed_q2_selection() {
+    let mut server = fixed();
+    let mut peer = Peer::new(&mut server, false);
+    let first = BlockValue::new(9, false, 6).unwrap().encode();
+    let last = BlockValue::new(10, false, 6).unwrap().encode();
+    let format = ContentFormat::CBOR.encode();
+    let options = [
+        Opt::uri_path("snapshot"),
+        Opt::content_format(&format),
+        Opt::q_block2(&first),
+        Opt::q_block2(&last),
+    ];
+    let request = peer.encode(
+        &Message::new(Type::NonConfirmable, Code::FETCH, MessageId::new(10))
+            .with_token(Token::new(b"owner").unwrap())
+            .with_options(&options)
+            .with_payload(b"query"),
+    );
+    without_allocating(|| {
+        server.transport_mut().incoming = Some(request);
+        server
+            .poll_with(0, |request, _| {
+                assert_eq!(request.payload(), b"query");
+                Response::content(&BODY)
+                    .etag(b"snapshot")
+                    .content_format(ContentFormat::OCTET_STREAM)
+            })
+            .unwrap();
+        packets(&mut server, &peer, 9, 10, 6);
+        server.transport_mut().incoming = Some(request);
+        server
+            .poll_with(900, |_, _| panic!("duplicate FETCH redispatched"))
+            .unwrap();
+        assert_eq!(
+            server.transport().len,
+            0,
+            "duplicate must not end the selection"
+        );
+        assert_eq!(server.next_timeout(), Some(2000));
+        server.poll(2000).unwrap();
+        packets(&mut server, &peer, 10, 11, 6);
+        assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 0);
+    });
+}
+
+#[test]
+fn immediate_con_q2_sets_keep_ack_and_reply_options_until_release() {
+    for protected in [false, true] {
+        if protected && !cfg!(feature = "oscore") {
+            continue;
+        }
+        for separate in [false, true] {
+            for fail in [false, true] {
+                let mut server = fixed();
+                let mut peer = Peer::new(&mut server, protected);
+                without_allocating(|| {
+                    let blocks = [
+                        BlockValue::new(9, false, 5).unwrap(),
+                        BlockValue::new(11, false, 5).unwrap(),
+                        BlockValue::new(20, false, 5).unwrap(),
+                    ];
+                    let request = peer.custom(1, Code::GET, "snapshot", &blocks, false, None, b"");
+                    server.transport_mut().incoming = Some(request);
+                    server
+                        .poll_with(5, |_, _| {
+                            let reply = Response::content(&BODY)
+                                .etag(b"snapshot")
+                                .location_path("part")
+                                .location_query("version=1")
+                                .echo(coaptic::message::Echo::new(b"challenge").unwrap());
+                            if separate { reply.separate() } else { reply }
+                        })
+                        .unwrap();
+                    ack(&mut server, 1);
+                    let take = |server: &mut Server, num: u32| {
+                        let frame = peer.open(server.transport_mut().take().unwrap());
+                        let reply = decode(&frame.bytes[..frame.len]).unwrap();
+                        assert_eq!(reply.ty(), Type::NonConfirmable);
+                        assert_eq!(reply.code(), Code::CONTENT);
+                        assert_eq!(reply.token().as_bytes(), b"owner");
+                        assert_eq!(reply.location_path().next(), Some(Ok("part")));
+                        assert_eq!(reply.location_query().next(), Some(Ok("version=1")));
+                        assert_eq!(reply.echo(), Some(b"challenge".as_slice()));
+                        assert_eq!(reply.etag().next(), Some(b"snapshot".as_slice()));
+                        assert_eq!(reply.size2(), Some(Ok(BODY.len() as u32)));
+                        assert_eq!(
+                            reply.q_block2().next(),
+                            Some(Ok(BlockValue::new(num, true, 5).unwrap()))
+                        );
+                        let offset = num as usize * 512;
+                        assert_eq!(reply.payload(), &BODY[offset..offset + 512]);
+                        assert_eq!(server.transport().len, 0);
+                        reply.message_id()
+                    };
+                    let first = take(&mut server, 9);
+                    server.transport_mut().incoming = Some(request);
+                    server
+                        .poll_with(9, |_, _| panic!("duplicate CON redispatched"))
+                        .unwrap();
+                    ack(&mut server, 1);
+                    assert_eq!(server.transport().len, 0);
+                    assert_eq!(server.next_timeout(), Some(2005));
+                    server.poll(2005).unwrap();
+                    let second = take(&mut server, 11);
+                    assert_ne!(first, second);
+                    assert_eq!(server.next_timeout(), Some(4005));
+                    assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 1);
+                    if fail {
+                        server.transport_mut().fail_at = Some(server.transport().sends + 1);
+                        assert!(matches!(server.poll(4005), Err(coaptic::app::Error::Io(_))));
+                        assert_eq!(server.transport().len, 0);
+                    } else {
+                        server.poll(4005).unwrap();
+                        let third = take(&mut server, 20);
+                        assert_ne!(second, third);
+                        assert_ne!(first, third);
+                    }
+                    assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 0);
+                    server.poll(6005).unwrap();
+                    assert_eq!(server.transport().len, 0);
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn deferred_q2_extended_repair_refuses_before_partial_delivery_then_recovers() {
+    use coaptic::message::{decode_with_token, extended};
+    type Wide = extended::Token<509>;
+    coaptic::memory_profile! { RepairBuffers {
+        token: Wide,
+        rx_datagram: (2, 640), tx_datagram: (2, 640),
+        rx_body: (1, 1024), tx_body: (1, 1024), dedup: 4, observe: 1,
+    } }
+    let mut server = App::with_resources(
+        Resources::<RepairBuffers>::new()
+            .routes::<1>()
+            .block_wise::<true>()
+            .deferred::<1>(),
+    )
+    .allow_unprotected()
+    .deterministic_for_tests()
+    .deferred_lifetime(5000)
+    .bind(Io::default())
+    .unwrap();
+    let request = |ty, mid, token: &[u8], options: &[Opt<'_>]| {
+        let mut frame = Frame::default();
+        frame.len = extended::Message {
+            ty,
+            code: Code::GET,
+            id: MessageId::new(mid),
+            token,
+            options,
+            payload: &[],
+        }
+        .encode(&mut frame.bytes)
+        .unwrap();
+        frame
+    };
+    let take = |io: &mut Io, token: &[u8], code, num: Option<u32>| {
+        let frame = io.take().unwrap();
+        let message = decode_with_token::<Wide>(&frame.bytes[..frame.len]).unwrap();
+        assert_eq!(message.token().as_bytes(), token);
+        assert_eq!(message.code(), code);
+        assert_eq!(message.q_block2().next().map(|q| q.unwrap().num()), num);
+        if let Some(n) = num {
+            assert_eq!(message.ty(), Type::NonConfirmable);
+            assert_eq!(message.payload(), &[n as u8; 16]);
+        }
+        message.ty()
+    };
+    let q = BlockValue::new(0, true, 0).unwrap().encode();
+    let a = BlockValue::new(9, false, 0).unwrap().encode();
+    let b = BlockValue::new(10, false, 0).unwrap().encode();
+    let options = [Opt::uri_path("value"), Opt::q_block2(&a), Opt::q_block2(&b)];
+    let bytes = [0x33; 509];
+    let exact = &bytes[..508];
+    let body: [u8; 176] = core::array::from_fn(|i| (i / 16) as u8);
+    without_allocating(|| {
+        let mut handle = None;
+        server.transport_mut().incoming = Some(request(
+            Type::NonConfirmable,
+            1,
+            b"owner",
+            &[Opt::uri_path("value"), Opt::q_block2(&q)],
+        ));
+        server
+            .poll_with(0, |_, candidate| {
+                handle = candidate;
+                Response::deferred()
+            })
+            .unwrap();
+        server
+            .complete(
+                handle.unwrap(),
+                Response::new(Code::CONTENT)
+                    .payload_borrowed(&body)
+                    .etag(b"v1"),
+                1,
+            )
+            .unwrap();
+        for n in 0..10 {
+            take(server.transport_mut(), b"owner", Code::CONTENT, Some(n));
+        }
+        server.transport_mut().incoming = Some(request(Type::NonConfirmable, 2, &bytes, &options));
+        server
+            .poll_with(2, |_, _| panic!("oversize token redispatched"))
+            .unwrap();
+        take(
+            server.transport_mut(),
+            &bytes,
+            Code::SERVICE_UNAVAILABLE,
+            None,
+        );
+        assert_eq!(server.transport().len, 0);
+        // Refusing the oversized selection cannot disarm the owner's next set.
+        assert_eq!(server.next_timeout(), Some(2001));
+        server.transport_mut().incoming = Some(request(Type::NonConfirmable, 3, exact, &options));
+        server
+            .poll_with(3, |_, _| panic!("repair redispatched"))
+            .unwrap();
+        take(server.transport_mut(), exact, Code::CONTENT, Some(9));
+        assert_eq!(server.transport().len, 0);
+        server.transport_mut().incoming = Some(request(Type::Confirmable, 4, b"busy", &options));
+        server
+            .poll_with(4, |_, _| panic!("busy exchange redispatched"))
+            .unwrap();
+        assert_eq!(
+            take(
+                server.transport_mut(),
+                b"busy",
+                Code::SERVICE_UNAVAILABLE,
+                None
+            ),
+            Type::Acknowledgement
+        );
+        assert_eq!(server.next_timeout(), Some(2003));
+        server.poll(2003).unwrap();
+        take(server.transport_mut(), exact, Code::CONTENT, Some(10));
+        assert_eq!(server.transport().len, 0);
+        assert_eq!(server.next_timeout(), Some(4003));
+        server.poll(4003).unwrap();
+        take(server.transport_mut(), b"owner", Code::CONTENT, Some(10));
+        assert_eq!(server.transport().len, 0);
+        assert_eq!(server.next_timeout(), Some(5000));
+        server.poll(5000).unwrap();
+        assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 0);
+    });
+}
+
+#[test]
+fn deferred_non_qblock2_repairs_wait_between_sets_after_downsize() {
+    for protected in [false, true] {
+        if protected && !cfg!(feature = "oscore") {
+            continue;
+        }
+        let mut server = App::with_resources(
+            Resources::<Buffers>::new()
+                .routes::<1>()
+                .block_wise::<true>()
+                .deferred::<2>(),
+        )
+        .allow_unprotected()
+        .deterministic_for_tests()
+        .deferred_lifetime(9000)
+        .bind(Io::default())
+        .unwrap();
+        let mut peer = Peer::new(&mut server, protected);
+        without_allocating(|| {
+            server.transport_mut().incoming = Some(peer.request(1, 0, false, 6));
+            let mut handle = None;
+            server
+                .poll_with(0, |_, candidate| {
+                    handle = candidate;
+                    Response::deferred()
+                })
+                .unwrap();
+            ack(&mut server, 1);
+            server
+                .complete(
+                    handle.unwrap(),
+                    Response::content(&BODY)
+                        .etag(b"snapshot")
+                        .content_format(ContentFormat::OCTET_STREAM),
+                    1,
+                )
+                .unwrap();
+            packets(&mut server, &peer, 0, 1, 6);
+            let values = [
+                BlockValue::new(8, true, 5).unwrap().encode(),
+                BlockValue::new(11, false, 5).unwrap().encode(),
+                BlockValue::new(20, false, 5).unwrap().encode(),
+                BlockValue::new(21, false, 5).unwrap().encode(),
+            ];
+            let options = [
+                Opt::uri_path("snapshot"),
+                Opt::q_block2(&values[0]),
+                Opt::q_block2(&values[1]),
+                Opt::q_block2(&values[2]),
+                Opt::q_block2(&values[3]),
+            ];
+            let request = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(2))
+                .with_token(Token::new(b"owner").unwrap())
+                .with_options(&options);
+            let repair = peer.encode(&request);
+            server.transport_mut().incoming = Some(repair);
+            server
+                .poll_with(10, |_, _| panic!("no handler re-entry"))
+                .unwrap();
+            assert_eq!(server.transport().len, 2, "later sets must wait");
+            packets(&mut server, &peer, 8, 10, 5);
+            assert_eq!(server.next_timeout(), Some(2010));
+            if !protected {
+                server.transport_mut().incoming = Some(repair);
+                server
+                    .poll_with(1500, |_, _| panic!("duplicate repair"))
+                    .unwrap();
+                assert_eq!(server.transport().len, 0);
+                assert_eq!(server.next_timeout(), Some(2010));
+            }
+            server.poll(2009).unwrap();
+            assert!(server.transport_mut().take().is_none());
+            server.poll(2013).unwrap();
+            packets(&mut server, &peer, 11, 12, 5);
+            assert_eq!(server.next_timeout(), Some(4013));
+            server.poll(4012).unwrap();
+            assert!(server.transport_mut().take().is_none());
+            server.poll(4013).unwrap();
+            packets(&mut server, &peer, 20, 22, 5);
+            // A failed timer send drops only the outstanding schedule. A
+            // fresh feedback message can still use the immutable representation.
+            for (mid, at) in [(3, 5000), (4, 7100)] {
+                let retry = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(mid))
+                    .with_token(Token::new(b"owner").unwrap())
+                    .with_options(&options);
+                server.transport_mut().incoming = Some(peer.encode(&retry));
+                server.poll_with(at, |_, _| panic!("no new GET")).unwrap();
+                packets(&mut server, &peer, 8, 10, 5);
+                if mid == 3 {
+                    server.transport_mut().fail_at = Some(server.transport().sends + 1);
+                    assert!(matches!(server.poll(7000), Err(coaptic::app::Error::Io(_))));
+                    server.transport_mut().fail_at = None;
+                    assert_eq!(server.next_timeout(), Some(9000));
+                }
+            }
+            assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 1);
+            assert_eq!(server.next_timeout(), Some(9000));
+            server.poll(9000).unwrap();
+            assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 0);
+            server.poll(9100).unwrap();
+            assert_eq!(server.transport().len, 0);
+        });
+    }
+}
+
+#[test]
 fn deferred_qblock2_non_identity_refusal_releases_rx_then_recovers() {
     non_identity_refusal(false);
 }
@@ -2253,9 +4262,22 @@ fn non_identity_refusal(repeated: bool) {
             server
                 .poll_with(18, |_, _| panic!("fresh NON followup cannot redispatch"))
                 .unwrap();
-            packets(&mut server, &peer, if repeated { 9 } else { 10 }, 11, 6);
+            if repeated {
+                packets(&mut server, &peer, 9, 10, 6);
+                let due = server.next_timeout().unwrap();
+                assert!((2018..=3018).contains(&due));
+                server.poll(due).unwrap();
+            }
+            packets(&mut server, &peer, 10, 11, 6);
         });
     }
+}
+
+fn wait_for_set<S: AppStorage<Token = Token>>(server: &mut Server<S>, sent: u64) {
+    assert_eq!(server.next_timeout(), Some(sent + 2000));
+    server.poll(sent + 1999).unwrap();
+    assert_eq!(server.transport().len, 0);
+    server.poll(sent + 2000).unwrap();
 }
 
 fn repeated_campaign<S: AppStorage<Token = coaptic::message::Token>>(
@@ -2283,41 +4305,51 @@ fn repeated_campaign<S: AppStorage<Token = coaptic::message::Token>>(
             )
             .unwrap();
         packets(&mut server, &peer, 0, 1, 6);
-        for (mid, first, last, szx, start, end) in [
-            (2, (1, true), (4, false), 6, 1, 10),
-            (3, (8, true), (10, false), 6, 8, 11),
-            (4, (18, true), (20, false), 5, 18, 21),
-        ] {
-            server.transport_mut().incoming = Some(peer.custom(
-                mid,
-                Code::GET,
-                "snapshot",
-                &[
-                    BlockValue::new(first.0, first.1, szx).unwrap(),
-                    BlockValue::new(last.0, last.1, szx).unwrap(),
-                ],
-                false,
-                None,
-                b"",
-            ));
-            server
-                .poll_with(u64::from(mid), |_, _| {
-                    panic!("recovery must not redispatch")
-                })
-                .unwrap();
-            ack(&mut server, mid);
-            packets(&mut server, &peer, start, end, szx);
-        }
+        repeated_windows(&mut server, &mut peer);
     });
+}
+
+fn repeated_windows<S: AppStorage<Token = Token>>(server: &mut Server<S>, peer: &mut Peer) {
+    let mut elapsed = 0;
+    for (mid, first, last, szx, start, end) in [
+        (2, (1, true), (4, false), 6, 1, 10),
+        (3, (8, true), (10, false), 6, 8, 11),
+        (4, (18, true), (20, false), 5, 18, 21),
+    ] {
+        server.transport_mut().incoming = Some(peer.custom(
+            mid,
+            Code::GET,
+            "snapshot",
+            &[
+                BlockValue::new(first.0, first.1, szx).unwrap(),
+                BlockValue::new(last.0, last.1, szx).unwrap(),
+            ],
+            false,
+            None,
+            b"",
+        ));
+        let now = elapsed + u64::from(mid);
+        server
+            .poll_with(now, |_, _| panic!("recovery must not redispatch"))
+            .unwrap();
+        ack(server, mid);
+        let boundary = (start / 10 + 1) * 10;
+        packets(server, peer, start, end.min(boundary), szx);
+        if end > boundary {
+            wait_for_set(server, now);
+            elapsed += 2000;
+            packets(server, peer, boundary, end, szx);
+        }
+    }
 }
 #[test]
 fn deferred_qblock2_repeated_fixed_overlap_and_downsize() {
-    repeated_campaign(fixed(), false);
+    repeated_campaign(fixed_for(6000), false);
 }
 #[cfg(feature = "oscore")]
 #[test]
 fn deferred_qblock2_repeated_protected_overlap_and_downsize() {
-    repeated_campaign(fixed(), true);
+    repeated_campaign(fixed_for(6000), true);
 }
 #[cfg(feature = "alloc")]
 #[test]
@@ -2345,7 +4377,7 @@ fn deferred_qblock2_repeated_allocated_exact_budget() {
 #[test]
 fn deferred_qblock2_repeated_preflight_refuses_whole_union_then_recovers() {
     for protected in [false, cfg!(feature = "oscore")] {
-        let mut server = fixed();
+        let mut server = fixed_for(3000);
         let mut peer = Peer::new(&mut server, protected);
         without_allocating(|| {
             server.transport_mut().incoming = Some(peer.request(1, 0, false, 6));
@@ -2433,7 +4465,9 @@ fn deferred_qblock2_repeated_preflight_refuses_whole_union_then_recovers() {
                 .poll_with(10, |_, _| panic!("valid union cannot redispatch"))
                 .unwrap();
             ack(&mut server, 10);
-            packets(&mut server, &peer, 1, 11, 6);
+            packets(&mut server, &peer, 1, 10, 6);
+            wait_for_set(&mut server, 10);
+            packets(&mut server, &peer, 10, 11, 6);
         });
     }
 }
@@ -2495,9 +4529,11 @@ fn deferred_qblock2_repeated_failed_send_and_expiry_preserve_bounds() {
                 .poll_with(39, |_, _| panic!("fresh union cannot redispatch"))
                 .unwrap();
             ack(&mut server, 4);
-            packets(&mut server, &peer, 8, 11, 6);
+            packets(&mut server, &peer, 8, 10, 6);
             // Selection at deadline-1 must not renew the original lifetime.
+            assert_eq!(server.next_timeout(), Some(40));
             server.poll(40).unwrap();
+            assert_eq!(server.transport().len, 0);
             let a = server.engine_mut().acquire_tx_body().unwrap();
             let b = server.engine_mut().acquire_tx_body().unwrap();
             server.engine_mut().release_tx_body(a).unwrap();
@@ -2570,45 +4606,21 @@ fn initial_repeated_campaign<S: AppStorage<Token = coaptic::message::Token>>(
             )
             .unwrap();
         packets(&mut server, &peer, 1, 10, 6);
-        for (mid, first, last, szx, start, end) in [
-            (2, (1, true), (4, false), 6, 1, 10),
-            (3, (8, true), (10, false), 6, 8, 11),
-            (4, (18, true), (20, false), 5, 18, 21),
-        ] {
-            server.transport_mut().incoming = Some(peer.custom(
-                mid,
-                Code::GET,
-                "snapshot",
-                &[
-                    BlockValue::new(first.0, first.1, szx).unwrap(),
-                    BlockValue::new(last.0, last.1, szx).unwrap(),
-                ],
-                false,
-                None,
-                b"",
-            ));
-            server
-                .poll_with(u64::from(mid), |_, _| {
-                    panic!("recovery must not redispatch")
-                })
-                .unwrap();
-            ack(&mut server, mid);
-            packets(&mut server, &peer, start, end, szx);
-        }
+        repeated_windows(&mut server, &mut peer);
     });
 }
 
 #[test]
 fn deferred_qblock2_initial_fixed_overlap_and_downsize() {
     for non in [false, true] {
-        initial_repeated_campaign(fixed(), false, non);
+        initial_repeated_campaign(fixed_for(6000), false, non);
     }
 }
 #[cfg(feature = "oscore")]
 #[test]
 fn deferred_qblock2_initial_protected_overlap_and_downsize() {
     for non in [false, true] {
-        initial_repeated_campaign(fixed(), true, non);
+        initial_repeated_campaign(fixed_for(6000), true, non);
     }
 }
 #[cfg(feature = "alloc")]
@@ -2635,7 +4647,7 @@ fn deferred_qblock2_initial_allocated_exact_budget() {
         let server = App::with_resources(resources().allocated(bytes))
             .allow_unprotected()
             .deterministic_for_tests()
-            .deferred_lifetime(40)
+            .deferred_lifetime(6000)
             .bind(Io::default())
             .unwrap();
         initial_repeated_campaign(server, protected, false);

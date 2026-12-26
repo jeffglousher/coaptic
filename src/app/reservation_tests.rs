@@ -30,6 +30,35 @@ fn notification() -> (
 }
 
 #[test]
+fn inherited_non_pacing_does_not_renew_a_previous_message_id() {
+    let mut engine = EngineBuilder::new()
+        .profile::<profiles::Default>()
+        .block_wise(false)
+        .build(Memory::<profiles::Default>::new())
+        .unwrap();
+    let deferred = DeferredTable::<0>::new();
+    let peer = Endpoint::v4([192, 0, 2, 1], 5683);
+    let old = MessageId::new(10);
+    let now = u64::from(Transmission::EXCHANGE_LIFETIME_MS);
+    let first = ObserveInterest::new(crate::message::Token::EMPTY, peer);
+    let second = ObserveInterest::new(crate::message::Token::new(b"b").unwrap(), peer);
+    let slot = engine.insert_observe(first).unwrap();
+    engine.insert_observe(second).unwrap();
+    engine
+        .record_observe_notify(first.key(), 0, old, false)
+        .unwrap();
+    engine
+        .record_observe_notify(second.key(), now, MessageId::new(11), false)
+        .unwrap();
+    engine.take_observe(second.key()).unwrap();
+    assert!(engine.observe_interest(slot).unwrap().is_notify_held(now));
+    assert_eq!(
+        control_route(&engine, &deferred, peer, old, now),
+        ControlRoute::Unclaimed
+    );
+}
+
+#[test]
 fn unsent_observe_hold_does_not_authorize_control() {
     let (mut engine, reserved, _) = notification();
     let deferred = DeferredTable::<0>::new();
@@ -49,7 +78,7 @@ fn unsent_observe_hold_does_not_authorize_control() {
             reserved.message_id(),
             0
         ),
-        None
+        ControlRoute::Unavailable
     );
     engine.commit_pending_con(reserved, 40, 0).unwrap();
     assert_eq!(
@@ -60,7 +89,12 @@ fn unsent_observe_hold_does_not_authorize_control() {
             reserved.message_id(),
             40
         ),
-        Some((reserved.endpoint(), None, Some(reserved.tx_slot())))
+        ControlRoute::Delivery(
+            reserved.endpoint(),
+            None,
+            Some(reserved.tx_slot()),
+            Some(SlotId::from_index(0))
+        )
     );
 }
 

@@ -93,6 +93,7 @@ struct Io {
     output: [Frame; 16],
     len: usize,
     fail_send: bool,
+    refuse_after: Option<usize>,
 }
 impl Io {
     fn take(&mut self) -> Option<Frame> {
@@ -118,6 +119,9 @@ impl DatagramIo for Io {
         Ok(Some((frame.len, frame.peer)))
     }
     fn send(&mut self, peer: Endpoint, bytes: &[u8]) -> Result<usize, Self::Error> {
+        if self.refuse_after == Some(self.len) {
+            return Err("not accepted");
+        }
         assert!(self.len < self.output.len());
         let frame = &mut self.output[self.len];
         frame.bytes[..bytes.len()].copy_from_slice(bytes);
@@ -315,6 +319,15 @@ fn large() -> Response<'static> {
 
 #[test]
 fn q_observe_retains_epoch_snapshot_and_last_block_for_recovery() {
+    check_q_observe_stream(false);
+}
+
+#[test]
+fn q_observe_missing_continue_advances_registration_and_update() {
+    check_q_observe_stream(true);
+}
+
+fn check_q_observe_stream(lose_continue: bool) {
     for protected in [false, cfg!(feature = "oscore")] {
         for deferred in [false, true] {
             let mut s = fixed();
@@ -355,6 +368,7 @@ fn q_observe_retains_epoch_snapshot_and_last_block_for_recovery() {
                     let opened = p.open(s.transport_mut().take().expect("Q payload"));
                     let message = decode(&opened.bytes[..opened.len]).unwrap();
                     let block = message.q_block2().next().unwrap().unwrap();
+                    assert_eq!(message.token(), key().token());
                     assert_eq!(block.num(), num);
                     assert_eq!(block.szx(), 1);
                     assert_eq!(message.size2(), Some(Ok(LARGE.len() as u32)));
@@ -375,9 +389,18 @@ fn q_observe_retains_epoch_snapshot_and_last_block_for_recovery() {
                 sequence
             };
             let epoch = take_set(&mut s, &p, 0, 10, true);
-            for (num, count, clock) in [(10, 10, 2), (20, 2, 3)] {
-                s.transport_mut().incoming =
-                    Some(encode_request(&mut p, 200 + num as u16, num, true, false));
+            let mut clock = u64::from(deferred);
+            for (num, count) in [(10, 10), (20, 2)] {
+                if lose_continue {
+                    clock += 2000;
+                    without_allocating(|| s.poll(clock - 1).unwrap());
+                    assert!(s.transport_mut().take().is_none());
+                    assert_eq!(s.next_timeout(), Some(clock));
+                } else {
+                    clock += 1;
+                    s.transport_mut().incoming =
+                        Some(encode_request(&mut p, 200 + num as u16, num, true, false));
+                }
                 without_allocating(|| {
                     s.poll_with(clock, |_, _| panic!("snapshot must not redispatch"))
                         .unwrap()
@@ -388,16 +411,34 @@ fn q_observe_retains_epoch_snapshot_and_last_block_for_recovery() {
             // selects the same body, but carries no Observe option.
             s.transport_mut().incoming = Some(encode_request(&mut p, 230, 21, false, false));
             without_allocating(|| {
-                s.poll_with(4, |_, _| panic!("recovery must not redispatch"))
+                s.poll_with(clock + 1, |_, _| panic!("recovery must not redispatch"))
                     .unwrap()
             });
             take_set(&mut s, &p, 21, 1, false);
             assert!(body(&mut s).is_some());
             assert!(s.engine_mut().lookup_observe(key()).is_some());
-            without_allocating(|| s.notify(5000, &["obs"], large()).unwrap());
+            let update = clock + 5000;
+            without_allocating(|| s.poll(update - 1).unwrap());
+            assert!(s.transport_mut().take().is_none());
+            without_allocating(|| s.notify(update, &["obs"], large()).unwrap());
             let next = take_set(&mut s, &p, 0, 10, true);
             if !protected {
                 assert_ne!(next, epoch);
+            }
+            if lose_continue {
+                // A late poll sends one set. Reset of the latest packet
+                // must retire its timer before the final set can be sent.
+                without_allocating(|| s.poll(update + 4500).unwrap());
+                assert_eq!(s.transport_mut().len, 10);
+                let last = s.transport_mut().output[9];
+                let mid = decode(&last.bytes[..last.len]).unwrap().message_id();
+                assert_eq!(take_set(&mut s, &p, 10, 10, true), next);
+                s.transport_mut().incoming = Some(control(mid, Type::Reset));
+                without_allocating(|| s.poll(update + 4501).unwrap());
+                assert!(s.engine_mut().lookup_observe(key()).is_none());
+                assert!(body(&mut s).is_none());
+                without_allocating(|| s.poll(update + 6500).unwrap());
+                assert!(s.transport_mut().take().is_none());
             }
         }
     }

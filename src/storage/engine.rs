@@ -1094,7 +1094,7 @@ impl<S: Storage + ObserveSlots> Engine<S> {
         if self.storage.observe().is_empty() {
             return None;
         }
-        let id = lookup_observe_delivery(&self.storage, message_id, endpoint, false)?;
+        let id = lookup_observe_delivery(&self.storage, message_id, endpoint, None)?;
         self.storage.update_observe_interest(id, |row| {
             row.set_lifetime(None);
             row.clear_notify_hold();
@@ -1160,27 +1160,28 @@ impl<S: Storage + ObserveSlots> Engine<S> {
         message_id: MessageId,
         endpoint: Endpoint,
     ) -> Option<ObserveInterest<S::Token>> {
-        let id = lookup_observe_delivery(&self.storage, message_id, endpoint, false)?;
+        let id = lookup_observe_delivery(&self.storage, message_id, endpoint, None)?;
         let key = self.with_observe_interest(id, |row| row.key())?;
         self.take_observe(key)
     }
 
     /// Drop the interest whose outstanding notification used `message_id`.
     ///
-    /// Empty RST has no Token (RFC 7252). Match is Message ID plus
-    /// endpoint, covering CON wait and CON/NON notify hold. Used by
-    /// [`crate::App::poll`] after RST. Does not send. `None` when no row
-    /// matches. See `knowledge/rfcs/rfc7641.txt` §4.5.
+    /// Empty RST has no Token. Match the Message ID and endpoint against
+    /// outstanding CON deliveries or a NON notification within its lifetime.
+    /// Pass the receive time on the same clock as [`Self::record_observe_notify`].
+    /// Returns `None` if no delivery matches. Does not send (RFC 7641 §4.5).
     pub fn reject_observe_notify(
         &mut self,
         message_id: MessageId,
         endpoint: Endpoint,
+        now_ms: u64,
     ) -> Option<ObserveInterest<S::Token>> {
         if self.storage.observe().is_empty() {
             return None;
         }
-        let id =
-            lookup_observe_delivery(&self.storage, message_id, endpoint, true).or_else(|| {
+        let id = lookup_observe_delivery(&self.storage, message_id, endpoint, Some(now_ms))
+            .or_else(|| {
                 self.superseded_observe_notify(message_id, endpoint)
                     .and_then(|row| self.lookup_observe(row.key()))
             })?;
@@ -1387,7 +1388,7 @@ impl<S: Storage + ObserveSlots> Engine<S> {
         endpoint: Endpoint,
         now_ms: u64,
     ) -> Option<SlotId> {
-        let id = lookup_observe_delivery(&self.storage, message_id, endpoint, false)?;
+        let id = lookup_observe_delivery(&self.storage, message_id, endpoint, None)?;
         let interest = self.storage.observe_interest(id)?;
         self.storage
             .set_observe_interest(
@@ -1453,7 +1454,7 @@ fn lookup_observe_delivery<S: Storage + ObserveSlots>(
     storage: &S,
     message_id: MessageId,
     endpoint: Endpoint,
-    allow_non: bool,
+    reset_at_ms: Option<u64>,
 ) -> Option<SlotId> {
     let n = storage.capacities().observe_entries;
     for i in 0..n {
@@ -1462,13 +1463,10 @@ fn lookup_observe_delivery<S: Storage + ObserveSlots>(
             !row.key().is_client()
                 && row.endpoint() == endpoint
                 && (row.lifetime().and_then(ObserveLifetime::con_mid) == Some(message_id)
-                    || row.notify_hold().and_then(|hold| {
-                        if allow_non {
-                            hold.message_id()
-                        } else {
-                            hold.con_mid()
-                        }
-                    }) == Some(message_id))
+                    || match reset_at_ms {
+                        Some(now_ms) => row.control_mid(now_ms),
+                        None => row.notify_hold().and_then(|hold| hold.con_mid()),
+                    } == Some(message_id))
         }) == Some(true)
         {
             return Some(id);
