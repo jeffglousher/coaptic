@@ -1565,43 +1565,6 @@ impl<S: Storage + BodySlots> Engine<S> {
         }
     }
 
-    // A future NON Q1 datagram may refresh the authenticated report owner only
-    // after the same immutable checks as accepted data. The bytes stay discarded.
-    pub(crate) fn validated_q1_future(
-        &self,
-        parsed: &ParsedMessage<'_, S::Token>,
-        endpoint: Endpoint,
-        block: BlockValue,
-    ) -> Result<SlotId, BlockTransferError> {
-        if parsed.ty() != crate::message::Type::NonConfirmable {
-            return Err(BlockTransferError::IdentityMismatch);
-        }
-        let expected = parsed.size1().ok_or(BlockTransferError::MissingSize)??;
-        let tag = RxBlockOpt::QBlock1.read_identity(parsed)?;
-        if tag.is_absent() || (block.num() != 0 && parsed.if_none_match()) {
-            return Err(BlockTransferError::IdentityMismatch);
-        }
-        let key = BlockKey::new(parsed.token(), endpoint).with_identity(tag);
-        let capacity = self.capacities();
-        for index in 0..capacity.rx_body_slots.unwrap_or(0) {
-            let id = SlotId::from_index(index);
-            let result = self.storage.with_rx_body_transfer(id, |transfer| {
-                same_body_identity(transfer, key, BlockRole::IncomingQBlock1).then(|| {
-                    transfer.validate_q1_future(
-                        parsed,
-                        block,
-                        expected,
-                        capacity.rx_body_bytes.unwrap_or(0),
-                    )
-                })
-            });
-            if let Some(result) = result.flatten() {
-                return result.map(|()| id);
-            }
-        }
-        Err(BlockTransferError::NoTransfer)
-    }
-
     /// Arm or clear incoming Q-Block [`super::QBlockReceiveWait`] from caller `now_ms`.
     ///
     /// [`Self::apply_q_block1`] / [`Self::apply_q_block2`] do not take a clock.
@@ -1802,6 +1765,9 @@ impl<S: Storage + BodySlots> Engine<S> {
     /// [`BlockTransfer::REQUEST_IDENTITY_BYTES`]. A changed operation is refused
     /// before body mutation; integer leading-zero encodings compare equally.
     /// Direct range APIs require the caller to enforce operation matchability.
+    /// The slot API reserves one upload per peer and first Request-Tag.
+    /// Subsequent tags must match that upload. App distinguishes parallel
+    /// uploads by the complete ordered list of Request-Tag options.
     /// Untagged classic continuations match the endpoint, method and cache-key
     /// options even when Tokens change. A new block zero with a different Token
     /// replaces only that operation's retained partial body. Tagged and Q-Block
@@ -2676,7 +2642,11 @@ impl<S: Storage + BodySlots> Engine<S> {
         };
         #[cfg(feature = "diagnostics")]
         super::WorkMetrics::add(&mut self.work_metrics.block_rx_staged_bytes, n);
-        self.apply_incoming_inner(incoming, &tmp.as_ref()[..n], false)
+        match self.apply_incoming_inner(incoming, &tmp.as_ref()[..n], UploadPolicy::Slot)? {
+            IncomingProgress::Written(progress) => Ok(progress),
+            IncomingProgress::Duplicate(_) => Err(BlockTransferError::Duplicate),
+            IncomingProgress::OutsideWindow(_) => Err(BlockTransferError::OutsideWindow),
+        }
     }
 
     fn upload_slot(
@@ -2686,7 +2656,8 @@ impl<S: Storage + BodySlots> Engine<S> {
         candidate: &RequestBinding,
         untagged_classic: bool,
         slots: usize,
-    ) -> Option<SlotId> {
+        policy: UploadPolicy,
+    ) -> Result<Option<SlotId>, BlockTransferError> {
         // Exact token wins over a tagged match on another token, including
         // when the latter is in an earlier slot. Untagged Block1 is selected
         // by operation and endpoint so a new NUM0 can restart that operation.
@@ -2704,35 +2675,51 @@ impl<S: Storage + BodySlots> Engine<S> {
                                 .request_binding
                                 .as_ref()
                                 .is_some_and(|b| b.same_options(candidate)))
-                        .then_some(id);
+                        .then_some(Ok(id));
                     }
+                    if transfer.identity() != key.identity() {
+                        return None;
+                    }
+                    let matched = match transfer.request_binding.as_ref() {
+                        Some(stored) if stored.same_options(candidate) => Ok(id),
+                        // App can distinguish uploads that a proxy labels
+                        // with different suffixes. The raw slot API retains
+                        // its single BlockKey reservation and refuses a change.
+                        Some(stored)
+                            if policy == UploadPolicy::App
+                                && stored.request_tags().ne(candidate.request_tags()) =>
+                        {
+                            return None;
+                        }
+                        _ => Err(BlockTransferError::IdentityMismatch),
+                    };
                     if transfer.key() == key {
-                        return Some(id);
+                        return Some(matched);
                     }
-                    if tagged.is_none() && transfer.identity() == key.identity() {
-                        tagged = Some(id);
+                    if tagged.is_none() {
+                        tagged = Some(matched);
                     }
                     None
                 })
                 .flatten()
         });
-        exact.or(tagged)
+        exact.or(tagged).transpose()
     }
 
     pub(crate) fn apply_incoming(
         &mut self,
         incoming: IncomingBlock<S::Token>,
         payload: &[u8],
-    ) -> Result<BlockProgress, BlockTransferError> {
-        self.apply_incoming_inner(incoming, payload, true)
+    ) -> Result<IncomingProgress, BlockTransferError> {
+        self.apply_incoming_inner(incoming, payload, UploadPolicy::App)
     }
 
     fn apply_incoming_inner(
         &mut self,
         incoming: IncomingBlock<S::Token>,
         payload: &[u8],
-        app_manages_refusal: bool,
-    ) -> Result<BlockProgress, BlockTransferError> {
+        policy: UploadPolicy,
+    ) -> Result<IncomingProgress, BlockTransferError> {
         let IncomingBlock {
             which,
             key,
@@ -2746,7 +2733,8 @@ impl<S: Storage + BodySlots> Engine<S> {
                 RxBlockOpt::Block2 => self.apply_block2(key, block, payload, expected),
                 RxBlockOpt::QBlock2 => self.apply_q_block2(key, block, payload, expected),
                 _ => unreachable!("upload requires a binding"),
-            };
+            }
+            .map(IncomingProgress::Written);
         };
         let role = if matches!(which, RxBlockOpt::Block1) {
             BlockRole::IncomingBlock1
@@ -2761,7 +2749,8 @@ impl<S: Storage + BodySlots> Engine<S> {
             candidate,
             untagged_classic,
             capacity.rx_body_slots.unwrap_or(0),
-        );
+            policy,
+        )?;
         let mut existing = None;
         if let Some(id) = owner {
             let (restart, keep_binding, prior_size) = self
@@ -2771,9 +2760,6 @@ impl<S: Storage + BodySlots> Engine<S> {
                         .request_binding
                         .as_ref()
                         .ok_or(BlockTransferError::IdentityMismatch)?;
-                    if !untagged_classic && !stored.same_options(candidate) {
-                        return Err(BlockTransferError::IdentityMismatch);
-                    }
                     let restart = untagged_classic && block.num() == 0 && key != transfer.key();
                     let keep_binding = if restart {
                         true
@@ -2810,14 +2796,16 @@ impl<S: Storage + BodySlots> Engine<S> {
                 // App ends a classic upload with 4.13 on actual byte overflow.
                 // Only this already matched continuation owns the partial body.
                 // Raw slot callers decide their own response and retention.
-                if app_manages_refusal && matches!(result, Err(BlockTransferError::Overflow)) {
+                if policy == UploadPolicy::App
+                    && matches!(result, Err(BlockTransferError::Overflow))
+                {
                     self.release_rx_body(id)?;
                 }
                 result
             }
             // RFC 9177 §4.6 requires an exact Size1. An oversized new upload
             // cannot complete in this pool, so it never needs to own a slot.
-            None if app_manages_refusal
+            None if policy == UploadPolicy::App
                 && role.is_q_block()
                 && expected
                     .zip(capacity.rx_body_bytes)
@@ -2843,6 +2831,17 @@ impl<S: Storage + BodySlots> Engine<S> {
             }
         };
         self.metrics.tally_block(result.as_ref().map(|_| ()), true);
+        if let Some((id, _)) = existing
+            && role == BlockRole::IncomingQBlock1
+        {
+            match result {
+                Err(BlockTransferError::Duplicate) => return Ok(IncomingProgress::Duplicate(id)),
+                Err(BlockTransferError::OutsideWindow) => {
+                    return Ok(IncomingProgress::OutsideWindow(id));
+                }
+                _ => {}
+            }
+        }
         let progress = result?;
         if let Some(binding) = binding {
             let mut transfer = self
@@ -2855,7 +2854,7 @@ impl<S: Storage + BodySlots> Engine<S> {
                 return Err(error.into());
             }
         }
-        Ok(progress)
+        Ok(IncomingProgress::Written(progress))
     }
 
     pub(crate) fn apply_call_block2(
@@ -3110,6 +3109,20 @@ pub(crate) enum RxBlockOpt {
     Block2,
     QBlock1,
     QBlock2,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum UploadPolicy {
+    App,
+    Slot,
+}
+
+// Q-Block1 recovery must use the same owner selected for the write.
+// A fresh lookup by token or the first Request-Tag can select another upload.
+pub(crate) enum IncomingProgress {
+    Written(BlockProgress),
+    Duplicate(SlotId),
+    OutsideWindow(SlotId),
 }
 
 pub(crate) struct IncomingBlock<T: OwnedToken> {

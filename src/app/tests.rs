@@ -6852,12 +6852,151 @@ fn active_request_tag_cannot_be_recycled_at_the_same_peer() {
 }
 
 #[test]
-fn malformed_or_missing_qblock_request_tag_is_refused_before_dispatch() {
+fn block1_repeated_request_tags_keep_concurrent_uploads_separate() {
+    check_repeated_request_tags(false, b"origin", false);
+    check_repeated_request_tags(false, b"", true);
+}
+
+#[test]
+fn qblock1_repeated_request_tags_keep_concurrent_uploads_separate() {
+    check_repeated_request_tags(true, b"origin", false);
+    check_repeated_request_tags(true, b"", true);
+}
+
+fn check_repeated_request_tags(q: bool, primary: &[u8], reuse_token: bool) {
+    type Profile = profiles::WithRxBody<profiles::Default, 2, 1024>;
+    let peer = Endpoint::v4([192, 0, 2, 1], 5683);
+    let mut app = App::profile::<Profile>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .route(LED_PATH, put(put_body))
+        .allow_unprotected()
+        .bind(Loopback::default())
+        .unwrap();
+
+    // Same primary tag and concatenated bytes, different ordered lists.
+    let a: &[&[u8]] = &[primary, b"", b"proxy"];
+    let b: &[&[u8]] = &[primary, b"proxy", b""];
+    let c: &[&[u8]] = &[primary, b"proxy"];
+    let pending = if q { Code::EMPTY } else { Code::CONTINUE };
+    for (step, (tags, num, value, changed_query, expected)) in [
+        (a, 0, 1, false, pending),
+        (b, 0, 3, false, pending),
+        (c, 0, 5, false, Code::REQUEST_ENTITY_TOO_LARGE),
+        (b, 1, 9, true, Code::REQUEST_ENTITY_INCOMPLETE),
+        (b, 1, 4, false, Code::CHANGED),
+        (c, 0, 5, false, pending),
+        (a, 1, 2, false, Code::CHANGED),
+        (c, 1, 6, false, Code::CHANGED),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mid = 0x4110 + step as u16;
+        let token = if reuse_token { 1u16 } else { mid };
+        let block = BlockValue::from_size(num, num == 0, 16).unwrap().encode();
+        let size = encode_uint(32);
+        let mut opts = OptionsBuilder::<8>::new();
+        for segment in LED_PATH {
+            opts.push(Opt::uri_path(segment)).unwrap();
+        }
+        if changed_query {
+            opts.push(Opt::uri_query("part=b")).unwrap();
+        }
+        opts.push(if q {
+            Opt::q_block1(&block)
+        } else {
+            Opt::block1(&block)
+        })
+        .unwrap();
+        opts.push(Opt::size1(&size)).unwrap();
+        for tag in tags {
+            opts.push(Opt::request_tag(tag)).unwrap();
+        }
+        let payload = [value; 16];
+        let request = Message::new(Type::Confirmable, Code::PUT, MessageId::new(mid))
+            .with_token(Token::new(&token.to_be_bytes()).unwrap())
+            .with_options(opts.as_slice())
+            .with_payload(&payload);
+        let mut wire = [0; 256];
+        let len = encode(&request, &mut wire).unwrap();
+        assert_eq!(
+            app.engine()
+                .admitted_upload(&decode(&wire[..len]).unwrap(), peer),
+            num == 1 && !changed_query,
+            "admission at step {step}"
+        );
+        app.transport_mut().inbox = Some((peer, wire, len));
+        app.poll(step as u64).unwrap();
+        let (_, wire, len) = app.transport_mut().last_send.take().unwrap();
+        let reply = decode(&wire[..len]).unwrap();
+        assert_eq!(reply.message_id(), MessageId::new(mid));
+        assert_eq!(reply.code(), expected, "step {step}");
+        if expected == Code::CHANGED {
+            assert_eq!(reply.payload().len(), 32);
+            assert_eq!(&reply.payload()[..16], &[value - 1; 16]);
+            assert_eq!(&reply.payload()[16..], &payload);
+        }
+    }
+    assert_eq!(app.metrics().saturated, 1);
+}
+
+#[test]
+fn qblock1_repeated_request_tags_direct_future_and_duplicate_to_the_right_window() {
+    type Profile = profiles::WithRxBody<profiles::Default, 2, 1024>;
+    let peer = Endpoint::v4([192, 0, 2, 1], 5683);
+    let mut app = App::profile::<Profile>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .route(LED_PATH, put(|_| panic!("incomplete upload")))
+        .allow_unprotected()
+        .bind(Loopback::default())
+        .unwrap();
+    // A never advances. B sees a future payload, closes its first window
+    // out of order, then repeats the block that triggered Continue.
+    for (step, num) in [0, 0, 10, 1, 2, 3, 4, 5, 6, 7, 9, 8, 8]
+        .into_iter()
+        .enumerate()
+    {
+        let mid = 0x4210 + step as u16;
+        let block = BlockValue::from_size(num, true, 16).unwrap().encode();
+        let size = encode_uint(192);
+        let options = [
+            Opt::uri_path("leds"),
+            Opt::uri_path("0"),
+            Opt::q_block1(&block),
+            Opt::size1(&size),
+            Opt::request_tag(b"origin"),
+            Opt::request_tag(if step == 0 { b"a" } else { b"b" }),
+        ];
+        let request = Message::new(Type::NonConfirmable, Code::PUT, MessageId::new(mid))
+            .with_token(Token::new(&mid.to_be_bytes()).unwrap())
+            .with_options(&options)
+            .with_payload(b"abcdefghijklmnop");
+        let mut wire = [0; 256];
+        let n = encode(&request, &mut wire).unwrap();
+        app.transport_mut().inbox = Some((peer, wire, n));
+        app.poll(step as u64).unwrap();
+        let sent = app.transport_mut().last_send.take();
+        if num == 8 {
+            let (_, wire, n) = sent.expect("Continue from the second window owner");
+            let reply = decode(&wire[..n]).unwrap();
+            assert_eq!(reply.code(), Code::CONTINUE);
+            assert_eq!(reply.q_block1().unwrap().unwrap().num(), 9);
+        } else {
+            assert!(sent.is_none(), "unexpected reply at step {step}");
+        }
+    }
+}
+
+#[test]
+fn qblock1_checks_each_tag_and_still_requires_size1_before_dispatch() {
     let block = BlockValue::from_size(0, false, 16).unwrap().encode();
-    for tags in [
-        &[][..],
-        &[&b"123456789"[..]][..],
-        &[&b"a"[..], &b"b"[..]][..],
+    for (tags, expected) in [
+        (&[][..], Code::BAD_REQUEST),
+        (&[&b"123456789"[..]][..], Code::BAD_OPTION),
+        (&[&b"a"[..], &b"123456789"[..]][..], Code::BAD_OPTION),
+        (&[&b"a"[..], &b"b"[..]][..], Code::BAD_REQUEST),
     ] {
         let mut opts = OptionsBuilder::<8>::new();
         opts.push(Opt::q_block1(&block)).unwrap();
@@ -6882,14 +7021,7 @@ fn malformed_or_missing_qblock_request_tag_is_refused_before_dispatch() {
             })
             .unwrap();
         app.poll(0).unwrap();
-        assert_eq!(
-            last_wide(&app).code(),
-            if tags.is_empty() {
-                Code::BAD_REQUEST
-            } else {
-                Code::BAD_OPTION
-            }
-        );
+        assert_eq!(last_wide(&app).code(), expected);
         assert_eq!(app.engine_mut().rx_occupied(), 0);
     }
 }

@@ -631,6 +631,9 @@ impl RequestBinding {
                 continue;
             }
             let mut value = option.value();
+            if number == N::REQUEST_TAG && value.len() > 8 {
+                return Err(BlockTransferError::IdentityMismatch);
+            }
             if option.value_format() == Some(OptionValueFormat::Uint) {
                 // RFC 7252 uint encodings with leading zeros have equal values.
                 while value.first() == Some(&0) {
@@ -657,6 +660,23 @@ impl RequestBinding {
     pub(crate) fn same_options(&self, other: &Self) -> bool {
         let n = usize::from(self.len);
         self.len == other.len && self.bytes[..n] == other.bytes[..n]
+    }
+    // Only needed on a first-tag collision with different option bytes.
+    // Preserve occurrence boundaries, order and empty values (RFC 9175 §3.3).
+    pub(crate) fn request_tags(&self) -> impl Iterator<Item = &[u8]> {
+        let mut options = &self.bytes[1..usize::from(self.len)];
+        core::iter::from_fn(move || {
+            while let Some((&[hi, lo, a, b], rest)) = options.split_first_chunk::<4>() {
+                let number = u16::from_be_bytes([hi, lo]);
+                let (value, tail) =
+                    rest.split_at_checked(usize::from(u16::from_be_bytes([a, b])))?;
+                options = tail;
+                if number == crate::message::OptionNumber::REQUEST_TAG.get() {
+                    return Some(value);
+                }
+            }
+            None
+        })
     }
     pub(crate) const fn if_none_match(&self) -> bool {
         matches!(self.if_none_match, Some(true))
@@ -1825,27 +1845,19 @@ impl<T: OwnedToken> BlockTransfer<T> {
         Ok(offset)
     }
 
-    /// Validate a future Q1 payload without accepting its bytes or advancing the window.
+    /// Check the range of a future payload after matching the upload's
+    /// complete binding, precondition and Size1. Do not advance its window.
     pub(crate) fn validate_q1_future(
         &self,
-        parsed: &crate::message::ParsedMessage<'_, T>,
         block: BlockValue,
-        expected: u32,
+        payload_len: usize,
         capacity: usize,
     ) -> Result<(), BlockTransferError> {
-        if self.expected_len() != Some(expected) {
-            return Err(BlockTransferError::LengthInconsistent);
-        }
+        let expected = self.expected_len().ok_or(BlockTransferError::MissingSize)?;
         let stored = self
             .request_binding
             .as_ref()
             .ok_or(BlockTransferError::IdentityMismatch)?;
-        let candidate = RequestBinding::from_message(parsed, block.num())?;
-        if !stored.same_options(&candidate) {
-            return Err(BlockTransferError::IdentityMismatch);
-        }
-        stored.check_condition(&candidate)?;
-        let payload_len = parsed.payload().len();
         if self.role != BlockRole::IncomingQBlock1 || self.complete || !stored.non_confirmable {
             return Err(BlockTransferError::IdentityMismatch);
         }

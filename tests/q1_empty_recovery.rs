@@ -599,6 +599,66 @@ fn q1_future_and_duplicate_traffic_cannot_reset_retry_budget_then_storage_recove
 }
 #[cfg(feature = "oscore")]
 #[test]
+fn q1_repeated_request_tags_keep_protected_recovery_with_each_owner() {
+    // A duplicate and a valid future packet may each update B's report
+    // context. Neither may change A's authenticated reply or its deadline.
+    for last_num in [2, 10] {
+        let mut server = fixed();
+        let mut peer = Peer::new(&mut server, true);
+        let effects = Cell::new(0);
+        for (now, mid, num, suffix) in [
+            (0, 1, 1, b"a"),
+            (1000, 2, 2, b"b"),
+            (1100, 3, last_num, b"b"),
+        ] {
+            let block = BlockValue::new(num, true, 0).unwrap().encode();
+            let size = coaptic::message::encode_uint(BODY.len() as u32);
+            let options = [
+                Opt::uri_path("upload"),
+                Opt::q_block1(&block),
+                Opt::size1(&size),
+                Opt::request_tag(b"origin"),
+                Opt::request_tag(suffix),
+            ];
+            let offset = num as usize * 16;
+            server.transport_mut().incoming = Some(
+                peer.encode(
+                    &Message::new(Type::NonConfirmable, Code::PUT, MessageId::new(mid))
+                        .with_token(Token::new(&mid.to_be_bytes()).unwrap())
+                        .with_options(&options)
+                        .with_payload(&BODY[offset..offset + 16]),
+                ),
+            );
+            poll(&mut server, now, &effects);
+            assert!(server.transport_mut().take().is_none());
+        }
+        for (now, mid, received) in [(4000, 1u16, 1), (5000, 3, 2)] {
+            poll(&mut server, now, &effects);
+            let frame = peer.open(server.transport_mut().take().expect("protected report"));
+            let report = decode(&frame.bytes[..frame.len]).unwrap();
+            assert_eq!(report.token(), Token::new(&mid.to_be_bytes()).unwrap());
+            assert_eq!(report.code(), Code::REQUEST_ENTITY_INCOMPLETE);
+            assert_eq!(
+                report.content_format(),
+                Some(Ok(ContentFormat::MISSING_BLOCKS))
+            );
+            let mut missing = [0; 10];
+            let n =
+                coaptic::message::MissingBlocks::decode(report.payload(), &mut missing).unwrap();
+            assert!(
+                missing[..n]
+                    .iter()
+                    .copied()
+                    .eq((0..10).filter(|&i| i != received))
+            );
+            assert!(server.transport_mut().take().is_none());
+        }
+        assert_eq!(effects.get(), 0);
+    }
+}
+
+#[cfg(feature = "oscore")]
+#[test]
 fn q1_unauthenticated_and_replayed_future_preserve_owner_then_valid_recovery() {
     let mut server = fixed();
     let effects = Cell::new(0);

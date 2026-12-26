@@ -32,6 +32,12 @@ handling. It also includes separate RX/TX body capacities, static response
 backing and storage reuse in App and OSCORE. The transport boundary is
 unchanged.
 
+App distinguishes concurrent Block1 and Q-Block1 uploads by the ordered
+Request-Tag list, including empty values. A duplicate or future Q-Block1
+payload uses the selected upload for recovery. The raw RX slot API still
+reserves one upload per peer and first tag. Verify parallel proxy-tagged
+uploads independently, including refusal, protected reports and reuse.
+
 For ordinary NON GET Q-Block2, a fresh-token Continue can resume a unique
 retained response with one TX slot. A repair uses its own token.
 Cross-token matching requires a complete

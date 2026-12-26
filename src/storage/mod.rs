@@ -30,7 +30,7 @@ mod builder;
 mod capacities;
 mod endpoint;
 mod engine;
-pub(crate) use engine::RxBlockOpt;
+pub(crate) use engine::{IncomingProgress, RxBlockOpt};
 mod exchange;
 mod io;
 mod memory;

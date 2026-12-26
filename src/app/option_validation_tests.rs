@@ -11,13 +11,16 @@ fn legacy_bad_option_request(parsed: &ParsedMessage<'_>, oscore: &oscore::Field<
     let mut tags = parsed.request_tag();
     let first = tags.next();
     let bad_tag = first.is_some_and(|tag| tag.len() > 8) || tags.next().is_some();
-    bad_tag
-        || (parsed.code() == Code::FETCH
-            && (matches!(parsed.content_format(), Some(Err(_)))
-                || parsed
-                    .get_options(crate::message::OptionNumber::CONTENT_FORMAT)
-                    .nth(1)
-                    .is_some()))
+    bad_tag || legacy_bad_other_options(parsed, oscore)
+}
+
+fn legacy_bad_other_options(parsed: &ParsedMessage<'_>, oscore: &oscore::Field<4>) -> bool {
+    (parsed.code() == Code::FETCH
+        && (matches!(parsed.content_format(), Some(Err(_)))
+            || parsed
+                .get_options(crate::message::OptionNumber::CONTENT_FORMAT)
+                .nth(1)
+                .is_some()))
         || parsed.unknown_critical().is_some()
         || (parsed.oscore().is_some() && !oscore::is_active(oscore))
         || matches!(parsed.block2(), Some(Err(_)))
@@ -53,13 +56,25 @@ fn compare_case(code: Code, extra: &[Opt<'_>], oscore: &oscore::Field<4>) {
     let mut wire = [0; 128];
     let n = encode(&message, &mut wire).unwrap();
     let parsed = decode(&wire[..n]).unwrap();
+    // The only deliberate change from ac39f907 is accepting repeatable,
+    // individually valid Request-Tags (RFC 9175 §3.2).
+    let legacy = legacy_bad_option_request(&parsed, oscore);
+    let expected = if parsed.request_tag().nth(1).is_some()
+        && parsed.request_tag().all(|value| value.len() <= 8)
+    {
+        assert!(legacy);
+        legacy_bad_other_options(&parsed, oscore)
+    } else {
+        legacy
+    };
     assert_eq!(
         bad_option_request(&parsed, oscore),
-        legacy_bad_option_request(&parsed, oscore),
+        expected,
         "{code:?}, {extra:?}, security active={}",
         oscore::is_active(oscore)
     );
     let (cached, uri) = super::request_options(&parsed, oscore);
+    assert_eq!(cached.request_tag, parsed.request_tag().next());
     assert_eq!(
         cached.proxy,
         parsed.proxy_uri().is_some() || parsed.proxy_scheme().is_some()
