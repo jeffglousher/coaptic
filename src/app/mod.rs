@@ -329,13 +329,10 @@ struct DeferredRow<
 }
 
 impl<K: OwnedToken, Snap: response::DeferredSnapshotSlot> DeferredRow<K, Snap> {
-    // A partial send can already have exposed a write result. Serve the
-    // immutable snapshot without consuming the caller's completion handle.
+    // A peer may request missing blocks before the caller retries a
+    // partially sent response. The snapshot and handle have separate lives.
     fn can_serve_followup(&self) -> bool {
-        self.completed
-            || (self.q_selectors.plain_stream
-                && !self.meta.request.is_safe()
-                && self.snapshot.is_some())
+        self.completed || (self.q_selectors.plain_stream && self.snapshot.is_some())
     }
 
     fn matches_followup(
@@ -2842,8 +2839,10 @@ where
     /// retry until its deadline; remote effects can already have happened. Never
     /// re-run durable work on a send failure. OSCORE sequences are never rewound.
     /// A bodyless repair for a tagged NON write receives 5.03 while its
-    /// deferred result is pending. Once the Q snapshot exists, it can be
-    /// repaired even if the caller still needs to retry completion.
+    /// deferred result is pending. Once a Q-Block2 snapshot exists for a
+    /// tagged NON write or a whole-body GET or FETCH without Observe,
+    /// matching repairs can use it before the caller retries completion.
+    /// Serving those requests leaves the handle and its deadline unchanged.
     /// Retries must preserve the retained body, ETag, code and options;
     /// an error or Valid response cannot replace that attempted representation.
     /// Initial Q-Block2 deferral retains at most ten ordered, equal-size selectors.
@@ -8814,7 +8813,7 @@ where
         .ok_or(Error::Block(BlockTransferError::NoTransfer))?;
     let active = transfer.deferred_q2_repair();
     if active && !followup {
-        // A partial deferred write may still have a retryable handle.
+        // A partially sent reply may still have a retryable handle.
         return Err(Error::Block(BlockTransferError::Saturated));
     }
     if active

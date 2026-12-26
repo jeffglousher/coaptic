@@ -1329,6 +1329,8 @@ fn check_interrupted_set(base: u32, paced: bool) {
                     .poll_with(2100, |_, _| panic!("repair redispatched"))
                     .unwrap();
                 if paced {
+                    let first = &server.transport().output[0];
+                    assert_eq!(decode(&first.bytes[..first.len]).unwrap().token(), repair);
                     packets(&mut server, &peer, 2, 3, 5);
                     assert_eq!(server.next_timeout(), Some(4100));
                     server.poll(4100).unwrap();
@@ -3121,6 +3123,117 @@ fn fetch_selection(repeated: bool, initial_repeated: bool) {
             }
             packets(&mut server, &peer, 10, 11, 6);
         });
+    }
+}
+
+#[test]
+fn deferred_fetch_repairs_a_partial_first_set_before_completion_retry() {
+    pending_read_repair(Code::FETCH);
+}
+
+#[test]
+fn deferred_get_repairs_a_partial_first_set_before_completion_retry() {
+    pending_read_repair(Code::GET);
+}
+
+fn pending_read_repair(method: Code) {
+    for protected in [false, true] {
+        if protected && !cfg!(feature = "oscore") {
+            continue;
+        }
+        for validator in [None, Some(&b"filter"[..])] {
+            for stop in [3, 9] {
+                let mut server = fixed_for(12000);
+                let mut peer = Peer::new(&mut server, protected);
+                let owner = Token::new(b"owner").unwrap();
+                let repair = Token::new(b"repair").unwrap();
+                let request = |peer: &mut Peer, mid, token, num, more| {
+                    let mut options = coaptic::message::OptionsBuilder::<10>::new();
+                    if let Some(tag) = validator {
+                        options.push(Opt::etag(tag)).unwrap();
+                    }
+                    options.push(Opt::uri_path("series")).unwrap();
+                    let format = ContentFormat::CBOR.encode();
+                    let payload = if method == Code::FETCH {
+                        options.push(Opt::content_format(&format)).unwrap();
+                        &b"selection"[..]
+                    } else {
+                        &[]
+                    };
+                    let values: [_; 7] = core::array::from_fn(|i| {
+                        BlockValue::new(num + i as u32, more, 5).unwrap().encode()
+                    });
+                    let count = if more { 1 } else { 10 - num as usize };
+                    for value in &values[..count] {
+                        options.push(Opt::q_block2(value)).unwrap();
+                    }
+                    peer.encode(
+                        &Message::new(Type::NonConfirmable, method, MessageId::new(mid))
+                            .with_token(token)
+                            .with_options(options.as_slice())
+                            .with_payload(payload),
+                    )
+                };
+                let reply = || {
+                    Response::content(&BODY)
+                        .etag(b"snapshot")
+                        .content_format(ContentFormat::OCTET_STREAM)
+                };
+                without_allocating(|| {
+                    server.transport_mut().incoming = Some(request(&mut peer, 1, owner, 0, true));
+                    #[cfg(feature = "oscore")]
+                    {
+                        peer.stream = peer.stream_binding(owner);
+                    }
+                    let mut handle = None;
+                    server
+                        .poll_with(10, |_, candidate| {
+                            handle = candidate;
+                            Response::deferred()
+                        })
+                        .unwrap();
+                    let handle = handle.unwrap();
+                    server.transport_mut().fail_at = Some(stop as usize + 1);
+                    assert!(matches!(
+                        server.complete(handle, reply(), 11),
+                        Err(coaptic::app::Error::Io(_))
+                    ));
+                    packets(&mut server, &peer, 0, stop, 5);
+                    assert_eq!(server.next_timeout(), Some(12010));
+
+                    for (mid, token, start, end, more) in [
+                        (2, repair, stop, 10, false),
+                        (3, Token::new(b"next").unwrap(), 10, 20, true),
+                        (4, Token::new(b"last").unwrap(), 20, 22, true),
+                    ] {
+                        server.transport_mut().incoming =
+                            Some(request(&mut peer, mid, token, start, more));
+                        server
+                            .poll_with(109 + u64::from(mid), |_, _| {
+                                panic!("partial deferred read redispatched at {start}")
+                            })
+                            .unwrap();
+                        for f in &server.transport().output[..server.transport().len] {
+                            assert_eq!(
+                                decode(&f.bytes[..f.len]).unwrap().token(),
+                                if more { owner } else { repair }
+                            );
+                        }
+                        packets(&mut server, &peer, start, end, 5);
+                        assert_eq!(server.next_timeout(), Some(12010));
+                    }
+                    assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 1);
+                    if stop == 9 {
+                        // Serving follow-ups must leave the local handle retryable.
+                        server.complete(handle, reply(), 200).unwrap();
+                        packets(&mut server, &peer, 0, 10, 5);
+                    }
+                    server.poll(12010).unwrap();
+                    assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 0);
+                    assert!(server.transport_mut().take().is_none());
+                });
+            }
+        }
     }
 }
 

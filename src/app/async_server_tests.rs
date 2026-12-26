@@ -630,7 +630,41 @@ fn check_cancelled_deferred_q2(stream: bool) {
 
 #[test]
 fn cancelled_initial_q2_stream_keeps_only_accepted_progress() {
-    static BODY: [u8; 176] = [42; 176];
+    static BODY: [u8; 176] = {
+        let mut bytes = [0; 176];
+        let mut i = 0;
+        while i < bytes.len() {
+            bytes[i] = i as u8;
+            i += 1;
+        }
+        bytes
+    };
+    struct Checked<'a>(Io<'a>);
+    impl DatagramTransport for Checked<'_> {
+        type Error = ();
+    }
+    impl AsyncDatagramIo for Checked<'_> {
+        async fn recv(&mut self, bytes: &mut [u8]) -> Result<(usize, Endpoint), ()> {
+            self.0.recv(bytes).await
+        }
+        async fn send(&mut self, peer: Endpoint, bytes: &[u8]) -> Result<usize, ()> {
+            let expected = self.0.accepted.get();
+            let sent = self.0.send(peer, bytes).await?;
+            let reply = crate::message::decode(bytes).unwrap();
+            let block = reply.q_block2().next().unwrap().unwrap();
+            assert_eq!(peer, PEER);
+            assert_eq!(reply.ty(), Type::NonConfirmable);
+            assert_eq!(reply.code(), Code::CONTENT);
+            assert_eq!(reply.token(), Token::new(b"stream").unwrap());
+            assert_eq!(block.num() as usize, expected);
+            assert_eq!(block.szx(), 0);
+            assert_eq!(block.more(), expected < 10);
+            assert_eq!(reply.payload(), &BODY[expected * 16..(expected + 1) * 16]);
+            assert_eq!(reply.size2(), Some(Ok(BODY.len() as u32)));
+            assert_eq!(reply.etag().next(), Some(&b"v1"[..]));
+            Ok(sent)
+        }
+    }
     for stop_after in [0, 3] {
         let ready = Cell::new(stop_after != 0);
         let accepted = Cell::new(0);
@@ -642,14 +676,15 @@ fn cancelled_initial_q2_stream_keeps_only_accepted_progress() {
         .allow_unprotected()
         .deterministic_for_tests()
         .route("q", get(|_| Response::content(&BODY).etag(b"v1")))
-        .bind(Io {
+        .bind(Checked(Io {
             ready: &ready,
             accepted: &accepted,
-        })
+        }))
         .unwrap();
         let q = BlockValue::new(0, true, 0).unwrap().encode();
         let options = [Opt::uri_path("q"), Opt::q_block2(&q)];
         let request = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(41))
+            .with_token(Token::new(b"stream").unwrap())
             .with_options(&options);
         let mut wire = [0; 64];
         let n = encode(&request, &mut wire).unwrap();
@@ -667,6 +702,13 @@ fn cancelled_initial_q2_stream_keeps_only_accepted_progress() {
         let slot = SlotId::from_index(0);
         if stop_after == 0 {
             assert!(app.engine.tx_body_transfer(slot).is_none());
+            assert!(app.engine.tx_body_payload(slot).is_none());
+            ready.set(true);
+            assert!(matches!(
+                once(app.progress_async(2010, &mut || Ok::<_, ()>(2010), &mut timer, 2110)),
+                Poll::Ready(Ok(()))
+            ));
+            assert_eq!(accepted.get(), 0);
             continue;
         }
         assert_eq!(
@@ -676,6 +718,7 @@ fn cancelled_initial_q2_stream_keeps_only_accepted_progress() {
         assert_eq!(app.next_timeout(), Some(2013));
         ready.set(true);
         for (now, total) in [(2013, 10), (4013, 11)] {
+            assert_eq!(app.next_timeout(), Some(now));
             assert!(matches!(
                 once(app.progress_async(now, &mut || Ok::<_, ()>(now), &mut timer, now + 100)),
                 Poll::Ready(Ok(()))
@@ -683,6 +726,7 @@ fn cancelled_initial_q2_stream_keeps_only_accepted_progress() {
             assert_eq!(accepted.get(), total);
         }
         assert!(app.engine.tx_body_transfer(slot).is_none());
+        assert!(app.engine.tx_body_payload(slot).is_none());
     }
 }
 

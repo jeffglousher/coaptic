@@ -151,6 +151,9 @@ poll sends one set, and a failed send resumes at the first unsent block.
 If Continue arrives during that retry interval, resume at the block
 containing the first unsent byte in the requested block size. Explicit
 repairs leave the stream cursor in place.
+If the first set stops partway through a deferred whole-body GET or
+FETCH, matching repairs and Continue can read the retained response
+while the application still holds its retryable completion handle.
 The original deferred deadline still releases the body and pending work.
 Verify both boundaries independently, including competing repairs,
 cancellation, OSCORE binding and expiry during a gap. Check Observe
