@@ -41,8 +41,9 @@ can release the partial upload on a Reset for its current report. Protected
 uploads retain their authenticated recovery path. The independent suite
 verified unprotected cancellation and slot reuse on the #883 tree with a
 shared token per upload. Distinct per-request tokens remain open. NON
-Q-Block1 clients check Continue against the current payload set even when
-success responses are enabled. Verify delayed and repeated Continue,
+Q-Block1 clients check Continue against the current payload set and use
+one randomized interval per upload when feedback is lost. Timer progress
+does not acknowledge data. Verify lost, delayed and repeated Continue,
 protected recovery and concurrent proxy-tagged uploads independently.
 
 For ordinary NON GET Q-Block2, a fresh-token Continue can resume a unique

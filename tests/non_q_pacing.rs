@@ -136,6 +136,16 @@ impl DatagramIo for Io {
     }
 }
 
+impl coaptic::storage::AsyncDatagramIo for Io {
+    async fn recv(&mut self, _: &mut [u8]) -> Result<(usize, Endpoint), Self::Error> {
+        std::future::pending().await
+    }
+
+    async fn send(&mut self, peer: Endpoint, bytes: &[u8]) -> Result<usize, Self::Error> {
+        DatagramIo::send(self, peer, bytes)
+    }
+}
+
 fn upload(request: Request<'_>) -> Response<'static> {
     DISPATCHES.with(|v| v.set(v.get() + 1));
     assert_eq!(request.body(), Some(&BODY[..LENGTH.with(Cell::get)]));
@@ -467,6 +477,58 @@ fn exercise_duplicate_continue(protected: bool) {
     });
 }
 
+#[test]
+fn non_q_lost_continue_advances_after_timeout_without_acknowledging_a_set() {
+    for protected in [false, cfg!(feature = "oscore")] {
+        let mut client = fixed();
+        let mut server = fixed();
+        protect(&mut client, &mut server, protected);
+        let mask = coaptic::message::NoResponse::SUPPRESS_5;
+        MASK.with(|v| v.set(mask));
+        LENGTH.with(|v| v.set(BODY.len()));
+        STATUS.with(|v| v.set(Code::CHANGED));
+        DISPATCHES.with(|v| v.set(0));
+        EFFECTS.with(|v| v.set(0));
+        without_allocating(|| {
+            let call = client
+                .put("upload")
+                .to(PEER)
+                .non()
+                .payload(&BODY)
+                .q_block1()
+                .request_tag(BodyTag::new(b"loss").unwrap())
+                .no_response(coaptic::message::NoResponse::new(mask))
+                .send(0)
+                .unwrap();
+            for (now, start, count) in [(0, 0, 10), (2000, 10, 10), (4000, 20, 10)] {
+                assert_eq!(
+                    deliver(&mut client, &mut server, now, protected, mask, start),
+                    count
+                );
+                let _lost = server.transport_mut().take().expect("Continue");
+                client.poll(now + 1999).unwrap();
+                assert_eq!(client.transport().len, 0);
+                client.poll(now + 2000).unwrap();
+                assert!(client.take_response(call).is_none());
+            }
+            assert_eq!(
+                deliver(&mut client, &mut server, 6000, protected, mask, 30),
+                2
+            );
+            client.transport_mut().incoming = server.transport_mut().take();
+            client.poll(6001).unwrap();
+            assert_eq!(
+                client.take_response(call).unwrap().unwrap().code(),
+                Code::CHANGED
+            );
+            assert_eq!(EFFECTS.with(Cell::get), 1);
+            assert_eq!(DISPATCHES.with(Cell::get), 1);
+            client.poll(9000).unwrap();
+            assert_eq!(client.transport().len, 0);
+        });
+    }
+}
+
 fn invalid_continues() -> [Option<coaptic::message::BlockValue>; 5] {
     use coaptic::message::BlockValue;
     [
@@ -751,6 +813,7 @@ fn non_q_pacing_missing_report_reissue_delays_next_set_and_recovers() {
 thread_local! {
     static RNG_OK: Cell<bool> = const { Cell::new(true) };
     static RNG_TOKEN: Cell<u64> = const { Cell::new(0) };
+    static JITTER: Cell<u32> = const { Cell::new(1000) };
 }
 fn entropy(out: &mut [u8]) -> bool {
     if !RNG_OK.with(Cell::get) {
@@ -758,7 +821,7 @@ fn entropy(out: &mut [u8]) -> bool {
     }
     out.fill(0);
     if out.len() == 4 {
-        out.copy_from_slice(&1000u32.to_be_bytes());
+        out.copy_from_slice(&JITTER.with(Cell::get).to_be_bytes());
     }
     if out.len() == 8 {
         let token = RNG_TOKEN.with(|v| {
@@ -772,6 +835,7 @@ fn entropy(out: &mut [u8]) -> bool {
 fn randomized() -> App<Buffers, Io, 1, true> {
     RNG_OK.with(|v| v.set(true));
     RNG_TOKEN.with(|v| v.set(0));
+    JITTER.with(|v| v.set(1000));
     App::with_resources(
         Resources::<Buffers>::new()
             .routes::<1>()
@@ -802,6 +866,71 @@ fn begin<S: AppStorage<Token = coaptic::message::Token>>(
 fn drain<S: AppStorage<Token = coaptic::message::Token>>(client: &mut Peer<S>) {
     while client.transport_mut().take().is_some() {}
 }
+#[test]
+fn non_q_pacing_keeps_one_randomized_interval_for_the_body() {
+    let mut client = randomized();
+    without_allocating(|| {
+        let call = begin(&mut client, 0);
+        drain(&mut client);
+        JITTER.with(|v| v.set(0));
+        client.poll(3000).unwrap();
+        assert_eq!(client.transport().len, 10);
+        drain(&mut client);
+        client.poll(5999).unwrap();
+        assert_eq!(client.transport().len, 0);
+        client.poll(6000).unwrap();
+        assert_eq!(client.transport().len, 10);
+        assert!(client.cancel(call));
+    });
+}
+
+#[test]
+fn non_q_lost_continue_async_waits_from_acceptance_and_stops_on_cancel() {
+    use std::future::{Future, pending};
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    struct Timer;
+    impl coaptic::platform::AsyncTimer for Timer {
+        async fn wait_until(&mut self, _: u64) {
+            pending().await
+        }
+    }
+    fn ready<T>(future: impl Future<Output = T>) -> T {
+        match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(value) => value,
+            Poll::Pending => panic!("immediate transport"),
+        }
+    }
+    let mut client = fixed();
+    without_allocating(|| {
+        let call = ready(
+            client
+                .put("upload")
+                .to(PEER)
+                .non()
+                .payload(&BODY)
+                .q_block1()
+                .request_tag(BodyTag::new(b"async").unwrap())
+                .send_async(0, || Ok::<_, ()>(90), &mut Timer),
+        )
+        .unwrap();
+        assert_eq!(client.transport().len, 10);
+        drain(&mut client);
+        assert_eq!(client.next_timeout(), Some(2090));
+        for (now, expected) in [(2089, 0), (2090, 10)] {
+            let mut clock = || Ok::<_, ()>(now + 10);
+            ready(client.progress_async(now, &mut clock, &mut Timer, now + 100)).unwrap();
+            assert_eq!(client.transport().len, expected);
+        }
+        assert_eq!(client.next_timeout(), Some(4100));
+        drain(&mut client);
+        assert!(client.cancel(call));
+        ready(client.progress_async(4100, &mut || Ok::<_, ()>(4100), &mut Timer, 4200)).unwrap();
+        assert_eq!(client.transport().len, 0);
+    });
+}
+
 #[test]
 fn non_q_pacing_sampled_upper_boundary_and_entropy_refusal_recover() {
     let mut client = randomized();

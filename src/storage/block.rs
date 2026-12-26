@@ -520,12 +520,13 @@ struct QWindow {
     control: QControl,
 }
 
-// The receiver's cached Continue, a notification MID and an ordinary
-// sender's deadline are mutually exclusive. Static backing stays independent.
+// Receive feedback, upload pacing and response retention are mutually
+// exclusive. Static backing stays independent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum QControl {
     None,
     Continue { trigger: u32, ack: u32 },
+    Upload { interval_ms: u32 },
     Notification(crate::message::MessageId),
     Plain { deadline: u64, header_len: u16 },
     // The full request could not be retained. A different check value
@@ -1284,6 +1285,23 @@ impl<T: OwnedToken> BlockTransfer<T> {
     pub(crate) fn q_continue_for(&self, num: u32) -> Option<u32> {
         match self.q?.control {
             QControl::Continue { trigger, ack } if trigger == num => Some(ack),
+            _ => None,
+        }
+    }
+
+    // RFC 9177 §7.2 uses one NON_TIMEOUT_RANDOM for the entire upload.
+    pub(crate) fn set_q1_pacing(&mut self, interval_ms: u32) {
+        debug_assert_eq!(self.role, BlockRole::OutgoingQBlock1);
+        self.q.as_mut().expect("outgoing Q window").control = QControl::Upload { interval_ms };
+    }
+
+    pub(crate) fn q1_pacing_interval(&self) -> Option<u32> {
+        let q = self.q.as_ref()?;
+        if self.complete || q.mask != (1u16 << BlockTransfer::MAX_PAYLOADS) - 1 {
+            return None;
+        }
+        match q.control {
+            QControl::Upload { interval_ms } => Some(interval_ms),
             _ => None,
         }
     }
