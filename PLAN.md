@@ -1,6 +1,6 @@
 # Project plan
 
-Updated 2026-12-25 UTC. Full-time adoption depends on predictable timing under
+Updated 2026-12-26 UTC. Full-time adoption depends on predictable timing under
 changing load, followed by CPU per verified completion, equivalent blockwise
 memory and sustained stability. Track implementation and comparison work in
 [#650](https://github.com/jeffglousher/coaptic/issues/650) and remaining device
@@ -32,9 +32,9 @@ handling. It also includes separate RX/TX body capacities, static response
 backing and storage reuse in App and OSCORE. The transport boundary is
 unchanged.
 
-The current batch addresses ordinary NON GET Q-Block2 continuations. A
-fresh-token Continue can resume a unique retained response with one TX
-slot. A repair uses its own token. Cross-token matching requires a complete
+For ordinary NON GET Q-Block2, a fresh-token Continue can resume a unique
+retained response with one TX slot. A repair uses its own token.
+Cross-token matching requires a complete
 selection and retained reply metadata. Plain GET selections stream their
 options in order. Immediate replies retain only Location and Echo alongside
 the key because the transfer already owns the other metadata. Byte-backed
@@ -61,11 +61,19 @@ and checked concurrent downloads across resource changes, repeated
 options and full body slots. Keep frozen refusal expectations separate
 from successful service of a complete snapshot. If a full slot cannot
 store a long key, a differing option checksum can exclude that owner.
-Equality alone cannot authorize a fresh token. Independent loopback checks
-covered mixed oversized selections and changed-handler retries. Next,
-recheck selection changes on an original token and deferred Request-Tag
-admission. Track the protected 16-option capacity separately. Verify both network
-directions and keep unresolved peer and adapter cases visible.
+Equality alone cannot authorize a fresh token. Independent checks through
+523ec4c covered original-token selection changes, deferred Request-Tag
+admission and expiry. Track the protected 16-option capacity separately.
+
+The managed EDHOC batch follows 83cdd2c. A matching 2.04 ACK with a
+payload but no Content-Format stops retries without advancing authentication
+or extending the response deadline. An empty ACK after message 3 still
+requires a separate message 4. Local checks cover sync and native async
+polling, timeout and fresh authentication. Next, compare delivered and withheld
+ACKs on the managed path with independent wire evidence. Keep sequential
+interoperability open until the original peers complete message 4 and a
+verified protected operation. Check both network directions.
+
 Qualification and comparative leadership remain open. After correctness,
 measure changing-load timing and jitter before CPU, memory and sustained
 stability under [#650](https://github.com/jeffglousher/coaptic/issues/650).

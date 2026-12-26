@@ -1311,10 +1311,16 @@ where
                 {
                     return false;
                 }
-                let format = message
-                    .content_format()
-                    .and_then(Result::ok)
-                    .map(|format| format.get());
+                let candidate = recovery.as_ref().is_some_and(CoapRecovery::has_candidate);
+                let format = message.content_format();
+                // Let the provisioner correlate a delivery ACK even when the
+                // missing format prevents it from consuming the EDHOC payload.
+                let unlabelled_ack = candidate
+                    && message.ty() == Type::Acknowledgement
+                    && message.code() == crate::message::Code::CHANGED
+                    && !message.payload().is_empty()
+                    && format.is_none();
+                let format = format.and_then(Result::ok).map(|format| format.get());
                 let mut echoes = message
                     .options()
                     .filter(|option| option.number() == OptionNumber::ECHO);
@@ -1324,7 +1330,7 @@ where
                         .next()
                         .is_some_and(|option| (1..=40).contains(&option.value().len()))
                     && echoes.next().is_none()
-                    && recovery.as_ref().is_some_and(CoapRecovery::has_candidate);
+                    && candidate;
                 (message.code() == crate::message::Code::POST
                     && format == Some(65)
                     && message
@@ -1336,12 +1342,12 @@ where
                         || message.code().is_client_error()
                         || message.code().is_server_error())
                         && format == Some(64))
+                    || unlabelled_ack
                     || echo_challenge
                     || recovery.as_ref().is_some_and(|recovery| {
                         recovery.owns_error_response(&io.bytes[..len], from, now_ms)
                     })
-                    || (message.code().is_empty()
-                        && recovery.as_ref().is_some_and(CoapRecovery::has_candidate))
+                    || (message.code().is_empty() && candidate)
             });
             if from != *endpoint {
                 io.queued = None;
