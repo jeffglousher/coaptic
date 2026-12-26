@@ -6017,9 +6017,10 @@ where
             )
         }
         BlockRole::OutgoingQBlock1 => {
-            let paced = ty == Type::NonConfirmable
-                && no_response.is_some_and(|mask| mask.suppresses(Code::CONTINUE));
-            if paced {
+            // A delayed NON Continue can still match the upload token after
+            // the next set was sent. Only the current set can grant credit,
+            // whether or not No-Response also permits timer progression.
+            if ty == Type::NonConfirmable {
                 if let Some(q) = q_ack {
                     if transfer
                         .window_base()

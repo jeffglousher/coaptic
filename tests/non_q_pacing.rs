@@ -1,4 +1,4 @@
-//! NON Q1 success suppression uses finite pacing, never timer acknowledgements.
+//! NON Q1 progression by Continue or bounded pacing with success suppression.
 use coaptic::app::AppStorage;
 use coaptic::message::decode;
 use coaptic::resources::Resources;
@@ -396,6 +396,122 @@ fn response_with_q(
     }
     reply
 }
+
+#[test]
+fn non_q_duplicate_continue_preserves_the_next_window_and_completes_once() {
+    exercise_duplicate_continue(false);
+    #[cfg(feature = "oscore")]
+    exercise_duplicate_continue(true);
+}
+
+fn exercise_duplicate_continue(protected: bool) {
+    let mut client = fixed();
+    let mut server = fixed();
+    protect(&mut client, &mut server, protected);
+    let mask = coaptic::message::NoResponse::SUPPRESS_5;
+    MASK.with(|v| v.set(mask));
+    LENGTH.with(|v| v.set(BODY.len()));
+    STATUS.with(|v| v.set(Code::CHANGED));
+    DISPATCHES.with(|v| v.set(0));
+    EFFECTS.with(|v| v.set(0));
+    without_allocating(|| {
+        let call = client
+            .put("upload")
+            .to(PEER)
+            .non()
+            .payload(&BODY)
+            .q_block1()
+            .request_tag(BodyTag::new(b"window").unwrap())
+            .no_response(coaptic::message::NoResponse::new(mask))
+            .send(0)
+            .unwrap();
+        assert_eq!(deliver(&mut client, &mut server, 0, protected, mask, 0), 10);
+        let first = server.transport_mut().take().unwrap();
+        client.transport_mut().incoming = Some(first);
+        client.poll(1).unwrap();
+        let middle = client.transport().output[0];
+        assert_eq!(
+            deliver(&mut client, &mut server, 1, protected, mask, 10),
+            10
+        );
+
+        // The first Continue is duplicated while the next is in flight.
+        client.transport_mut().incoming = Some(first);
+        client.poll(2).unwrap();
+        assert_eq!(client.transport_mut().len, 0);
+        assert!(client.take_response(call).is_none());
+        if !protected {
+            // A future NUM also cannot displace the genuine Continue for 19.
+            client.transport_mut().incoming =
+                Some(response_to(middle, false, Code::CONTINUE, Some(29)));
+            client.poll(3).unwrap();
+            assert_eq!(client.transport_mut().len, 0);
+            assert!(client.take_response(call).is_none());
+        }
+        for (now, start, count) in [(4, 20, 10), (5, 30, 2)] {
+            client.transport_mut().incoming = server.transport_mut().take();
+            client.poll(now).unwrap();
+            assert_eq!(
+                deliver(&mut client, &mut server, now, protected, mask, start),
+                count
+            );
+        }
+        client.transport_mut().incoming = server.transport_mut().take();
+        client.poll(6).unwrap();
+        assert_eq!(
+            client.take_response(call).unwrap().unwrap().code(),
+            Code::CHANGED
+        );
+        assert_eq!(DISPATCHES.with(Cell::get), 1);
+        assert_eq!(EFFECTS.with(Cell::get), 1);
+    });
+}
+
+fn invalid_continues() -> [Option<coaptic::message::BlockValue>; 5] {
+    use coaptic::message::BlockValue;
+    [
+        Some(BlockValue::new(19, true, 6).unwrap()),
+        Some(BlockValue::new(8, true, 6).unwrap()),
+        None,
+        Some(BlockValue::new(9, true, 5).unwrap()),
+        Some(BlockValue::new(9, false, 6).unwrap()),
+    ]
+}
+
+#[test]
+fn non_q_invalid_continue_cannot_credit_or_retire_a_set_with_success_enabled() {
+    for protected in [false, cfg!(feature = "oscore")] {
+        for q in invalid_continues() {
+            let mut client = fixed();
+            let mut server = fixed();
+            protect(&mut client, &mut server, protected);
+            without_allocating(|| {
+                let call = client
+                    .put("upload")
+                    .to(PEER)
+                    .non()
+                    .payload(&BODY)
+                    .q_block1()
+                    .request_tag(BodyTag::new(b"window").unwrap())
+                    .send(0)
+                    .unwrap();
+                let mut last = Frame::default();
+                for _ in 0..10 {
+                    last = client.transport_mut().take().unwrap();
+                }
+                client.transport_mut().incoming =
+                    Some(response_with_q(last, protected, Code::CONTINUE, q));
+                client.poll(1000).unwrap();
+                assert_eq!(client.transport_mut().len, 0);
+                assert!(client.take_response(call).is_none());
+                client.poll(1999).unwrap();
+                assert_eq!(client.transport_mut().len, 0);
+                assert!(client.cancel(call));
+            });
+        }
+    }
+}
+
 #[test]
 fn non_q_pacing_optional_continue_rearms_and_stale_continue_cannot_advance() {
     for protected in [false, cfg!(feature = "oscore")] {
@@ -992,15 +1108,8 @@ fn non_q_pacing_clock_saturation_never_grants_same_tick_send_credit() {
 
 #[test]
 fn non_q_pacing_invalid_continue_cannot_retire_or_credit_current_set() {
-    use coaptic::message::BlockValue;
     for protected in [false, cfg!(feature = "oscore")] {
-        for q in [
-            Some(BlockValue::new(19, true, 6).unwrap()),
-            Some(BlockValue::new(8, true, 6).unwrap()),
-            None,
-            Some(BlockValue::new(9, true, 5).unwrap()),
-            Some(BlockValue::new(9, false, 6).unwrap()),
-        ] {
+        for q in invalid_continues() {
             let mut client = fixed();
             let mut server = fixed();
             protect(&mut client, &mut server, protected);

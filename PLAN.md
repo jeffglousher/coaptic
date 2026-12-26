@@ -38,8 +38,12 @@ payload uses the selected upload for recovery. The raw RX slot API still
 reserves one upload per peer and first tag. An unprotected client resets
 a valid Q-Block1 missing-block report for a forgotten token. The server
 can release the partial upload on a Reset for its current report. Protected
-uploads retain their authenticated recovery path. Verify cancellation,
-delayed Resets, concurrent proxy-tagged uploads and slot reuse independently.
+uploads retain their authenticated recovery path. The independent suite
+verified unprotected cancellation and slot reuse on the #883 tree with a
+shared token per upload. Distinct per-request tokens remain open. NON
+Q-Block1 clients check Continue against the current payload set even when
+success responses are enabled. Verify delayed and repeated Continue,
+protected recovery and concurrent proxy-tagged uploads independently.
 
 For ordinary NON GET Q-Block2, a fresh-token Continue can resume a unique
 retained response with one TX slot. A repair uses its own token.
