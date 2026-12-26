@@ -73,9 +73,15 @@ advancing authentication or extending the response deadline. Withheld
 and mismatched ACKs preserved retries. An empty ACK after message 3
 still requires a separate message 4.
 
-Next, verify sequential EDHOC in both directions with the original
-independent peers. Keep the aiocoap exchange open until message 4 and a
-protected operation complete. The managed checks used Coaptic at both ends.
+The direct UDP example now reserves all four possible initiator Message
+IDs, including the initial Echo retry and a final error. Local loopback
+covered loss of message 3 or 4 and one authorized PUT after recovery.
+The direct and managed controls used Coaptic at both ends.
+
+Verify sequential EDHOC in both directions with the original independent
+peers. Keep the stock aiocoap exchange open until message 4 and a protected
+operation complete. Check the direct example separately from the managed
+ACK results.
 
 Qualification and comparative leadership remain open. After correctness,
 measure changing-load timing and jitter before CPU, memory and sustained

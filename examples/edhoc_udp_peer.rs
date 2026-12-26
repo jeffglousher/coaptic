@@ -30,9 +30,12 @@ use coaptic::{App, Code, ContentFormat, Endpoint, Response, profiles};
 const REQUEST: &[u8] = b"coaptic-edhoc-udp-request\x00\xff";
 const RESPONSE: &[u8] = b"coaptic-edhoc-udp-response\xff\x00";
 const CAPACITY: usize = 1280;
+// The initiator can send message 1, its Echo retry, message 3 and an
+// error after message 4. Each owns a distinct MID for the exchange lifetime.
+const BOOTSTRAP_MIDS: usize = 4;
 
 thread_local! {
-    static RESERVED: Cell<[Option<MessageId>; 2]> = const { Cell::new([None; 2]) };
+    static RESERVED: Cell<[Option<MessageId>; BOOTSTRAP_MIDS]> = const { Cell::new([None; BOOTSTRAP_MIDS]) };
 }
 
 fn entropy(bytes: &mut [u8]) -> bool {
@@ -93,7 +96,7 @@ struct QueuedIo {
     udp: UdpSocketIo<[u8; CAPACITY + 1]>,
     bytes: [u8; CAPACITY],
     queued: Option<(usize, Endpoint)>,
-    reserved: [Option<MessageId>; 2],
+    reserved: [Option<MessageId>; BOOTSTRAP_MIDS],
     cache_live: bool,
 }
 
@@ -103,7 +106,7 @@ impl QueuedIo {
             udp: UdpSocketIo::new(socket, [0; CAPACITY + 1])?,
             bytes: [0; CAPACITY],
             queued: None,
-            reserved: [None; 2],
+            reserved: [None; BOOTSTRAP_MIDS],
             cache_live: true,
         })
     }
@@ -414,6 +417,88 @@ mod tests {
         socket
     }
 
+    fn bootstrap_io() -> QueuedIo {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        QueuedIo::new(socket).unwrap()
+    }
+
+    fn challenge_first_request(io: &mut QueuedIo, client: Endpoint) {
+        let mut bytes = [0; CAPACITY];
+        let (len, from) = io.receive(&mut bytes).unwrap().unwrap();
+        assert_eq!(from, client);
+        let first = decode(&bytes[..len]).unwrap();
+        let mut challenge = [0; 64];
+        let len = Message::new(
+            Type::Acknowledgement,
+            Code::UNAUTHORIZED,
+            first.message_id(),
+        )
+        .with_token(first.token())
+        .with_options(&[Opt::echo(b"reachability")])
+        .encode(&mut challenge)
+        .unwrap();
+        io.send(from, &challenge[..len]).unwrap();
+    }
+
+    #[test]
+    fn echo_retry_keeps_room_for_message_three_and_a_final_error() {
+        use coaptic::provisioning::{Error, PeerErrorCode, PollError};
+
+        for allow_final in [true, false] {
+            let mut ci = bootstrap_io();
+            let mut si = bootstrap_io();
+            let client_addr = ci.udp.socket().local_addr().unwrap();
+            let server_addr = si.udp.socket().local_addr().unwrap();
+            let a = identity(1, 0);
+            let b = identity(2, 1);
+            let mut client =
+                CoapProvisioner::start(&a, b.peer(), server_addr.into(), 0, entropy).unwrap();
+            let mut server = CoapProvisioner::listen(&b, a.peer(), client_addr.into(), 0);
+            client.flush(&mut BootstrapIo(&mut ci), 0).unwrap();
+            challenge_first_request(&mut si, client_addr.into());
+            client
+                .poll(&mut BootstrapIo(&mut ci), 1, entropy, |_| false)
+                .unwrap();
+            let trust_a = |p: &coaptic::provisioning::Principal| *p == a.peer().principal();
+            let trust_b = |p: &coaptic::provisioning::Principal| *p == b.peer().principal();
+            server
+                .poll(&mut BootstrapIo(&mut si), 2, entropy, trust_a)
+                .unwrap();
+            client
+                .poll(&mut BootstrapIo(&mut ci), 3, entropy, trust_b)
+                .expect("message 3 after the Echo retry");
+            server
+                .poll(&mut BootstrapIo(&mut si), 4, entropy, trust_a)
+                .unwrap();
+            let result = client.poll(&mut BootstrapIo(&mut ci), 5, entropy, |p| {
+                allow_final && trust_b(p)
+            });
+            if allow_final {
+                assert_eq!(result.unwrap(), Status::Complete);
+                assert!(client.take_session().is_some());
+                assert!(server.take_session().is_some());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(PollError::Provisioning(Error::Unauthorized))
+                ));
+                assert!(client.take_session().is_none());
+                assert!(matches!(
+                    server.poll(&mut BootstrapIo(&mut si), 6, entropy, trust_a),
+                    Err(PollError::PeerAbort(PeerErrorCode::Unspecified))
+                ));
+                assert!(server.take_session().is_none());
+            }
+            assert_eq!(
+                ci.reserved.iter().flatten().count(),
+                if allow_final { 3 } else { 4 }
+            );
+        }
+    }
+
     #[test]
     fn protected_reserved_path_and_empty_ack_are_app_traffic() {
         let options = [
@@ -472,18 +557,25 @@ mod tests {
         let receiver = socket();
         let destination = Endpoint::from(receiver.local_addr().unwrap());
         let mut io = QueuedIo::new(socket()).unwrap();
-        let mid = MessageId::new(61);
+        let mid = MessageId::new(u16::MAX - 1);
         let mut bytes = [0; CAPACITY];
         let options = [
             Opt::new(OptionNumber::URI_PATH, b".well-known"),
             Opt::new(OptionNumber::URI_PATH, b"edhoc"),
         ];
-        let len = Message::con(Code::POST, mid, Token::EMPTY)
-            .with_options(&options)
-            .with_payload(b"bootstrap")
-            .encode(&mut bytes)
-            .unwrap();
-        assert_eq!(io.send(destination, &bytes[..len]).unwrap(), len);
+        for offset in [0, 2, 1, 3, 4, 0] {
+            let len = Message::con(Code::POST, mid.wrapping_add(offset), Token::EMPTY)
+                .with_options(&options)
+                .with_payload(b"bootstrap")
+                .encode(&mut bytes)
+                .unwrap();
+            let sent = io.send(destination, &bytes[..len]);
+            if offset == 4 {
+                assert_eq!(sent.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            } else {
+                assert_eq!(sent.unwrap(), len);
+            }
+        }
         let len = Message::con(Code::POST, mid, Token::EMPTY)
             .with_options(&[Opt::new(OptionNumber::OSCORE, &[9, 0, 1])])
             .with_payload(b"ciphertext")
