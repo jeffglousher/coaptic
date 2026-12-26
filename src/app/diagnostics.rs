@@ -94,6 +94,7 @@ impl Reason {
             | Error::ObserveCancellationAmbiguous
             | Error::RequestTagInUse => Self::LocalState,
             Error::ConditionalUploadUnsupported
+            | Error::DistinctQBlock1Unsupported
             | Error::NoResponseUploadUnsupported
             | Error::NoResponseObserveUnsupported
             | Error::ObserveMethodUnsupported

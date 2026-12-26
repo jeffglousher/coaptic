@@ -91,6 +91,7 @@ struct Io {
     refuse: bool,
     fail_after: Option<usize>,
     entropy: bool,
+    pause_send: bool,
 }
 impl Io {
     fn take(&mut self) -> Option<Frame> {
@@ -145,6 +146,9 @@ impl coaptic::storage::AsyncDatagramIo for Io {
     }
 
     async fn send(&mut self, peer: Endpoint, bytes: &[u8]) -> Result<usize, Self::Error> {
+        if self.pause_send {
+            std::future::pending::<()>().await;
+        }
         DatagramIo::send(self, peer, bytes)
     }
 }
@@ -874,6 +878,576 @@ fn begin<S: AppStorage<Token = coaptic::message::Token>>(
 fn drain<S: AppStorage<Token = coaptic::message::Token>>(client: &mut Peer<S>) {
     while client.transport_mut().take().is_some() {}
 }
+
+fn missing(frame: Frame, num: u8, mid: u16) -> Frame {
+    use coaptic::message::{ContentFormat, Message, MessageId, Opt, Type, encode};
+    let token = decode(&frame.bytes[..frame.len]).unwrap().token();
+    let cf = ContentFormat::MISSING_BLOCKS.encode();
+    let opts = [Opt::content_format(&cf)];
+    let payload = [num];
+    let report = Message::new(
+        Type::NonConfirmable,
+        Code::REQUEST_ENTITY_INCOMPLETE,
+        MessageId::new(mid),
+    )
+    .with_token(token)
+    .with_options(&opts)
+    .with_payload(&payload);
+    let mut reply = Frame {
+        peer: frame.peer,
+        ..Frame::default()
+    };
+    reply.len = encode(&report, &mut reply.bytes).unwrap();
+    reply
+}
+
+#[test]
+fn distinct_q1_each_received_token_can_repair_and_complete_the_upload() {
+    let mut data = [0; 2305];
+    for (num, part) in data.chunks_mut(1024).enumerate() {
+        part.fill(num as u8);
+    }
+    for build in [fixed, randomized] {
+        let mut client = build();
+        without_allocating(|| {
+            for gap in 0..3 {
+                for position in (0..3).filter(|&i| i != gap) {
+                    let call = client
+                        .put("upload")
+                        .to(PEER)
+                        .non()
+                        .payload(&data)
+                        .q_block1_distinct_tokens()
+                        .request_tag(BodyTag::new(b"body").unwrap())
+                        .send(0)
+                        .unwrap();
+                    assert_eq!(client.transport().len, 3);
+                    let mut frames = [Frame::default(); 4];
+                    for i in 0..4 {
+                        if i == 3 {
+                            let report = missing(frames[position], gap as u8, 90);
+                            for now in [1, 2] {
+                                client.transport_mut().incoming = Some(report);
+                                client.poll(now).unwrap();
+                                assert_eq!(client.transport().len, 1);
+                            }
+                        }
+                        let frame = client.transport_mut().take().unwrap();
+                        let packet = decode(&frame.bytes[..frame.len]).unwrap();
+                        let num = if i == 3 { gap } else { i };
+                        assert_eq!(packet.q_block1().unwrap().unwrap().num(), num as u32);
+                        assert_eq!(packet.size1(), Some(Ok(data.len() as u32)));
+                        assert_eq!(packet.request_tag().next(), Some(b"body".as_slice()));
+                        assert_eq!(packet.payload(), data.chunks(1024).nth(num).unwrap());
+                        if i == 0 {
+                            assert_eq!(packet.token(), call.token());
+                        }
+                        for prior in &frames[..i] {
+                            let old = decode(&prior.bytes[..prior.len]).unwrap();
+                            assert_ne!(old.message_id(), packet.message_id());
+                            assert_ne!(old.token(), packet.token());
+                        }
+                        frames[i] = frame;
+                    }
+                    client.transport_mut().incoming =
+                        Some(response_to(frames[position], false, Code::CHANGED, None));
+                    client.poll(3).unwrap();
+                    let response = client.take_response(call).unwrap().unwrap();
+                    assert_eq!(response.code(), Code::CHANGED);
+                    assert_eq!(response.token(), Some(call.token()));
+                    assert!(!client.cancel(call));
+                    assert_eq!(client.transport().len, 0);
+                }
+            }
+        });
+    }
+}
+#[test]
+fn distinct_q1_two_live_peers_isolate_tokens_and_report_ids() {
+    let mut client = fixed();
+    let other = Endpoint::v4([192, 0, 2, 3], 5683);
+    let start = |client: &mut App<Buffers, Io, 1, true>, peer| {
+        let call = client
+            .put("upload")
+            .to(peer)
+            .non()
+            .payload(&BODY[..2305])
+            .q_block1_distinct_tokens()
+            .request_tag(BodyTag::new(b"x").unwrap())
+            .send(0)
+            .unwrap();
+        let report = missing(client.transport().output[1], 0, 71);
+        drain(client);
+        (call, report)
+    };
+    without_allocating(|| {
+        let (first, a) = start(&mut client, PEER);
+        let (second, b) = start(&mut client, other);
+        client.transport_mut().incoming = Some(Frame { peer: other, ..a });
+        client.poll(1).unwrap();
+        let reset = client.transport_mut().take().unwrap();
+        assert_eq!(reset.peer, other);
+        assert!(decode(&reset.bytes[..reset.len]).unwrap().is_empty_rst());
+        for report in [a, b] {
+            client.transport_mut().incoming = Some(report);
+            client.poll(2).unwrap();
+            let repair = client.transport_mut().take().unwrap();
+            assert_eq!(repair.peer, report.peer);
+            assert_eq!(
+                decode(&repair.bytes[..repair.len])
+                    .unwrap()
+                    .q_block1()
+                    .unwrap()
+                    .unwrap()
+                    .num(),
+                0
+            );
+            assert_eq!(client.transport().len, 0);
+        }
+        assert!(client.cancel(first));
+        assert!(client.cancel(second));
+    });
+}
+
+#[test]
+fn distinct_q1_qblock2_response_keeps_only_the_replying_payload_token() {
+    use coaptic::message::{BlockValue, Message, MessageId, Opt, OptionNumber, Type, encode};
+    let mut client = fixed();
+    without_allocating(|| {
+        let call = client
+            .put("upload")
+            .to(PEER)
+            .non()
+            .payload(&BODY[..2305])
+            .q_block1_distinct_tokens()
+            .q_block2()
+            .request_tag(BodyTag::new(b"reply").unwrap())
+            .send(0)
+            .unwrap();
+        let first = client.transport().output[0];
+        let other = client.transport().output[1];
+        let last = client.transport().output[2];
+        drain(&mut client);
+        let fragment = |request: Frame, mid, num, byte| {
+            let q = BlockValue::new(num, num != 2, 0).unwrap().encode();
+            let options = [
+                Opt::etag(b"v1"),
+                Opt::new(OptionNumber::SIZE2, &[48]),
+                Opt::q_block2(&q),
+            ];
+            let payload = [byte; 16];
+            let response = Message::new(Type::NonConfirmable, Code::CHANGED, MessageId::new(mid))
+                .with_token(decode(&request.bytes[..request.len]).unwrap().token())
+                .with_options(&options)
+                .with_payload(&payload);
+            let mut frame = Frame::default();
+            frame.len = encode(&response, &mut frame.bytes).unwrap();
+            frame
+        };
+        client.transport_mut().incoming = Some(fragment(last, 40, 0, 1));
+        client.poll(1).unwrap();
+        assert!(client.take_response(call).is_none());
+        client.transport_mut().incoming = Some(fragment(other, 41, 1, 9));
+        client.poll(2).unwrap();
+        assert!(client.take_response(call).is_none());
+        client.transport_mut().incoming = Some(fragment(first, 43, 1, 9));
+        client.poll(2).unwrap();
+        assert!(client.take_response(call).is_none());
+        client.transport_mut().incoming = Some(fragment(last, 42, 2, 3));
+        client.poll(3).unwrap();
+        assert!(client.take_response(call).is_none());
+        let due = 3 + u64::from(coaptic::message::QBlockTransmission::NON_RECEIVE_TIMEOUT_MS);
+        client.poll(due).unwrap();
+        let repair = client.transport_mut().take().expect("one missing fragment");
+        let packet = decode(&repair.bytes[..repair.len]).unwrap();
+        assert_eq!(
+            packet.token(),
+            decode(&last.bytes[..last.len]).unwrap().token()
+        );
+        let mut selectors = packet.q_block2();
+        assert_eq!(selectors.next(), Some(BlockValue::new(1, false, 0)));
+        assert!(selectors.next().is_none());
+        client.transport_mut().incoming = Some(fragment(last, 44, 1, 2));
+        client.poll(due + 1).unwrap();
+        let response = client
+            .take_response(call)
+            .expect("whole Q-Block2 reply")
+            .unwrap();
+        assert_eq!(response.token(), Some(call.token()));
+        let mut expected = [1; 48];
+        expected[16..32].fill(2);
+        expected[32..].fill(3);
+        assert_eq!(response.body(), Some(expected.as_slice()));
+    });
+}
+
+#[test]
+fn distinct_q1_paces_every_set_without_continue() {
+    let mut client = fixed();
+    without_allocating(|| {
+        let call = client
+            .put("upload")
+            .to(PEER)
+            .non()
+            .payload(&BODY)
+            .q_block1_distinct_tokens()
+            .request_tag(BodyTag::new(b"pace").unwrap())
+            .send(0)
+            .unwrap();
+        let mut tokens = [None; 32];
+        for (index, count) in [10, 10, 10, 2].into_iter().enumerate() {
+            if index > 0 {
+                let due = 2000 * index as u64;
+                assert_eq!(client.next_timeout(), Some(due));
+                client.poll(due).unwrap();
+            }
+            assert_eq!(client.transport().len, count);
+            for offset in 0..count {
+                let frame = client.transport_mut().take().unwrap();
+                let packet = decode(&frame.bytes[..frame.len]).unwrap();
+                let num = index * 10 + offset;
+                assert_eq!(packet.q_block1().unwrap().unwrap().num(), num as u32);
+                assert!(!tokens[..num].contains(&Some(packet.token())));
+                tokens[num] = Some(packet.token());
+            }
+        }
+        assert!(client.cancel(call));
+    });
+}
+
+#[test]
+fn distinct_q1_reordered_loss_and_repair_complete_between_apps() {
+    let mut client = randomized();
+    let mut server = fixed();
+    LENGTH.with(|v| v.set(2305));
+    MASK.with(|v| v.set(16));
+    EFFECTS.with(|v| v.set(0));
+    DISPATCHES.with(|v| v.set(0));
+    without_allocating(|| {
+        let call = client
+            .put("upload")
+            .to(PEER)
+            .non()
+            .payload(&BODY[..2305])
+            .q_block1_distinct_tokens()
+            .request_tag(BodyTag::new(b"pair").unwrap())
+            .no_response(coaptic::message::NoResponse::new(16))
+            .send(0)
+            .unwrap();
+        for pos in [2, 0] {
+            server.transport_mut().incoming = Some(client.transport().output[pos]);
+            server.poll(1).unwrap();
+        }
+        drain(&mut client);
+        server.poll(4001).unwrap();
+        let report = server.transport_mut().take().unwrap();
+        assert_eq!(
+            decode(&report.bytes[..report.len]).unwrap().code(),
+            Code::REQUEST_ENTITY_INCOMPLETE
+        );
+        client.transport_mut().incoming = Some(report);
+        client.poll(4002).unwrap();
+        assert_eq!(deliver(&mut client, &mut server, 4003, false, 16, 1), 1);
+        assert_eq!(DISPATCHES.with(Cell::get), 1);
+        assert_eq!(EFFECTS.with(Cell::get), 1);
+        client.transport_mut().incoming = server.transport_mut().take();
+        client.poll(4004).unwrap();
+        let response = client.take_response(call).unwrap().unwrap();
+        assert_eq!(response.code(), Code::CHANGED);
+        assert_eq!(response.token(), Some(call.token()));
+    });
+}
+
+#[test]
+fn distinct_q1_refuses_incompatible_modes_before_send() {
+    let mut client = fixed();
+    let tag = BodyTag::new(b"tag").unwrap();
+    assert_eq!(
+        client
+            .put("upload")
+            .to(PEER)
+            .payload(&BODY)
+            .q_block1_distinct_tokens()
+            .request_tag(tag)
+            .send(0),
+        Err(coaptic::app::Error::DistinctQBlock1Unsupported)
+    );
+    #[cfg(feature = "oscore")]
+    {
+        client.set_oscore(&mut Some(context(&[1], &[2]))).unwrap();
+        assert_eq!(
+            client
+                .put("upload")
+                .to(PEER)
+                .non()
+                .payload(&BODY)
+                .q_block1_distinct_tokens()
+                .request_tag(tag)
+                .send(0),
+            Err(coaptic::app::Error::DistinctQBlock1Unsupported)
+        );
+    }
+    assert_eq!(client.transport().len, 0);
+    let call = begin(&mut client, 1);
+    assert_eq!(client.transport().len, 10);
+    assert!(client.cancel(call));
+}
+
+#[test]
+fn distinct_q1_completed_call_reserves_tokens_until_collection() {
+    let mut client = randomized();
+    let start = |client: &mut App<Buffers, Io, 1, true>, tag: &[u8]| {
+        client
+            .put("upload")
+            .to(PEER)
+            .non()
+            .payload(&BODY[..2305])
+            .q_block1_distinct_tokens()
+            .request_tag(BodyTag::new(tag).unwrap())
+            .send(0)
+            .unwrap()
+    };
+    without_allocating(|| {
+        let old = start(&mut client, b"one");
+        let first = client.transport().output[0];
+        let earlier = client.transport().output[1];
+        drain(&mut client);
+        client.transport_mut().incoming = Some(response_to(first, false, Code::CHANGED, None));
+        client.poll(1).unwrap();
+
+        // Reoffer both continuation Tokens before the first reply is collected.
+        RNG_TOKEN.with(|v| v.set(1));
+        let new = start(&mut client, b"two");
+        drain(&mut client);
+        client.transport_mut().incoming = Some(response_to(earlier, false, Code::CHANGED, None));
+        client.poll(2).unwrap();
+        assert!(client.take_response(new).is_none());
+        assert_eq!(
+            client.take_response(old).unwrap().unwrap().code(),
+            Code::CHANGED
+        );
+        assert!(client.cancel(new));
+    });
+}
+
+#[test]
+fn distinct_q1_async_cancel_forgets_every_token_before_same_tag_reuse() {
+    let mut client = fixed();
+    let start = |client: &mut App<Buffers, Io, 1, true>, now| {
+        ready(
+            client
+                .put("upload")
+                .to(PEER)
+                .non()
+                .payload(&BODY[..2305])
+                .q_block1_distinct_tokens()
+                .request_tag(BodyTag::new(b"same").unwrap())
+                .send_async(now, || Ok::<_, ()>(now), &mut Timer),
+        )
+        .unwrap()
+    };
+    let deliver = |client: &mut App<Buffers, Io, 1, true>, frame, now| {
+        client.transport_mut().incoming = Some(frame);
+        ready(client.wait_async(now, &mut Timer, std::future::pending())).unwrap();
+        ready(client.progress_async(now, &mut || Ok::<_, ()>(now), &mut Timer, now + 10)).unwrap();
+    };
+    without_allocating(|| {
+        for pos in 0..3 {
+            let now = pos as u64 * 10;
+            let old = start(&mut client, now);
+            let old_frame = client.transport().output[pos];
+            drain(&mut client);
+            assert!(client.cancel(old));
+            assert_eq!(
+                client.take_response(old).unwrap().unwrap_err(),
+                coaptic::CallFailure::Cancelled
+            );
+            let current = start(&mut client, now + 1);
+            let valid = client.transport().output[2];
+            drain(&mut client);
+            let report = missing(old_frame, 1, 711);
+            deliver(&mut client, report, now + 2);
+            let rst = client.transport_mut().take().unwrap();
+            let msg = decode(&rst.bytes[..rst.len]).unwrap();
+            assert!(msg.is_empty_rst());
+            assert_eq!(msg.message_id().get(), 711);
+            assert_eq!(client.transport().len, 0);
+            deliver(&mut client, missing(valid, 1, 711), now + 3);
+            let repair = client.transport_mut().take().unwrap();
+            let packet = decode(&repair.bytes[..repair.len]).unwrap();
+            assert_eq!(packet.q_block1().unwrap().unwrap().num(), 1);
+            assert_ne!(packet.token(), current.token());
+            assert_ne!(
+                packet.token(),
+                decode(&valid.bytes[..valid.len]).unwrap().token()
+            );
+            deliver(
+                &mut client,
+                response_to(repair, false, Code::CHANGED, None),
+                now + 4,
+            );
+            assert_eq!(
+                client.take_response(current).unwrap().unwrap().code(),
+                Code::CHANGED
+            );
+            assert_eq!(client.transport().len, 0);
+        }
+    });
+}
+
+#[test]
+fn distinct_q1_dropping_pending_repair_retires_its_call() {
+    use std::task::{Context, Waker};
+    let mut client = fixed();
+    let start = |client: &mut App<Buffers, Io, 1, true>| {
+        client
+            .put("upload")
+            .to(PEER)
+            .non()
+            .payload(&BODY[..2305])
+            .q_block1_distinct_tokens()
+            .request_tag(BodyTag::new(b"pending").unwrap())
+            .send(0)
+            .unwrap()
+    };
+    without_allocating(|| {
+        let call = start(&mut client);
+        let report = missing(client.transport().output[2], 0, 72);
+        drain(&mut client);
+        client.transport_mut().incoming = Some(report);
+        ready(client.wait_async(1, &mut Timer, std::future::pending())).unwrap();
+        client.transport_mut().pause_send = true;
+        {
+            let mut timer = Timer;
+            let mut clock = || Ok::<_, ()>(1);
+            let mut future = std::pin::pin!(client.progress_async(1, &mut clock, &mut timer, 20));
+            assert!(
+                future
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        assert!(matches!(
+            client.take_response(call),
+            Some(Err(coaptic::CallFailure::ContinuationFailed))
+        ));
+        client.transport_mut().pause_send = false;
+        let fresh = start(&mut client);
+        assert_eq!(client.transport().len, 3);
+        assert!(client.cancel(fresh));
+    });
+}
+
+#[test]
+fn distinct_q1_only_tokens_from_the_current_set_grant_credit() {
+    let mut client = randomized();
+    without_allocating(|| {
+        let call = client
+            .put("upload")
+            .to(PEER)
+            .non()
+            .payload(&BODY)
+            .q_block1_distinct_tokens()
+            .request_tag(BodyTag::new(b"sets").unwrap())
+            .send(0)
+            .unwrap();
+        let first = client.transport().output[0];
+        let earlier = client.transport().output[4];
+        drain(&mut client);
+        client.transport_mut().incoming =
+            Some(response_to(earlier, false, Code::CONTINUE, Some(9)));
+        client.poll(1).unwrap();
+        assert_eq!(client.transport().len, 10);
+        let current = client.transport().output[7];
+        drain(&mut client);
+        client.transport_mut().incoming = Some(missing(current, 0, 12));
+        client.poll(2).unwrap();
+        let repair = client.transport_mut().take().unwrap();
+        assert_eq!(
+            decode(&repair.bytes[..repair.len])
+                .unwrap()
+                .q_block1()
+                .unwrap()
+                .unwrap()
+                .num(),
+            0
+        );
+        let due = client.next_timeout();
+        for stale in [first, earlier, repair] {
+            client.transport_mut().incoming =
+                Some(response_to(stale, false, Code::CONTINUE, Some(19)));
+            client.poll(3).unwrap();
+            assert_eq!(client.transport().len, 0);
+            assert_eq!(client.next_timeout(), due);
+        }
+        client.transport_mut().incoming =
+            Some(response_to(current, false, Code::CONTINUE, Some(19)));
+        client.poll(4).unwrap();
+        assert_eq!(client.transport().len, 10);
+        drain(&mut client);
+        client.poll(client.next_timeout().unwrap()).unwrap();
+        assert_eq!(client.transport().len, 2);
+        drain(&mut client);
+        client.transport_mut().incoming = Some(response_to(earlier, false, Code::CHANGED, None));
+        client.poll(4000).unwrap();
+        assert_eq!(
+            client.take_response(call).unwrap().unwrap().code(),
+            Code::CHANGED
+        );
+    });
+}
+
+#[test]
+fn distinct_q1_preflights_the_upload_and_reserves_the_tail_before_repairs() {
+    use coaptic::app::Error;
+    use coaptic::error::BlockTransferError;
+    use coaptic::message::{Opt, OptionNumber};
+    let mut client = randomized();
+    let controls = [Opt::new(OptionNumber::new(65000), &[7; 380])];
+    let start = |client: &mut App<Buffers, Io, 1, true>, len| {
+        client
+            .put("upload")
+            .to(PEER)
+            .non()
+            .payload(&BODY[..len])
+            .q_block1_distinct_tokens()
+            .custom_options(&controls)
+            .request_tag(BodyTag::new(b"x").unwrap())
+            .send(0)
+    };
+    without_allocating(|| {
+        // A 400-byte canonical request leaves 12 nine-byte entries. The
+        // first Token is in the Call. This option also limits SZX to 512.
+        let overflow = Error::Block(BlockTransferError::Overflow);
+        assert_eq!(start(&mut client, 14 * 512), Err(overflow));
+        assert_eq!(client.transport().len, 0);
+        let call = start(&mut client, 11 * 512).unwrap();
+        assert_eq!(client.transport().len, 10);
+        let first = client.transport().output[3];
+        drain(&mut client);
+        for mid in 1..=2 {
+            client.transport_mut().incoming = Some(missing(first, 1, mid));
+            client.poll(mid.into()).unwrap();
+            assert_eq!(client.transport().len, 1);
+            drain(&mut client);
+        }
+        client.transport_mut().incoming = Some(missing(first, 1, 3));
+        assert_eq!(
+            client.poll(3),
+            Err(Error::Block(BlockTransferError::Overflow))
+        );
+        assert_eq!(client.transport().len, 0);
+        assert_eq!(
+            client.take_response(call).unwrap().unwrap_err(),
+            coaptic::CallFailure::ContinuationFailed
+        );
+        let retry = start(&mut client, 13 * 512).unwrap();
+        assert_eq!(client.transport().len, 10);
+        assert!(client.cancel(retry));
+    });
+}
+
 #[test]
 fn non_q_pacing_keeps_one_randomized_interval_for_the_body() {
     let mut client = randomized();

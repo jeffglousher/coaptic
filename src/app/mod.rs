@@ -4303,7 +4303,15 @@ where
     if !parsed.code().is_request() {
         // Opening a response preserves its type, MID and token. Dispatch still
         // holds the engine and has not changed its exchange or Observe rows.
-        let target = outer_target.or_else(|| client::response_target(engine, &parsed, peer));
+        let target = outer_target
+            .or_else(|| client::response_target(engine, &parsed, peer))
+            .or_else(|| {
+                if oscore::is_active(oscore) {
+                    None
+                } else {
+                    client::q1_response_target(engine, lives, &parsed, peer)
+                }
+            });
         let matched = target.map(|target| {
             client::MatchedResponse::new(
                 target,
@@ -9803,6 +9811,8 @@ pub enum Error<E> {
     RequestTagRequired,
     /// Another live operation at this peer already owns this Request-Tag.
     RequestTagInUse,
+    /// Per-payload Q-Block1 Tokens require unprotected NON without Observe.
+    DistinctQBlock1Unsupported,
     /// OSCORE protect / unprotect failed (feature `oscore`).
     #[cfg(feature = "oscore")]
     Oscore(crate::oscore::Error),
@@ -9882,6 +9892,9 @@ where
             Self::CustomRequestTooLarge => f.write_str("custom request identity exceeds 512 bytes"),
             Self::RequestTagRequired => f.write_str("Q-Block1 requires a Request-Tag"),
             Self::RequestTagInUse => f.write_str("Request-Tag already in use at this peer"),
+            Self::DistinctQBlock1Unsupported => {
+                f.write_str("distinct Q-Block1 Tokens require unprotected NON without Observe")
+            }
             Self::NoResponseUploadUnsupported => {
                 f.write_str("No-Response mask is unsupported for this upload combination")
             }
@@ -9934,7 +9947,8 @@ where
             | Self::ObserveRequestTooLarge
             | Self::ObserveSupersessionUnsupported
             | Self::RequestTagRequired
-            | Self::RequestTagInUse => None,
+            | Self::RequestTagInUse
+            | Self::DistinctQBlock1Unsupported => None,
             #[cfg(feature = "oscore")]
             Self::Oscore(e) => Some(e),
             #[cfg(feature = "oscore")]

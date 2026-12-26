@@ -209,7 +209,7 @@ where
         self.if_none_match = true;
         self.queries = [""; MAX_PATH_SEGMENTS];
         self.query_n = 0;
-        self.q_block1 = false;
+        self.q_block1 = super::Q1Mode::Off;
         self.q_block2 = false;
         self.block2 = None;
         self.observe = OutgoingObserve::Off;
