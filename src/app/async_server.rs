@@ -1022,13 +1022,17 @@ where
         && !expected
             .is_some_and(|wait| engine.commit_qblock_recovery(recover, wait, io.completed_at()));
     if accepted_failure || commit_failed {
-        client::qblock_give_up(
-            engine,
-            inbox,
-            lives,
-            oscore,
-            crate::storage::ExchangeKey::new(recover.key().token(), recover.key().endpoint()),
-        );
+        // A Q-Block1 report belongs to a server upload. The remote sender
+        // can independently choose the token of an unrelated local Call.
+        if recover.role() == BlockRole::IncomingQBlock2 {
+            client::qblock_give_up(
+                engine,
+                inbox,
+                lives,
+                oscore,
+                crate::storage::ExchangeKey::new(recover.key().token(), recover.key().endpoint()),
+            );
+        }
         let _ = engine.release_rx_body(recover.id());
     }
     limit_engine_deadlines(engine, io);
