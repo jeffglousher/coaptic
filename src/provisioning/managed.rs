@@ -1321,16 +1321,14 @@ where
                     && !message.payload().is_empty()
                     && format.is_none();
                 let format = format.and_then(Result::ok).map(|format| format.get());
-                let mut echoes = message
-                    .options()
-                    .filter(|option| option.number() == OptionNumber::ECHO);
-                let echo_challenge = message.code() == crate::message::Code::UNAUTHORIZED
+                // Match the provisioner's first-occurrence rule for Echo.
+                // Extra elective copies cannot invalidate or repair the first.
+                let echo_challenge = candidate
+                    && message.code() == crate::message::Code::UNAUTHORIZED
                     && message.payload().is_empty()
-                    && echoes
-                        .next()
-                        .is_some_and(|option| (1..=40).contains(&option.value().len()))
-                    && echoes.next().is_none()
-                    && candidate;
+                    && message
+                        .echo()
+                        .is_some_and(|value| (1..=40).contains(&value.len()));
                 (message.code() == crate::message::Code::POST
                     && format == Some(65)
                     && message

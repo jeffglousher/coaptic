@@ -73,15 +73,17 @@ advancing authentication or extending the response deadline. Withheld
 and mismatched ACKs preserved retries. An empty ACK after message 3
 still requires a separate message 4.
 
-The direct UDP example now reserves all four possible initiator Message
-IDs, including the initial Echo retry and a final error. Local loopback
+The direct UDP example at e3d9030 reserves all four possible initiator
+Message IDs, including the Echo retry and a final error. Local loopback
 covered loss of message 3 or 4 and one authorized PUT after recovery.
-The direct and managed controls used Coaptic at both ends.
+Managed sync and native async now use the first Echo occurrence just as
+the direct controller does. The local controls used Coaptic at both ends.
 
-Verify sequential EDHOC in both directions with the original independent
-peers. Keep the stock aiocoap exchange open until message 4 and a protected
-operation complete. Check the direct example separately from the managed
-ACK results.
+The independent direct run on a1f551b with stock aiocoap 0.4.16 did not
+reach a protected PUT in either direction. The selected profile requires
+explicit Content-Format. It was absent on the peer's message 1 as initiator
+and message 2 as responder. Keep both directions open pending message 4
+and a verified protected operation. Check recovery routing separately.
 
 Qualification and comparative leadership remain open. After correctness,
 measure changing-load timing and jitter before CPU, memory and sustained
