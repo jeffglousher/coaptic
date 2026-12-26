@@ -65,14 +65,17 @@ Equality alone cannot authorize a fresh token. Independent checks through
 523ec4c covered original-token selection changes, deferred Request-Tag
 admission and expiry. Track the protected 16-option capacity separately.
 
-The managed EDHOC batch follows 83cdd2c. A matching 2.04 ACK with a
-payload but no Content-Format stops retries without advancing authentication
-or extending the response deadline. An empty ACK after message 3 still
-requires a separate message 4. Local checks cover sync and native async
-polling, timeout and fresh authentication. Next, compare delivered and withheld
-ACKs on the managed path with independent wire evidence. Keep sequential
-interoperability open until the original peers complete message 4 and a
-verified protected operation. Check both network directions.
+The independent suite confirmed managed EDHOC ACK handling on a1f551b
+against 83cdd2c. Windows UDP loopback covered sync and native async
+initiators with a fixed Coaptic responder and a controlled clock.
+A matching 2.04 ACK without Content-Format stopped retries without
+advancing authentication or extending the response deadline. Withheld
+and mismatched ACKs preserved retries. An empty ACK after message 3
+still requires a separate message 4.
+
+Next, verify sequential EDHOC in both directions with the original
+independent peers. Keep the aiocoap exchange open until message 4 and a
+protected operation complete. The managed checks used Coaptic at both ends.
 
 Qualification and comparative leadership remain open. After correctness,
 measure changing-load timing and jitter before CPU, memory and sustained
