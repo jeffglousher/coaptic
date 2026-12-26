@@ -76,14 +76,18 @@ still requires a separate message 4.
 The direct UDP example at e3d9030 reserves all four possible initiator
 Message IDs, including the Echo retry and a final error. Local loopback
 covered loss of message 3 or 4 and one authorized PUT after recovery.
-Managed sync and native async now use the first Echo occurrence just as
-the direct controller does. The local controls used Coaptic at both ends.
+Managed sync and native async at 7ce5c44 use the first Echo occurrence
+just as the direct controller does. The recovery example routes delivery
+controls by bootstrap MID. A rejected replacement leaves the established
+session usable. The local controls used Coaptic at both ends.
 
 The independent direct run on a1f551b with stock aiocoap 0.4.16 did not
 reach a protected PUT in either direction. The selected profile requires
 explicit Content-Format. It was absent on the peer's message 1 as initiator
 and message 2 as responder. Keep both directions open pending message 4
-and a verified protected operation. Check recovery routing separately.
+and a verified protected operation with unmodified traffic. A relay
+adding format 65 to messages 1 and 3 completed the reverse exchange.
+Verify the updated managed and recovery paths independently.
 
 Qualification and comparative leadership remain open. After correctness,
 measure changing-load timing and jitter before CPU, memory and sustained

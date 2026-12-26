@@ -72,21 +72,39 @@ fn identity(value: u8, kid: u8) -> Identity {
     Identity::from_private_key(bytes, kid).expect("public test identity")
 }
 
-fn bootstrap(message: ParsedMessage<'_>, used: &[Option<(MessageId, bool)>]) -> bool {
+fn bootstrap(
+    message: ParsedMessage<'_>,
+    used: &[Option<(MessageId, bool)>],
+    candidate: bool,
+) -> bool {
     if message
         .options()
         .any(|option| option.number() == OptionNumber::OSCORE)
     {
         return false;
     }
-    // An error POST can finish with a payload-free Changed ACK. Only route
-    // it by our outbound MID owner. Recovery still validates the token.
-    if message.ty() == Type::Acknowledgement
-        && message.code() == Code::CHANGED
-        && message.payload().is_empty()
-        && message.options().next().is_none()
-    {
-        return used.contains(&Some((message.message_id(), true)));
+    // Delivery controls and Echo challenges can lack the EDHOC format.
+    // Only route them for our bootstrap MIDs. Recovery checks the exchange.
+    if message.ty() == Type::Acknowledgement || message.is_empty_rst() {
+        let owned = used.contains(&Some((message.message_id(), true)));
+        // An error POST can also receive its receipt after retirement.
+        if message.code() == Code::CHANGED
+            && message.payload().is_empty()
+            && message.options().next().is_none()
+        {
+            return owned;
+        }
+        if candidate && owned {
+            let delivery = message.code() == Code::CHANGED
+                && !message.payload().is_empty()
+                && message.content_format().is_none();
+            let challenge = message.code() == Code::UNAUTHORIZED
+                && message.payload().is_empty()
+                && message.echo().is_some_and(|v| (1..=40).contains(&v.len()));
+            if message.is_empty_ack_or_rst() || delivery || challenge {
+                return true;
+            }
+        }
     }
     let mut paths = message
         .options()
@@ -163,7 +181,7 @@ impl DatagramIo for QueuedIo {
             && matches!(message.ty(), Type::Confirmable | Type::NonConfirmable)
         {
             let mid = message.message_id();
-            let is_bootstrap = bootstrap(message, &self.used);
+            let is_bootstrap = bootstrap(message, &self.used, false);
             if let Some((_, owner)) = self.used.iter().flatten().find(|(used, _)| *used == mid) {
                 if *owner != is_bootstrap {
                     return Err(io::ErrorKind::AddrInUse.into());
@@ -396,7 +414,9 @@ fn run() -> Result<(), String> {
             && let Some((len, from)) = transport.receive(&mut bytes).map_err(|e| e.to_string())?
             && from == endpoint
         {
-            if decode(&bytes[..len]).is_ok_and(|message| bootstrap(message, &transport.used)) {
+            if decode(&bytes[..len])
+                .is_ok_and(|message| bootstrap(message, &transport.used, recovery.has_candidate()))
+            {
                 if let Err(error) = recovery.ingest(&bytes[..len], from, now, entropy, |p| {
                     trust.permits(grant, p)
                 }) {
@@ -538,12 +558,44 @@ mod tests {
     }
 
     #[test]
+    fn recovery_challenges_and_delivery_controls_require_the_bootstrap_owner() {
+        let mid = MessageId::new(7);
+        let owned = [Some((mid, true))];
+        for packet in [
+            &[0x61, 129, 0, 7, 42, 0xd1, 239, 1][..],   // 4.01 Echo
+            &[0x61, 129, 0, 7, 42, 0xd1, 239, 1, 1, 2], // repeated Echo
+            &[0x60, 0, 0, 7],                           // empty ACK
+            &[0x70, 0, 0, 7],                           // empty Reset
+            &[0x61, 68, 0, 7, 42, 0xff, 1],             // delivery ACK without format
+        ] {
+            let message = decode(packet).unwrap();
+            assert!(bootstrap(message, &owned, true), "{packet:?}");
+            assert!(!bootstrap(message, &owned, false));
+            assert!(!bootstrap(message, &[], true));
+            assert!(!bootstrap(message, &[Some((mid, false))], true));
+            assert!(!bootstrap(
+                message,
+                &[Some((MessageId::new(8), true))],
+                true
+            ));
+        }
+        for packet in [
+            &[0x61, 129, 0, 7, 42, 0xd0, 239, 1, 2][..], // invalid first Echo
+            &[0x61, 68, 0, 7, 42, 0x90, 0xff, 1],        // protected
+            &[0x61, 68, 0, 7, 42, 0xc1, 42, 0xff, 1],    // different format
+            &[0x51, 68, 0, 7, 42, 0xff, 1],              // separate NON
+        ] {
+            assert!(!bootstrap(decode(packet).unwrap(), &owned, true));
+        }
+    }
+
+    #[test]
     fn error_receipt_follows_only_the_bootstrap_mid_owner() {
         let ack = decode(&[0x61, 68, 0, 7, 42]).unwrap();
         let owned = [Some((MessageId::new(7), true))];
-        assert!(bootstrap(ack, &owned));
-        assert!(!bootstrap(ack, &[]));
-        assert!(!bootstrap(ack, &[Some((MessageId::new(7), false))]));
+        assert!(bootstrap(ack, &owned, false));
+        assert!(!bootstrap(ack, &[], false));
+        assert!(!bootstrap(ack, &[Some((MessageId::new(7), false))], false));
         for packet in [
             &[0x61, 68, 0, 8, 42][..],
             &[0x51, 68, 0, 7, 42],
@@ -552,7 +604,7 @@ mod tests {
             &[0x61, 68, 0, 7, 42, 0x90],
             &[0x61, 68, 0, 7, 42, 0xff, 1],
         ] {
-            assert!(!bootstrap(decode(packet).unwrap(), &owned));
+            assert!(!bootstrap(decode(packet).unwrap(), &owned, false));
         }
     }
 }
