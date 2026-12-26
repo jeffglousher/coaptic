@@ -520,7 +520,10 @@ enum QControl {
     None,
     Continue { trigger: u32, ack: u32 },
     Notification(crate::message::MessageId),
-    PlainDeadline(u64),
+    Plain { deadline: u64, header_len: u16 },
+    // The full request could not be retained. A different check value
+    // rules out this owner, but equality cannot identify a representation.
+    Unkeyed { deadline: u64, exclusion: u32 },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1276,17 +1279,48 @@ impl<T: OwnedToken> BlockTransfer<T> {
 
     // A stalled ordinary NON response must also return its slot. Keep this
     // deadline distinct from a notification's sequence and retry state.
-    pub(crate) fn expire_plain_q_at(&mut self, deadline: u64) {
+    pub(crate) fn remember_plain_q(
+        &mut self,
+        deadline: u64,
+        header_len: u16,
+        exclusion: Option<u32>,
+    ) {
         debug_assert_eq!(self.role, BlockRole::OutgoingQBlock2);
         debug_assert!(self.q_observe_sequence().is_none());
-        self.q.as_mut().expect("outgoing Q window").control = QControl::PlainDeadline(deadline);
+        self.q.as_mut().expect("outgoing Q window").control = match exclusion {
+            Some(exclusion) => QControl::Unkeyed {
+                deadline,
+                exclusion,
+            },
+            None => QControl::Plain {
+                deadline,
+                header_len,
+            },
+        };
+    }
+
+    pub(crate) fn plain_q_exclusion(&self) -> Option<u32> {
+        match self.q?.control {
+            QControl::Unkeyed { exclusion, .. } => Some(exclusion),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn plain_q_header_len(&self) -> u16 {
+        match self.q {
+            Some(QWindow {
+                control: QControl::Plain { header_len, .. },
+                ..
+            }) => header_len,
+            _ => 0,
+        }
     }
 
     pub(crate) fn plain_q_snapshot(&self) -> bool {
         matches!(
             self.q,
             Some(QWindow {
-                control: QControl::PlainDeadline(_),
+                control: QControl::Plain { .. } | QControl::Unkeyed { .. },
                 ..
             })
         ) && matches!(self.q_receive, BodyRetention::None)
@@ -1294,7 +1328,7 @@ impl<T: OwnedToken> BlockTransfer<T> {
 
     pub(crate) const fn terminal_deadline(&self) -> Option<u64> {
         if let Some(QWindow {
-            control: QControl::PlainDeadline(due),
+            control: QControl::Plain { deadline: due, .. } | QControl::Unkeyed { deadline: due, .. },
             ..
         }) = self.q
         {
@@ -1450,7 +1484,9 @@ impl<T: OwnedToken> BlockTransfer<T> {
     }
 
     pub(crate) fn observe_selection(&self) -> Option<super::ObserveSelection> {
-        if self.notification.is_none()
+        // A plain stream can own a complete selection even when its reply
+        // metadata did not fit. It still counts during ambiguity checks.
+        if (self.notification.is_none() && !self.plain_q_snapshot())
             || !matches!(
                 self.role,
                 BlockRole::OutgoingBlock2 | BlockRole::OutgoingQBlock2
@@ -2231,6 +2267,7 @@ pub(crate) fn store_incoming(
 /// Byte and transfer access shared by [`super::BodyPool`] and the alloc body pool.
 pub(crate) trait BodyOps<T: OwnedToken = Token> {
     fn payload(&self, id: SlotId) -> Option<&[u8]>;
+    fn spare_mut(&mut self, id: SlotId) -> Option<&mut [u8]>;
     fn transfer(&self, id: SlotId) -> Option<BlockTransfer<T>>;
     fn transfer_ref(&self, id: SlotId) -> Option<&BlockTransfer<T>>;
     fn set_transfer(&mut self, id: SlotId, transfer: BlockTransfer<T>) -> Result<(), SlotError>;

@@ -380,12 +380,19 @@ fn campaign<S: AppStorage<Token = coaptic::message::Token>>(
 }
 #[test]
 fn plain_q_large_selection_keeps_original_token_download() {
-    for (queries, width) in [(25, 1), (3, 200), (2, 242)] {
+    static FULL: [u8; 12288] = [0xab; 12288];
+    for (queries, width, bytes) in [
+        (25, 1, BODY.as_slice()),
+        (3, 200, BODY.as_slice()),
+        (2, 242, BODY.as_slice()),
+        (2, 242, FULL.as_slice()),
+    ] {
         let mut server = fixed();
         let mut peer = Peer::new(&mut server, false);
         let owner = Token::new(b"original").unwrap();
         let field = "q".repeat(width);
-        for (mid, start, count) in [(1u16, 0, 10), (2, 10, 1)] {
+        let mut calls = 0;
+        for (mid, start, count) in [(1u16, 0, 10), (2, 10, bytes.len() as u32 / 1024 - 10)] {
             let q = BlockValue::from_size(start, true, 1024).unwrap().encode();
             let mut opts = coaptic::message::OptionsBuilder::<32>::new();
             opts.push(Opt::uri_path("object")).unwrap();
@@ -400,7 +407,9 @@ fn plain_q_large_selection_keeps_original_token_download() {
             without_allocating(|| {
                 server
                     .poll_with(u64::from(mid), |_, _| {
-                        Response::content(&BODY)
+                        calls += 1;
+                        Response::new(Code::CONTENT)
+                            .payload_borrowed(bytes)
                             .etag(b"v1")
                             .location_path("retained")
                     })
@@ -415,15 +424,663 @@ fn plain_q_large_selection_keeps_original_token_download() {
                 assert_eq!(msg.token(), owner);
                 assert_eq!(msg.location_path().next(), Some(Ok("retained")));
                 assert_eq!(msg.q_block2().next().unwrap().unwrap().num(), num);
+                let offset = num as usize * 1024;
+                assert_eq!(msg.payload(), &bytes[offset..offset + 1024]);
             }
             assert!(server.transport_mut().take().is_none());
+        }
+        if bytes.len() == FULL.len() {
+            assert_eq!(calls, 1, "the location fits alongside the selection");
         }
     }
 }
 
 #[test]
+fn plain_q_long_selections_keep_distinct_replies_in_occupied_slots() {
+    check_plain_q_selection(2, 242);
+    check_plain_q_selection(2, 245);
+}
+
+#[test]
+fn plain_q_many_options_keep_distinct_replies() {
+    check_plain_q_selection(14, 1);
+    check_plain_q_selection(24, 1);
+    check_plain_q_selection(25, 1);
+}
+
+#[test]
+#[cfg(feature = "oscore")]
+fn protected_q_option_capacity_refuses_before_dispatch_then_recovers() {
+    let mut server = fixed();
+    let mut peer = Peer::new(&mut server, true);
+    without_allocating(|| {
+        for (mid, count) in [(1u16, 15usize), (2, 24), (3, 25), (4, 14)] {
+            let token = Token::new(&mid.to_be_bytes()).unwrap();
+            let q = BlockValue::from_size(0, true, 64).unwrap().encode();
+            let mut opts = coaptic::message::OptionsBuilder::<32>::new();
+            opts.push(Opt::uri_path("object")).unwrap();
+            for _ in 0..count {
+                opts.push(Opt::uri_query("q")).unwrap();
+            }
+            opts.push(Opt::q_block2(&q)).unwrap();
+            let message = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(mid))
+                .with_token(token)
+                .with_options(opts.as_slice());
+            server.transport_mut().incoming = Some(peer.encode(&message));
+            let mut calls = 0;
+            server
+                .poll_with(u64::from(mid), |_, _| {
+                    calls += 1;
+                    Response::content(b"ok")
+                })
+                .unwrap();
+            if count + 2 > 16 {
+                assert_eq!(calls, 0);
+                assert!(server.transport_mut().take().is_none());
+            } else {
+                assert_eq!(calls, 1);
+                let frame = peer.open(server.transport_mut().take().unwrap());
+                let reply = decode(&frame.bytes[..frame.len]).unwrap();
+                assert_eq!(reply.token(), token);
+                assert_eq!(reply.payload(), b"ok");
+            }
+            peer.context.as_mut().unwrap().take(token).unwrap();
+        }
+    });
+}
+
+#[test]
+fn plain_q_large_keys_keep_distinct_replies() {
+    check_plain_q_selection(3, 200);
+}
+
+fn check_plain_q_selection(count: usize, width: usize) {
+    // The fixed OSCORE profile admits 16 options including path and Q-Block2.
+    for protected in [false, true] {
+        if protected && (!cfg!(feature = "oscore") || count + 2 > 16) {
+            continue;
+        }
+        long_q_selections(fixed(), protected, count, width);
+        #[cfg(feature = "alloc")]
+        {
+            let resources = Resources::<Buffers>::new()
+                .routes::<1>()
+                .block_wise::<true>()
+                .deferred::<2>();
+            let server = App::with_resources(resources.allocated(usize::MAX))
+                .allow_unprotected()
+                .deterministic_for_tests()
+                .bind(Io::default())
+                .unwrap();
+            long_q_selections(server, protected, count, width);
+        }
+    }
+}
+
+fn long_q_selections<S: AppStorage<Token = Token>>(
+    mut server: Server<S>,
+    protected: bool,
+    count: usize,
+    width: usize,
+) {
+    let mut peer = Peer::new(&mut server, protected);
+    let prefix = "q".repeat(width);
+    let fields = [prefix.clone(), format!("{}r", &prefix[..width - 1])];
+    let owners = [
+        Token::new(b"stream-A").unwrap(),
+        Token::new(b"stream-B").unwrap(),
+    ];
+    let mut calls = 0;
+    without_allocating(|| {
+        // Fill both slots, repair one block, then reverse the order twice.
+        for (mid, stream, start, more) in [
+            (1u16, 0, 0, true),
+            (2, 1, 0, true),
+            (3, 1, 10, true),
+            (4, 0, 4, false),
+            (5, 0, 10, true),
+            (6, 0, 20, true),
+            (7, 1, 20, true),
+        ] {
+            let owner = owners[stream];
+            let token = if start == 0 {
+                owner
+            } else {
+                Token::new(&mid.to_be_bytes()).unwrap()
+            };
+            let block = BlockValue::from_size(start, more, 64).unwrap().encode();
+            let mut options = coaptic::message::OptionsBuilder::<32>::new();
+            options.push(Opt::uri_path("object")).unwrap();
+            for _ in 1..count {
+                options.push(Opt::uri_query(&prefix)).unwrap();
+            }
+            options.push(Opt::uri_query(&fields[stream])).unwrap();
+            options.push(Opt::q_block2(&block)).unwrap();
+            let request = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(mid))
+                .with_token(token)
+                .with_options(options.as_slice());
+            server.transport_mut().incoming = Some(peer.encode(&request));
+            let bytes = &BODY[stream..stream + 1344];
+            let name = ["first", "second"][stream];
+            let outcome = server.poll_with(u64::from(mid), |_, _| {
+                calls += 1;
+                let reply = if stream == 0 {
+                    Response::content(bytes)
+                } else {
+                    Response::new(Code::CONTENT).payload_borrowed(bytes)
+                };
+                reply
+                    .etag(name.as_bytes())
+                    .location_path("source")
+                    .location_path(name)
+                    .location_query("a=1")
+                    .location_query(name)
+                    .echo(coaptic::message::Echo::new(b"challenge").unwrap())
+            });
+            assert!(outcome.is_ok(), "MID {mid}, calls {calls}, {outcome:?}");
+            assert!(calls <= 2, "continuation re-entered the handler");
+            let count = if more { (21 - start).min(10) } else { 1 };
+            for num in start..start + count {
+                let frame = peer.open(server.transport_mut().take().unwrap_or_else(|| {
+                    panic!("missing block {num}, mid={mid}, protected={protected}, calls={calls}")
+                }));
+                let msg = decode(&frame.bytes[..frame.len]).unwrap();
+                assert_eq!(msg.token(), if more { owner } else { token });
+                assert!(msg.location_path().eq([Ok("source"), Ok(name)]));
+                assert!(msg.location_query().eq([Ok("a=1"), Ok(name)]));
+                assert_eq!(msg.echo(), Some(b"challenge".as_slice()));
+                assert_eq!(msg.etag().next(), Some(name.as_bytes()));
+                assert_eq!(msg.q_block2().next().unwrap().unwrap().num(), num);
+                assert_eq!(msg.size2(), Some(Ok(1344)));
+                let offset = num as usize * 64;
+                assert_eq!(msg.payload(), &bytes[offset..offset + 64]);
+            }
+            #[cfg(feature = "oscore")]
+            if token != owner
+                && let Some(context) = &mut peer.context
+            {
+                // Retire only the completed request, keeping both stream owners.
+                context.take(token).unwrap();
+            }
+            assert!(server.transport_mut().take().is_none());
+        }
+        assert_eq!(calls, 2);
+    });
+}
+
+#[test]
+fn plain_q_full_snapshot_survives_a_changed_handler() {
+    static ORIGINAL: [u8; 12288] = [0x2b; 12288];
+    let query = "q".repeat(242);
+    for borrowed in [false, true] {
+        let mut server = fixed();
+        let mut peer = Peer::new(&mut server, false);
+        let owner = Token::new(b"original").unwrap();
+        let mut calls = 0;
+        without_allocating(|| {
+            for (mid, start, count) in [(1u16, 0, 10), (2, 10, 2)] {
+                let block = BlockValue::from_size(start, true, 1024).unwrap().encode();
+                let options = [
+                    Opt::uri_path("object"),
+                    Opt::uri_query(&query),
+                    Opt::uri_query(&query),
+                    Opt::q_block2(&block),
+                ];
+                let request = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(mid))
+                    .with_token(owner)
+                    .with_options(&options);
+                server.transport_mut().incoming = Some(peer.encode(&request));
+                server
+                    .poll_with(u64::from(mid), |_, _| {
+                        calls += 1;
+                        if mid != 1 {
+                            return Response::content(&BODY).etag(b"new");
+                        }
+                        let response = if borrowed {
+                            Response::new(Code::CONTENT).payload_borrowed(&ORIGINAL)
+                        } else {
+                            Response::content(&ORIGINAL)
+                        };
+                        response
+                            .etag(b"original")
+                            .content_format(ContentFormat::OCTET_STREAM)
+                            .max_age(75)
+                            .location_path("parts")
+                            .location_path("early")
+                    })
+                    .unwrap();
+                for num in start..start + count {
+                    let frame = server.transport_mut().take().unwrap();
+                    let message = decode(&frame.bytes[..frame.len]).unwrap();
+                    assert_eq!(message.token(), owner);
+                    assert!(message.location_path().eq([Ok("parts"), Ok("early")]));
+                    assert_eq!(message.etag().next(), Some(b"original".as_slice()));
+                    assert_eq!(
+                        message.content_format(),
+                        Some(Ok(ContentFormat::OCTET_STREAM))
+                    );
+                    assert_eq!(message.max_age(), Some(Ok(75)));
+                    assert_eq!(message.q_block2().next().unwrap().unwrap().num(), num);
+                    assert_eq!(message.payload(), &ORIGINAL[..1024]);
+                }
+                assert!(server.transport_mut().take().is_none());
+            }
+            assert_eq!(calls, 1);
+        });
+    }
+}
+
+#[test]
+fn plain_q_unstored_key_does_not_hide_a_distinct_complete_owner() {
+    static FULL: [u8; 12288] = [0x67; 12288];
+    let common = "q".repeat(255);
+    let distinct = format!("{}r", &common[1..]);
+    let a = Token::new(b"full").unwrap();
+    let b = Token::new(b"stored").unwrap();
+    for reverse in [false, true] {
+        let mut server = fixed();
+        let mut peer = Peer::new(&mut server, false);
+        let (first, second) = if reverse { (b, a) } else { (a, b) };
+        let mut calls = 0;
+        without_allocating(|| {
+            for (mid, owner, num, more, fresh) in [
+                (1u16, first, 0, true, false),
+                (2, second, 0, true, false),
+                (3, b, 3, false, true),
+                (4, a, 10, true, true),
+                (5, b, 10, true, true),
+                (6, a, 10, true, false),
+            ] {
+                let token = if fresh {
+                    Token::new(&mid.to_be_bytes()).unwrap()
+                } else {
+                    owner
+                };
+                let block = BlockValue::from_size(num, more, 1024).unwrap().encode();
+                let options = [
+                    Opt::uri_path("object"),
+                    Opt::uri_query(&common),
+                    Opt::uri_query(if owner == a { &common } else { &distinct }),
+                    Opt::q_block2(&block),
+                ];
+                let msg = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(mid))
+                    .with_token(token)
+                    .with_options(&options);
+                server.transport_mut().incoming = Some(peer.encode(&msg));
+                let body = if owner == a { &FULL[..] } else { &BODY[..] };
+                server
+                    .poll_with(u64::from(mid), |_, _| {
+                        calls += 1;
+                        Response::content(body).etag(owner.as_bytes())
+                    })
+                    .unwrap();
+                let count = if num == 0 {
+                    10
+                } else if mid == 6 {
+                    2
+                } else {
+                    1
+                };
+                for index in num..num + count {
+                    let frame = server.transport_mut().take().unwrap();
+                    let reply = decode(&frame.bytes[..frame.len]).unwrap();
+                    if mid == 4 {
+                        assert_eq!(reply.code(), Code::SERVICE_UNAVAILABLE);
+                        assert_eq!(reply.token(), token);
+                        assert!(reply.q_block2().next().is_none());
+                        continue;
+                    }
+                    assert_eq!(reply.code(), Code::CONTENT, "mid={mid}, reverse={reverse}");
+                    assert_eq!(reply.token(), if more { owner } else { token });
+                    assert_eq!(reply.etag().next(), Some(owner.as_bytes()));
+                    assert_eq!(reply.q_block2().next().unwrap().unwrap().num(), index);
+                    let start = index as usize * 1024;
+                    assert_eq!(reply.payload(), &body[start..start + 1024]);
+                }
+                assert!(server.transport_mut().take().is_none());
+            }
+            assert_eq!(calls, 3, "only the unkeyed original needs redispatch");
+        });
+    }
+}
+
+#[test]
+fn plain_q_original_token_rejects_a_changed_selection_before_redispatch() {
+    original_token_selection(false);
+}
+
+#[cfg(feature = "oscore")]
+#[test]
+fn protected_q_original_token_rejects_a_changed_selection_before_redispatch() {
+    original_token_selection(true);
+}
+
+fn original_token_selection(protected: bool) {
+    static FULL: [u8; 12288] = [0x37; 12288];
+    // First only the extra response options fail to fit, then the key itself.
+    for width in [242, 255] {
+        let mut server = fixed();
+        let mut peer = Peer::new(&mut server, protected);
+        let owner = Token::new(b"origin").unwrap();
+        let field = "x".repeat(width);
+        let different = format!("{}y", &field[1..]);
+        let mut calls = 0;
+        without_allocating(|| {
+            for (mid, num, count) in [(1u16, 0, 10), (2, 10, 1), (3, 0, 1), (4, 10, 2)] {
+                let wrong = matches!(mid, 2 | 3);
+                let q = BlockValue::from_size(num, true, 1024).unwrap().encode();
+                let opts = [
+                    Opt::uri_path("object"),
+                    Opt::uri_query(&field),
+                    Opt::uri_query(if wrong { &different } else { &field }),
+                    Opt::q_block2(&q),
+                ];
+                let request = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(mid))
+                    .with_token(owner)
+                    .with_options(&opts);
+                server.transport_mut().incoming = Some(peer.encode(&request));
+                server
+                    .poll_with(u64::from(mid), |_, _| {
+                        calls += 1;
+                        Response::content(&FULL)
+                            .etag(b"same")
+                            .location_path("retained-location")
+                    })
+                    .unwrap();
+                for index in num..num + count {
+                    let frame = peer.open(server.transport_mut().take().unwrap());
+                    let reply = decode(&frame.bytes[..frame.len]).unwrap();
+                    assert_eq!(reply.token(), owner);
+                    if wrong {
+                        assert_eq!(reply.code(), Code::BAD_REQUEST, "mid={mid}, width={width}");
+                        assert!(reply.q_block2().next().is_none());
+                        assert!(reply.payload().is_empty());
+                    } else {
+                        assert_eq!(reply.q_block2().next().unwrap().unwrap().num(), index);
+                        assert_eq!(reply.payload(), &FULL[..1024]);
+                    }
+                }
+                assert!(server.transport_mut().take().is_none());
+            }
+            assert_eq!(calls, 2);
+        });
+    }
+}
+
+#[test]
+fn plain_q_unavailable_snapshot_refuses_changed_restart() {
+    check_unavailable_reply(false, 0, Code::SERVICE_UNAVAILABLE);
+}
+
+#[test]
+fn plain_q_unavailable_snapshot_preserves_separate_error() {
+    check_unavailable_reply(false, 10, Code::NOT_FOUND);
+}
+
+#[cfg(feature = "oscore")]
+#[test]
+fn protected_q_unavailable_snapshot_preserves_errors_and_recovery() {
+    check_unavailable_reply(true, 0, Code::SERVICE_UNAVAILABLE);
+    check_unavailable_reply(true, 10, Code::SERVICE_UNAVAILABLE);
+    check_unavailable_reply(true, 10, Code::NOT_FOUND);
+}
+
+fn check_unavailable_reply(protected: bool, num: u32, expected: Code) {
+    static FULL: [u8; 12288] = [0x37; 12288];
+    let mut server = fixed();
+    let mut peer = Peer::new(&mut server, protected);
+    let owner = Token::new(b"stream").unwrap();
+    let field = "x".repeat(242);
+    without_allocating(|| {
+        for (mid, start, count) in [(1u16, 0, 10), (2, num, 1), (3, 10, 2)] {
+            let block = BlockValue::from_size(start, true, 1024).unwrap().encode();
+            let options = [
+                Opt::uri_path("object"),
+                Opt::uri_query(&field),
+                Opt::uri_query(&field),
+                Opt::q_block2(&block),
+            ];
+            let msg = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(mid))
+                .with_token(owner)
+                .with_options(&options);
+            server.transport_mut().incoming = Some(peer.encode(&msg));
+            server
+                .poll_with(u64::from(mid), |_, _| {
+                    if mid != 2 {
+                        Response::content(&FULL)
+                            .etag(b"old")
+                            .location_path("retained-location")
+                    } else if expected == Code::NOT_FOUND {
+                        Response::not_found().separate()
+                    } else {
+                        Response::content(&BODY).etag(b"new")
+                    }
+                })
+                .unwrap();
+            for index in start..start + count {
+                let frame = peer.open(server.transport_mut().take().unwrap());
+                let reply = decode(&frame.bytes[..frame.len]).unwrap();
+                assert_eq!(reply.token(), owner);
+                if mid == 2 {
+                    assert_eq!(reply.code(), expected);
+                    assert!(reply.q_block2().next().is_none());
+                    assert!(reply.payload().is_empty());
+                } else {
+                    assert_eq!(reply.code(), Code::CONTENT);
+                    assert_eq!(reply.etag().next(), Some(&b"old"[..]));
+                    assert_eq!(reply.q_block2().next().unwrap().unwrap().num(), index);
+                    assert_eq!(reply.payload(), &FULL[..1024]);
+                }
+            }
+            assert!(server.transport_mut().take().is_none());
+        }
+    });
+}
+
+#[test]
+fn plain_q_full_body_still_counts_when_selecting_an_owner() {
+    for (reverse, width) in [
+        (false, 242),
+        (true, 242),
+        (false, 246),
+        (true, 246),
+        (false, 255),
+        (true, 255),
+    ] {
+        full_q_owner(fixed(), reverse, width, false);
+        #[cfg(feature = "alloc")]
+        {
+            use coaptic::storage::{AllocMemory, Capacities};
+            let capacities = Capacities::from_profile::<Buffers>().with_block_wise::<Buffers>();
+            let budget = AllocMemory::<Token>::required_heap_bytes_static_tx(capacities).unwrap();
+            let memory = AllocMemory::try_new_static_tx(capacities, budget).unwrap();
+            let server = App::profile::<Buffers>()
+                .routes::<1>()
+                .block_wise::<true>()
+                .deferred::<2>()
+                .allow_unprotected()
+                .deterministic_for_tests()
+                .bind_storage(Io::default(), memory)
+                .unwrap();
+            full_q_owner(server, reverse, width, true);
+        }
+    }
+}
+
+fn full_q_owner<S: AppStorage<Token = Token>>(
+    mut server: Server<S>,
+    reverse: bool,
+    width: usize,
+    static_only: bool,
+) {
+    static FULL: [u8; 12288] = [0x7c; 12288];
+    let mut peer = Peer::new(&mut server, false);
+    let a = Token::new(b"stream-A").unwrap();
+    let b = Token::new(b"b").unwrap();
+    let c = Token::new(b"continue").unwrap();
+    let field = "x".repeat(width);
+    let (first, second) = if reverse { (b, a) } else { (a, b) };
+    let mut calls = 0;
+    without_allocating(|| {
+        for (mid, token, num) in [
+            (1u16, first, 0),
+            (2, second, 0),
+            (3, c, 10),
+            (4, b, 10),
+            (5, c, 10),
+            (6, a, 10),
+            (7, a, 10),
+        ] {
+            let q = BlockValue::from_size(num, true, 1024).unwrap().encode();
+            let opts = [
+                Opt::uri_path("object"),
+                Opt::uri_query(&field),
+                Opt::uri_query(&field),
+                Opt::q_block2(&q),
+            ];
+            let request = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(mid))
+                .with_token(token)
+                .with_options(&opts);
+            server.transport_mut().incoming = Some(peer.encode(&request));
+            let bytes = if token == a {
+                FULL.as_slice()
+            } else {
+                BODY.as_slice()
+            };
+            server
+                .poll_with(u64::from(mid), |_, _| {
+                    calls += 1;
+                    if mid == 6 {
+                        return Response::content(&BODY).etag(b"changed");
+                    }
+                    let reply = Response::content(bytes).etag(token.as_bytes());
+                    if static_only && token == b {
+                        reply
+                    } else {
+                        reply.location_path("retained-location")
+                    }
+                })
+                .unwrap();
+            let count = if num == 0 {
+                10
+            } else if token == a && mid != 6 {
+                2
+            } else {
+                1
+            };
+            for index in num..num + count {
+                let frame = server.transport_mut().take().expect("response");
+                let msg = decode(&frame.bytes[..frame.len]).unwrap();
+                assert_eq!(
+                    msg.token(),
+                    token,
+                    "MID {mid}, width {width}, reverse {reverse}"
+                );
+                if token == c || mid == 6 {
+                    // If the full key itself could not be kept, storage is
+                    // unavailable and we cannot assert an exact collision.
+                    let code = if mid == 3 && width != 255 {
+                        Code::BAD_REQUEST
+                    } else {
+                        Code::SERVICE_UNAVAILABLE
+                    };
+                    assert_eq!(msg.code(), code);
+                    assert!(msg.q_block2().next().is_none());
+                    assert!(msg.payload().is_empty());
+                } else {
+                    let offset = index as usize * 1024;
+                    assert_eq!(msg.payload(), &bytes[offset..offset + 1024]);
+                    let location = (!static_only || token == a).then_some(Ok("retained-location"));
+                    assert_eq!(msg.location_path().next(), location);
+                    assert_eq!(msg.etag().next(), Some(token.as_bytes()));
+                }
+            }
+            assert!(server.transport_mut().take().is_none());
+        }
+        assert_eq!(
+            calls,
+            if static_only && width == 255 { 5 } else { 4 },
+            "only exact owners lacking a complete snapshot need redispatch"
+        );
+        let one = server.engine_mut().acquire_tx_body().unwrap();
+        let two = server.engine_mut().acquire_tx_body().unwrap();
+        server.engine_mut().release_tx_body(one).unwrap();
+        server.engine_mut().release_tx_body(two).unwrap();
+    });
+}
+
+#[test]
 fn plain_q_continue_keeps_immediate_response_options() {
     plain_q_followups(false);
+}
+
+#[test]
+fn deferred_plain_q_admission_depends_on_encoded_bytes() {
+    deferred_plain_q_admission(false);
+}
+
+#[cfg(feature = "oscore")]
+#[test]
+fn protected_q_deferred_admission_keeps_request_tag_in_the_key() {
+    deferred_plain_q_admission(true);
+}
+
+fn deferred_plain_q_admission(protected: bool) {
+    let mut server = fixed();
+    let mut peer = Peer::new(&mut server, protected);
+    let long = "q".repeat(246);
+    // Leave room for the path and Q-Block2 in the protected option table.
+    let short_fields = if protected { 14 } else { 25 };
+    without_allocating(|| {
+        for (mid, count, field) in [
+            (1u16, 3, &long[..200]),
+            (2, 2, long.as_str()),
+            (3, short_fields, "x"),
+        ] {
+            let mut opts = coaptic::message::OptionsBuilder::<32>::new();
+            let q = BlockValue::from_size(0, true, 1024).unwrap().encode();
+            opts.push(Opt::uri_path("object")).unwrap();
+            for _ in 0..count {
+                opts.push(Opt::uri_query(field)).unwrap();
+            }
+            opts.push(Opt::q_block2(&q)).unwrap();
+            if mid == 2 {
+                // The query alone fits. Request-Tag takes the full key over the limit.
+                opts.push(Opt::request_tag(b"download")).unwrap();
+            }
+            let token = Token::new(&mid.to_be_bytes()).unwrap();
+            let msg = Message::new(Type::NonConfirmable, Code::GET, MessageId::new(mid))
+                .with_token(token)
+                .with_options(opts.as_slice());
+            server.transport_mut().incoming = Some(peer.encode(&msg));
+            let mut handle = None;
+            server
+                .poll_with(u64::from(mid), |_, candidate| {
+                    handle = candidate;
+                    Response::deferred()
+                })
+                .unwrap();
+            if mid != 3 {
+                assert!(handle.is_none(), "mid={mid}");
+                let frame = peer.open(server.transport_mut().take().unwrap());
+                let msg = decode(&frame.bytes[..frame.len]).unwrap();
+                assert_eq!(msg.code(), Code::SERVICE_UNAVAILABLE);
+                assert_eq!(msg.token(), token);
+            } else {
+                assert!(server.transport_mut().take().is_none());
+                server
+                    .complete(
+                        handle.expect("short options fit the deferred key"),
+                        Response::content(&BODY)
+                            .etag(b"snapshot")
+                            .content_format(ContentFormat::OCTET_STREAM),
+                        4,
+                    )
+                    .unwrap();
+                packets(&mut server, &peer, 0, 10, 6);
+            }
+        }
+    });
 }
 
 #[test]

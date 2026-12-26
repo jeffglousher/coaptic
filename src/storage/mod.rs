@@ -534,6 +534,14 @@ pub trait BodySlots: Storage {
     /// Filled outgoing body, if `id` is occupied.
     fn tx_body_payload(&self, id: SlotId) -> Option<&[u8]>;
 
+    /// Optional storage after the occupied outgoing payload, for the lifetime
+    /// of that body. Never includes payload bytes or changes its length.
+    /// Implementations must preserve written bytes across outgoing progress
+    /// and metadata updates. Storage without spare backing can return None.
+    fn tx_body_spare_mut(&mut self, _id: SlotId) -> Option<&mut [u8]> {
+        None
+    }
+
     /// Incoming Block1 / Block2 sidecar, if `id` holds a transfer.
     fn rx_body_transfer(&self, id: SlotId) -> Option<BlockTransfer<Self::Token>>;
 

@@ -1140,6 +1140,10 @@ where
         self.bodies.tx.payload(id)
     }
 
+    fn tx_body_spare_mut(&mut self, id: SlotId) -> Option<&mut [u8]> {
+        self.bodies.tx.spare_mut(id)
+    }
+
     fn rx_body_transfer(&self, id: SlotId) -> Option<BlockTransfer<P::Token>> {
         self.bodies.rx.transfer(id)
     }

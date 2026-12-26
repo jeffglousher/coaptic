@@ -1221,6 +1221,10 @@ impl<T: OwnedToken> BodySlots for AllocMemory<T> {
         self.tx_body.as_ref()?.payload(id)
     }
 
+    fn tx_body_spare_mut(&mut self, id: SlotId) -> Option<&mut [u8]> {
+        self.tx_body.as_mut()?.spare_mut(id)
+    }
+
     fn rx_body_transfer(&self, id: SlotId) -> Option<BlockTransfer<T>> {
         self.rx_body.as_ref()?.transfer(id)
     }
@@ -2248,6 +2252,15 @@ impl<T: OwnedToken> AllocBodyPool<T> {
 impl<T: OwnedToken> BodyOps<T> for AllocBodyPool<T> {
     fn payload(&self, id: SlotId) -> Option<&[u8]> {
         AllocBodyPool::payload(self, id)
+    }
+
+    fn spare_mut(&mut self, id: SlotId) -> Option<&mut [u8]> {
+        if self.is_static_only() || !self.occ.is_occupied(id) || self.occ.is_pinned(id) {
+            return None;
+        }
+        let idx = id.index();
+        let range = self.slot_range(idx);
+        self.bytes[range].get_mut(self.meta[idx].len..)
     }
 
     fn transfer(&self, id: SlotId) -> Option<BlockTransfer<T>> {

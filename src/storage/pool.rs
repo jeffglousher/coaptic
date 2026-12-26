@@ -1063,6 +1063,15 @@ impl<const SLOTS: usize, const BYTES: usize, T: OwnedToken> super::block::BodyOp
         BodyPool::payload(self, id)
     }
 
+    fn spare_mut(&mut self, id: SlotId) -> Option<&mut [u8]> {
+        if !self.occ.is_occupied(id) || self.occ.is_pinned(id) {
+            return None;
+        }
+        // Do not materialize a static body just to access its unused suffix.
+        let idx = id.index();
+        self.bytes[idx].get_mut(self.lens[idx]..)
+    }
+
     fn transfer(&self, id: SlotId) -> Option<BlockTransfer<T>> {
         BodyPool::transfer(self, id)
     }

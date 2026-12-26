@@ -47,9 +47,8 @@ pub use decode::{ParsedMessage, TokenDecodeError, decode, decode_with_token};
 #[cfg(feature = "oscore")]
 pub(crate) use decode::{decode_options_payload, decode_options_payload_counted};
 pub use echo::{Echo, EchoFreshness};
-#[cfg(feature = "oscore")]
-pub(crate) use encode::write_option;
 pub use encode::{Message, encode};
+pub(crate) use encode::{encode_iter, write_option};
 #[cfg(feature = "oscore")]
 pub(crate) use encode::{header_prefix_len, write_header_prefix};
 pub use hop::HopLimit;

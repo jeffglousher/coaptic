@@ -461,6 +461,182 @@ fn final_error_after_handoff_cannot_revoke_the_installed_managed_app() {
     );
 }
 
+fn check_repeated_echo(network: &RefCell<Network>, mut poll: impl FnMut(u64)) {
+    let (original, _) = network.borrow_mut().b.pop_front().unwrap();
+    let first = decode(&original).unwrap();
+    let challenge = |value: &[u8]| {
+        let mut bytes = [0; DATAGRAM_BYTES];
+        let len = Message::new(
+            Type::Acknowledgement,
+            Code::UNAUTHORIZED,
+            first.message_id(),
+        )
+        .with_token(first.token())
+        .with_options(&[Opt::echo(value), Opt::echo(b"second")])
+        .encode(&mut bytes)
+        .unwrap();
+        bytes[..len].to_vec()
+    };
+    // A later occurrence cannot repair an invalid first Echo.
+    network.borrow_mut().a.push_back((challenge(&[]), SERVER));
+    poll(1);
+    assert!(network.borrow().b.is_empty());
+    let valid = challenge(b"first");
+    network.borrow_mut().a.push_back((valid.clone(), SERVER));
+    poll(2);
+    network.borrow_mut().a.push_back((valid, SERVER));
+    poll(3);
+    let net = network.borrow();
+    assert_eq!(net.b.len(), 1, "expected exactly one Echo retry");
+    let retry = decode(&net.b[0].0).unwrap();
+    assert_eq!(retry.echo(), Some(&b"first"[..]));
+    assert_eq!(
+        retry
+            .options()
+            .filter(|o| o.number() == OptionNumber::ECHO)
+            .count(),
+        1
+    );
+    assert_eq!(retry.token(), first.token());
+    assert_eq!(retry.payload(), first.payload());
+    assert_ne!(retry.message_id(), first.message_id());
+}
+
+#[test]
+fn managed_repeated_echo_uses_first_value_and_completes_authentication() {
+    reset_mid_seeds();
+    let a = identity(1, 1);
+    let b = identity(2, 2);
+    let (mut client, mut server, network) = pair(&a, &b);
+    client.connect(0).unwrap();
+    client.poll_with(0, idle).unwrap();
+    check_repeated_echo(&network, |now| client.poll_with(now, idle).unwrap());
+    assert!(!client.is_connected());
+    for now in [4, 5] {
+        server.poll_with(now, idle).unwrap();
+        client.poll_with(now, idle).unwrap();
+    }
+    assert!(client.is_connected() && server.is_connected());
+}
+
+fn changed_ack_with_options(reply: &[u8], options: &[Opt<'_>]) -> Vec<u8> {
+    let parsed = decode(reply).unwrap();
+    assert_eq!(parsed.code(), Code::CHANGED);
+    assert_eq!(parsed.ty(), Type::Acknowledgement);
+    let mut bytes = [0; DATAGRAM_BYTES];
+    let len = Message::new(Type::Acknowledgement, Code::CHANGED, parsed.message_id())
+        .with_token(parsed.token())
+        .with_options(options)
+        .with_payload(parsed.payload())
+        .encode(&mut bytes)
+        .unwrap();
+    bytes[..len].to_vec()
+}
+
+#[test]
+fn changed_ack_without_format_stops_managed_retries_but_needs_a_separate_reply() {
+    reset_mid_seeds();
+    let a = identity(1, 1);
+    let b = identity(2, 2);
+    let (mut client, mut server, network) = pair(&a, &b);
+    client.connect(0).unwrap();
+    client.poll_with(0, idle).unwrap();
+    let mut now = 0;
+    for step in 0..2 {
+        server.poll_with(now, idle).unwrap();
+        let (reply, from) = network.borrow_mut().a.pop_front().unwrap();
+        let retry = client.next_timeout().unwrap();
+        let sends = network.borrow().sent.len();
+        let ack = changed_ack_with_options(&reply, &[]);
+        for packet in [
+            (ack.clone(), OTHER),
+            (
+                changed_ack_with_options(&reply, &[Opt::new(OptionNumber::OSCORE, &[])]),
+                from,
+            ),
+            (
+                changed_ack_with_options(
+                    &reply,
+                    &[Opt::new(OptionNumber::CONTENT_FORMAT, &[0, 0, 64])],
+                ),
+                from,
+            ),
+        ] {
+            network.borrow_mut().a.push_back(packet);
+            client.poll_with(now + 1, idle).unwrap();
+            assert_eq!(client.next_timeout(), Some(retry));
+        }
+        for at in [now + 2, now + 3] {
+            network.borrow_mut().a.push_back((ack.clone(), from));
+            client.poll_with(at, idle).unwrap();
+            assert_eq!(client.next_timeout(), Some(now + (retry - now) * 31));
+        }
+        client.poll_with(retry, idle).unwrap();
+        assert_eq!(network.borrow().sent.len(), sends, "retried step {step}");
+        assert!(!client.is_connected());
+
+        let parsed = decode(&reply).unwrap();
+        let options: Vec<_> = parsed.options().collect();
+        let mut bytes = [0; DATAGRAM_BYTES];
+        let len = Message::new(
+            Type::NonConfirmable,
+            Code::CHANGED,
+            MessageId::new(900 + step),
+        )
+        .with_token(parsed.token())
+        .with_options(&options)
+        .with_payload(parsed.payload())
+        .encode(&mut bytes)
+        .unwrap();
+        network
+            .borrow_mut()
+            .a
+            .push_back((bytes[..len].to_vec(), from));
+        now = retry + 1;
+        client.poll_with(now, idle).unwrap();
+    }
+    assert!(client.is_connected());
+    assert!(server.is_connected());
+}
+
+#[test]
+fn empty_ack_after_message_three_waits_for_message_four_then_allows_a_fresh_handshake() {
+    reset_mid_seeds();
+    let a = identity(1, 1);
+    let b = identity(2, 2);
+    let (mut client, mut server, network) = pair(&a, &b);
+    client.connect(0).unwrap();
+    client.poll_with(0, idle).unwrap();
+    server.poll_with(1, idle).unwrap();
+    client.poll_with(2, idle).unwrap();
+    let (m3, _) = network.borrow_mut().b.pop_front().unwrap();
+    let mut ack = [0; 4];
+    Message::empty_ack(decode(&m3).unwrap().message_id())
+        .encode(&mut ack)
+        .unwrap();
+    for now in [3, 8000, LIFETIME - 1] {
+        network.borrow_mut().a.push_back((ack.to_vec(), SERVER));
+        client.poll_with(now, idle).unwrap();
+        assert_eq!(client.next_timeout(), Some(LIFETIME));
+        assert!(!client.is_connected());
+        assert_eq!(network.borrow().sent.len(), 3);
+    }
+    assert!(matches!(
+        client.poll_with(LIFETIME, idle),
+        Err(ManagedError::Recovery(RecoveryError::Bootstrap(
+            super::super::PollError::Timeout
+        )))
+    ));
+    assert!(!client.is_connected());
+    assert!(matches!(
+        server.poll_with(LIFETIME + 1, idle),
+        Err(ManagedError::Recovery(RecoveryError::Bootstrap(
+            super::super::PollError::Timeout
+        )))
+    ));
+    connect(&mut client, &mut server, LIFETIME + 2);
+}
+
 #[test]
 fn initiator_error_ack_routes_without_content_format_and_releases_nstart() {
     reset_mid_seeds();
@@ -1980,6 +2156,70 @@ mod native_async {
             }
         }
         panic!("native async EDHOC did not complete");
+    }
+
+    #[test]
+    fn native_async_managed_repeated_echo_uses_first_value() {
+        reset_mid_seeds();
+        let a = identity(1, 1);
+        let b = identity(2, 2);
+        let (mut client, _, network) = pair_native(&a, &b);
+        let mut timer = Timer::new();
+        client.connect(0).unwrap();
+        let mut progress = |now| {
+            if now > 0 {
+                receive(&mut client, now, &mut timer);
+            }
+            ready(client.progress_with_async(
+                now,
+                &mut || Ok::<_, ()>(now),
+                &mut timer,
+                now + 1000,
+                idle,
+            ))
+            .unwrap();
+        };
+        progress(0);
+        check_repeated_echo(&network, progress);
+        assert!(!client.is_connected());
+    }
+
+    #[test]
+    fn native_async_changed_ack_without_format_stops_message_three_retry() {
+        reset_mid_seeds();
+        let a = identity(1, 1);
+        let b = identity(2, 2);
+        let (mut client, mut server, net) = pair_native(&a, &b);
+        let mut timer = Timer::new();
+        let progress = |owner: &mut NativeOwner<'_>, timer: &mut Timer, now| {
+            ready(owner.progress_with_async(
+                now,
+                &mut || Ok::<_, ()>(now),
+                timer,
+                now + 1000,
+                idle,
+            ))
+            .unwrap();
+        };
+        client.connect(0).unwrap();
+        progress(&mut client, &mut timer, 0);
+        receive(&mut server, 1, &mut timer);
+        progress(&mut server, &mut timer, 1);
+        receive(&mut client, 2, &mut timer);
+        progress(&mut client, &mut timer, 2);
+        let retry = client.next_timeout().unwrap();
+        receive(&mut server, 3, &mut timer);
+        progress(&mut server, &mut timer, 3);
+        let (reply, from) = net.borrow_mut().a.pop_front().unwrap();
+        net.borrow_mut()
+            .a
+            .push_back((changed_ack_with_options(&reply, &[]), from));
+        receive(&mut client, 4, &mut timer);
+        progress(&mut client, &mut timer, 4);
+        progress(&mut client, &mut timer, retry);
+        assert_eq!(net.borrow().sent.len(), 4);
+        assert_eq!(client.next_timeout(), Some(2 + (retry - 2) * 31));
+        assert!(!client.is_connected());
     }
 
     #[test]
