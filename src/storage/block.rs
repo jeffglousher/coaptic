@@ -1361,15 +1361,15 @@ impl<T: OwnedToken> BlockTransfer<T> {
         let binding = self
             .request_binding
             .get_or_insert_with(RequestBinding::empty_upload);
-        let spare = &mut binding.bytes[usize::from(binding.len)..];
-        let (seen, free) = spare.split_at_mut((count - reports.len()) * 2);
+        let (slots, _) = binding.bytes[usize::from(binding.len)..].as_chunks_mut::<2>();
+        let (seen, free) = slots.split_at_mut(count - reports.len());
         let bytes = mid.get().to_be_bytes();
-        if seen.chunks_exact(2).any(|entry| entry == bytes) {
+        if seen.contains(&bytes) {
             return Ok(false);
         }
-        let slot = free.get_mut(..2).ok_or(BlockTransferError::Overflow)?;
+        let slot = free.first_mut().ok_or(BlockTransferError::Overflow)?;
         *used = used.checked_add(1).ok_or(BlockTransferError::Overflow)?;
-        slot.copy_from_slice(&bytes);
+        *slot = bytes;
         Ok(true)
     }
 

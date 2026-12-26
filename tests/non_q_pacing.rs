@@ -1,4 +1,4 @@
-//! NON Q1 progression by Continue or bounded pacing with success suppression.
+//! NON Q-Block1 progression by Continue or bounded pacing, with or without 2.xx.
 use coaptic::app::AppStorage;
 use coaptic::message::decode;
 use coaptic::resources::Resources;
@@ -137,8 +137,11 @@ impl DatagramIo for Io {
 }
 
 impl coaptic::storage::AsyncDatagramIo for Io {
-    async fn recv(&mut self, _: &mut [u8]) -> Result<(usize, Endpoint), Self::Error> {
-        std::future::pending().await
+    async fn recv(&mut self, out: &mut [u8]) -> Result<(usize, Endpoint), Self::Error> {
+        match DatagramIo::recv(self, out)? {
+            Some(frame) => Ok(frame),
+            None => std::future::pending().await,
+        }
     }
 
     async fn send(&mut self, peer: Endpoint, bytes: &[u8]) -> Result<usize, Self::Error> {
@@ -889,24 +892,24 @@ fn non_q_pacing_keeps_one_randomized_interval_for_the_body() {
     });
 }
 
-#[test]
-fn non_q_lost_continue_async_waits_from_acceptance_and_stops_on_cancel() {
-    use std::future::{Future, pending};
+struct Timer;
+impl coaptic::platform::AsyncTimer for Timer {
+    async fn wait_until(&mut self, _: u64) {
+        std::future::pending().await
+    }
+}
+fn ready<T>(future: impl std::future::Future<Output = T>) -> T {
     use std::pin::pin;
     use std::task::{Context, Poll, Waker};
 
-    struct Timer;
-    impl coaptic::platform::AsyncTimer for Timer {
-        async fn wait_until(&mut self, _: u64) {
-            pending().await
-        }
+    match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(value) => value,
+        Poll::Pending => panic!("immediate transport"),
     }
-    fn ready<T>(future: impl Future<Output = T>) -> T {
-        match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(value) => value,
-            Poll::Pending => panic!("immediate transport"),
-        }
-    }
+}
+
+#[test]
+fn non_q_lost_continue_async_waits_from_acceptance_and_stops_on_cancel() {
     let mut client = fixed();
     without_allocating(|| {
         let call = ready(
@@ -933,6 +936,88 @@ fn non_q_lost_continue_async_waits_from_acceptance_and_stops_on_cancel() {
         assert!(client.cancel(call));
         ready(client.progress_async(4100, &mut || Ok::<_, ()>(4100), &mut Timer, 4200)).unwrap();
         assert_eq!(client.transport().len, 0);
+    });
+}
+
+#[test]
+fn non_q_async_reports_are_isolated_by_peer_and_survive_set_changes() {
+    use coaptic::message::{ContentFormat, Message, MessageId, Opt, Type, encode};
+    let mut client = fixed();
+    let other = Endpoint::v4([192, 0, 2, 3], 5683);
+    without_allocating(|| {
+        let first = begin(&mut client, 0);
+        drain(&mut client);
+        let second = client
+            .put("upload")
+            .to(other)
+            .non()
+            .payload(&BODY)
+            .q_block1()
+            .request_tag(BodyTag::new(b"bounds").unwrap())
+            .send(0)
+            .unwrap();
+        drain(&mut client);
+        let report = |client: &mut App<Buffers, Io, 1, true>,
+                      now,
+                      call: coaptic::Call,
+                      mid,
+                      payload: &[u8],
+                      sends| {
+            let peer = call.peer();
+            let cf = ContentFormat::MISSING_BLOCKS.encode();
+            let options = [Opt::content_format(&cf)];
+            let report = Message::new(
+                Type::NonConfirmable,
+                Code::REQUEST_ENTITY_INCOMPLETE,
+                MessageId::new(mid),
+            )
+            .with_token(call.token())
+            .with_options(&options)
+            .with_payload(payload);
+            let mut incoming = Frame {
+                peer,
+                ..Frame::default()
+            };
+            incoming.len = encode(&report, &mut incoming.bytes).unwrap();
+            client.transport_mut().incoming = Some(incoming);
+            assert_eq!(
+                ready(client.wait_async(now, &mut Timer, std::future::pending())).unwrap(),
+                coaptic::app::AppWake::Ingress
+            );
+            ready(client.progress_async(now, &mut || Ok::<_, ()>(now), &mut Timer, now + 10))
+                .unwrap();
+            assert_eq!(client.transport().len, sends);
+            if let Some(frame) = client.transport_mut().take() {
+                let block = decode(&frame.bytes[..frame.len]).unwrap();
+                assert_eq!(frame.peer, peer);
+                assert_eq!(block.token(), call.token());
+                assert_eq!(block.q_block1().unwrap().unwrap().num(), 1);
+            }
+        };
+        // Both peers independently choose MID 90. The malformed list must
+        // not reserve 91 before a valid report arrives from the same peer.
+        report(&mut client, 10, first, 90, &[1], 1);
+        report(&mut client, 20, second, 90, &[1], 1);
+        report(&mut client, 30, first, 91, &[1, 1], 0);
+        report(&mut client, 40, first, 91, &[1], 1);
+        report(&mut client, 50, second, 90, &[1], 0);
+        report(&mut client, 60, first, 90, &[1], 0);
+        for (due, owner) in [(2020, second), (2040, first)] {
+            assert_eq!(client.next_timeout(), Some(due));
+            ready(client.progress_async(due, &mut || Ok::<_, ()>(due), &mut Timer, due + 10))
+                .unwrap();
+            assert_eq!(client.transport().len, 10);
+            let frame = client.transport_mut().take().unwrap();
+            let packet = decode(&frame.bytes[..frame.len]).unwrap();
+            assert_eq!(packet.token(), owner.token());
+            assert_eq!(packet.q_block1().unwrap().unwrap().num(), 10);
+            drain(&mut client);
+        }
+        // Replaying an old report after both windows advance is still silent.
+        report(&mut client, 2050, first, 90, &[1], 0);
+        assert!(client.cancel(second));
+        assert_eq!(client.next_timeout(), Some(4040));
+        assert!(client.cancel(first));
     });
 }
 
