@@ -3205,7 +3205,7 @@ where
     // exhausted partial body. No stale pre-dispatch opportunity is retained.
     let (recover, expired) = engine.next_qblock_recovery(now_ms);
     if let Some(key) = expired {
-        client::qblock_give_up(engine, inbox, lives, oscore, key);
+        client::fail_qblock_download(engine, inbox, lives, oscore, key, CallFailure::TimedOut);
     }
     if let Some(recover) =
         recover.filter(|recover| oscore::route_allowed(oscore, recover.key().endpoint()))
@@ -3413,6 +3413,8 @@ fn assemble_inbound_body<Mem>(
 where
     Mem: Storage + DatagramSlots + BodySlots,
 {
+    use crate::storage::IncomingProgress;
+
     #[cfg(not(feature = "oscore"))]
     let _ = oscore_request;
     if let Some(block) = options.block1 {
@@ -3430,8 +3432,10 @@ where
         }
         let progress = incoming.and_then(|block| engine.apply_incoming(block, parsed.payload()));
         return match progress {
-            Ok(progress) if progress.complete() => InboundBody::Complete(progress.id()),
-            Ok(_) => InboundBody::Continue,
+            Ok(IncomingProgress::Written(progress)) if progress.complete() => {
+                InboundBody::Complete(progress.id())
+            }
+            Ok(IncomingProgress::Written(_)) => InboundBody::Continue,
             // Retransmit of an already-acked NUM (RFC 7959): replay 2.31, not 4.08.
             Err(BlockTransferError::Overlap | BlockTransferError::AlreadyComplete) => {
                 InboundBody::Continue
@@ -3451,7 +3455,7 @@ where
             Err(BlockTransferError::Saturated) => {
                 InboundBody::Refused(Code::REQUEST_ENTITY_TOO_LARGE, None)
             }
-            Err(_) => InboundBody::Refused(Code::REQUEST_ENTITY_INCOMPLETE, None),
+            _ => InboundBody::Refused(Code::REQUEST_ENTITY_INCOMPLETE, None),
         };
     }
     if let Some(block) = options.q_block1 {
@@ -3472,11 +3476,11 @@ where
         let progress =
             incoming.and_then(|incoming| engine.apply_incoming(incoming, parsed.payload()));
         return match progress {
-            Ok(progress) if progress.complete() => {
+            Ok(IncomingProgress::Written(progress)) if progress.complete() => {
                 let _ = engine.note_q_receive(progress.id(), now_ms);
                 InboundBody::Complete(progress.id())
             }
-            Ok(progress) => {
+            Ok(IncomingProgress::Written(progress)) => {
                 #[cfg(feature = "oscore")]
                 if let Some(request) = oscore_request {
                     engine.remember_qblock1_request(progress.id(), parsed.token(), request);
@@ -3486,51 +3490,44 @@ where
                     .or_else(|| engine.rx_body_transfer(progress.id()));
                 qblock1_wait(transfer.as_ref(), parsed.ty(), block, false)
             }
-            Err(BlockTransferError::Duplicate) => {
-                let tag = options.request_tag;
-                let found = (0..engine.capacities().rx_body_slots.unwrap_or(0)).find_map(|index| {
-                    let id = SlotId::from_index(index);
-                    let transfer = engine.rx_body_transfer(id)?;
-                    (transfer.role() == BlockRole::IncomingQBlock1
-                        && transfer.endpoint() == peer
-                        && transfer.identity().as_slice() == tag)
-                        .then_some((id, transfer))
-                });
+            Ok(IncomingProgress::Duplicate(id)) => {
                 #[cfg(feature = "oscore")]
-                if let Some(request) = oscore_request
-                    && let Some((id, _)) = &found
-                {
-                    engine.remember_qblock1_request(*id, parsed.token(), request);
+                if let Some(request) = oscore_request {
+                    engine.remember_qblock1_request(id, parsed.token(), request);
                 }
-                qblock1_wait(
-                    found.as_ref().map(|(_, transfer)| transfer),
-                    parsed.ty(),
-                    block,
-                    true,
-                )
+                engine
+                    .with_rx_body_transfer(id, |transfer| {
+                        qblock1_wait(Some(transfer), parsed.ty(), block, true)
+                    })
+                    .unwrap_or(InboundBody::Refused(Code::REQUEST_ENTITY_INCOMPLETE, None))
             }
-            Err(BlockTransferError::OutsideWindow) if parsed.ty() == Type::NonConfirmable => {
-                match engine.validated_q1_future(parsed, peer, block) {
-                    Ok(id) => {
+            Ok(IncomingProgress::OutsideWindow(id)) if parsed.ty() == Type::NonConfirmable => {
+                let capacity = engine.capacities().rx_body_bytes.unwrap_or(0);
+                let checked = engine.with_rx_body_transfer(id, |transfer| {
+                    transfer.validate_q1_future(block, parsed.payload().len(), capacity)?;
+                    Ok::<_, BlockTransferError>(transfer.q_receive().is_none())
+                });
+                match checked {
+                    Some(Ok(arm)) => {
                         #[cfg(feature = "oscore")]
                         if let Some(request) = oscore_request {
                             engine.remember_qblock1_request(id, parsed.token(), request);
                         }
                         // Future traffic is not body progress and cannot reset
                         // an armed recovery's finite retry budget.
-                        if engine
-                            .rx_body_transfer(id)
-                            .is_some_and(|t| t.q_receive().is_none())
-                        {
+                        if arm {
                             let _ = engine.note_q_receive(id, now_ms);
                         }
                         InboundBody::QWait(None)
                     }
-                    Err(BlockTransferError::Overflow) => {
+                    Some(Err(BlockTransferError::Overflow)) => {
                         InboundBody::Refused(Code::REQUEST_ENTITY_TOO_LARGE, None)
                     }
-                    Err(_) => InboundBody::Refused(Code::REQUEST_ENTITY_INCOMPLETE, None),
+                    _ => InboundBody::Refused(Code::REQUEST_ENTITY_INCOMPLETE, None),
                 }
+            }
+            Ok(IncomingProgress::OutsideWindow(_)) => {
+                InboundBody::Refused(Code::REQUEST_ENTITY_INCOMPLETE, None)
             }
             Err(BlockTransferError::MissingBlock) => InboundBody::None,
             Err(BlockTransferError::NoBodyPools) => InboundBody::Refused(Code::BAD_OPTION, None),
@@ -3615,7 +3612,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-#[coaptic_io::dual_io(send_qblock_recover_io_async, bound(crate::app::async_server::ProtocolIo), calls(send_response => send_response_async, client::recover_qblock2 => client::recover_qblock2_async, oscore::send_qblock1_recover => oscore::send_qblock1_recover_async), methods(send_owned_packet => send_owned_packet_async))]
+#[coaptic_io::dual_io(send_qblock_recover_io_async, bound(crate::app::async_server::ProtocolIo), calls(completion_time => async_server::completion_time_async, admission::send_control_packet => admission::send_control_packet_async, client::recover_qblock2 => client::recover_qblock2_async, oscore::send_qblock1_recover => oscore::send_qblock1_recover_async), methods(send_owned_packet => send_owned_packet_async))]
 fn send_qblock_recover<Mem, T, const CALLS: usize, const REQUESTS: usize>(
     engine: &mut Engine<Mem>,
     io: &mut T,
@@ -3672,16 +3669,25 @@ where
                 oscore: oscore::no_request(),
                 request: Code::GET,
             };
-            send_response(
+            let mid = meta.mid;
+            admission::send_control_packet(
                 engine,
                 io,
-                ids,
+                now_ms,
                 meta,
                 &Response::missing_blocks(nums.into_iter().take(n)),
-                now_ms,
                 oscore,
                 dedup_closed,
-            )
+            )?;
+            let accepted_ms = completion_time(io, now_ms);
+            let mut transfer = engine
+                .rx_body_transfer(recover.id())
+                .ok_or(Error::CommitAfterSend)?;
+            transfer.remember_q1_report(mid, accepted_ms);
+            engine
+                .storage_mut()
+                .set_rx_body_transfer(recover.id(), transfer)
+                .map_err(|_| Error::CommitAfterSend)
         }
         _ => Ok(()),
     }
@@ -3731,7 +3737,9 @@ fn request_options<'a, K: OwnedToken, const REQUESTS: usize>(
                     Some(NoResponse::decode(option.value()).unwrap_or(NoResponse::DEFAULT));
             }
             OptionNumber::REQUEST_TAG => {
-                result.bad_option |= result.request_tag.is_some() || option.value().len() > 8;
+                // RFC 9175 permits proxies to append tags. The first is a
+                // lookup hint. RequestBinding retains the complete list.
+                result.bad_option |= option.value().len() > 8;
                 result.request_tag.get_or_insert(option.value());
             }
             OptionNumber::CONTENT_FORMAT => {
@@ -4025,6 +4033,11 @@ where
             let Some((peer, exchange, pending_tx)) =
                 control_route(engine, deferred, peer, mid, now_ms)
             else {
+                // RFC 9177 §4.3. An unauthenticated Reset cannot discard a
+                // protected upload. Those retain their bounded retry timer.
+                if !is_ack && !oscore::is_active(oscore) {
+                    engine.reject_q1_report(peer, mid, now_ms);
+                }
                 let _ = engine.release_rx(rx);
                 return Ok(());
             };

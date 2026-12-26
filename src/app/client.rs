@@ -4760,7 +4760,27 @@ where
         observation,
     }) = matched
     else {
-        let outcome = if parsed.ty() == Type::Confirmable {
+        // RFC 9177 §4.3: after cancellation the token is forgotten.
+        // Reset a valid unbound NON report so its sender can free the
+        // partial body. No cancelled-call table or upload lookup is needed.
+        let forgotten_report = parsed.ty() == Type::NonConfirmable
+            && parsed.code() == Code::REQUEST_ENTITY_INCOMPLETE
+            && !super::oscore::is_active(oscore)
+            && matches!(
+                ResponseOptions::read(parsed),
+                ResponseOptions {
+                    format: Some(Ok(ContentFormat::MISSING_BLOCKS)),
+                    repeated_format: false,
+                    reject_options: false,
+                    ..
+                }
+            )
+            && crate::message::MissingBlocks::decode(
+                parsed.payload(),
+                &mut [0; crate::storage::BlockTransfer::MAX_PAYLOADS as usize],
+            )
+            .is_ok();
+        let outcome = if parsed.ty() == Type::Confirmable || forgotten_report {
             super::send_empty_rst(engine, io, peer, parsed.message_id())
         } else {
             Ok(())
@@ -6688,28 +6708,21 @@ fn exchange_for_mid<Mem: Storage + Exchanges>(
     })
 }
 
-// Retire a timed-out Q download in the same poll that reclaims its body.
+// Retire a failed Q download in the same poll that reclaims its body.
 // The inbox must not keep a partial SlotId that another transfer can reuse.
-pub(crate) fn qblock_give_up<Mem, const CALLS: usize, const REQUESTS: usize>(
+pub(crate) fn fail_qblock_download<Mem, const CALLS: usize, const REQUESTS: usize>(
     engine: &mut Engine<Mem>,
     inbox: &mut ClientInbox<CALLS, Mem::Token>,
     lives: &mut ClientLives<CALLS, Mem::Token>,
     oscore: &mut super::oscore::Field<REQUESTS, Mem::Token>,
     key: ExchangeKey<Mem::Token>,
+    failure: CallFailure,
 ) where
     Mem: Storage + DatagramSlots + PendingCons + Exchanges + BodySlots + ObserveSlots,
 {
     let call = Call::new(key.token(), key.endpoint());
     if let Some(live) = lives.get_mut(call) {
-        fail_call_row(
-            engine,
-            inbox,
-            oscore,
-            call,
-            Some(live),
-            CallFailure::TimedOut,
-            true,
-        );
+        fail_call_row(engine, inbox, oscore, call, Some(live), failure, true);
     }
 }
 

@@ -6852,12 +6852,151 @@ fn active_request_tag_cannot_be_recycled_at_the_same_peer() {
 }
 
 #[test]
-fn malformed_or_missing_qblock_request_tag_is_refused_before_dispatch() {
+fn block1_repeated_request_tags_keep_concurrent_uploads_separate() {
+    check_repeated_request_tags(false, b"origin", false);
+    check_repeated_request_tags(false, b"", true);
+}
+
+#[test]
+fn qblock1_repeated_request_tags_keep_concurrent_uploads_separate() {
+    check_repeated_request_tags(true, b"origin", false);
+    check_repeated_request_tags(true, b"", true);
+}
+
+fn check_repeated_request_tags(q: bool, primary: &[u8], reuse_token: bool) {
+    type Profile = profiles::WithRxBody<profiles::Default, 2, 1024>;
+    let peer = Endpoint::v4([192, 0, 2, 1], 5683);
+    let mut app = App::profile::<Profile>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .route(LED_PATH, put(put_body))
+        .allow_unprotected()
+        .bind(Loopback::default())
+        .unwrap();
+
+    // Same primary tag and concatenated bytes, different ordered lists.
+    let a: &[&[u8]] = &[primary, b"", b"proxy"];
+    let b: &[&[u8]] = &[primary, b"proxy", b""];
+    let c: &[&[u8]] = &[primary, b"proxy"];
+    let pending = if q { Code::EMPTY } else { Code::CONTINUE };
+    for (step, (tags, num, value, changed_query, expected)) in [
+        (a, 0, 1, false, pending),
+        (b, 0, 3, false, pending),
+        (c, 0, 5, false, Code::REQUEST_ENTITY_TOO_LARGE),
+        (b, 1, 9, true, Code::REQUEST_ENTITY_INCOMPLETE),
+        (b, 1, 4, false, Code::CHANGED),
+        (c, 0, 5, false, pending),
+        (a, 1, 2, false, Code::CHANGED),
+        (c, 1, 6, false, Code::CHANGED),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mid = 0x4110 + step as u16;
+        let token = if reuse_token { 1u16 } else { mid };
+        let block = BlockValue::from_size(num, num == 0, 16).unwrap().encode();
+        let size = encode_uint(32);
+        let mut opts = OptionsBuilder::<8>::new();
+        for segment in LED_PATH {
+            opts.push(Opt::uri_path(segment)).unwrap();
+        }
+        if changed_query {
+            opts.push(Opt::uri_query("part=b")).unwrap();
+        }
+        opts.push(if q {
+            Opt::q_block1(&block)
+        } else {
+            Opt::block1(&block)
+        })
+        .unwrap();
+        opts.push(Opt::size1(&size)).unwrap();
+        for tag in tags {
+            opts.push(Opt::request_tag(tag)).unwrap();
+        }
+        let payload = [value; 16];
+        let request = Message::new(Type::Confirmable, Code::PUT, MessageId::new(mid))
+            .with_token(Token::new(&token.to_be_bytes()).unwrap())
+            .with_options(opts.as_slice())
+            .with_payload(&payload);
+        let mut wire = [0; 256];
+        let len = encode(&request, &mut wire).unwrap();
+        assert_eq!(
+            app.engine()
+                .admitted_upload(&decode(&wire[..len]).unwrap(), peer),
+            num == 1 && !changed_query,
+            "admission at step {step}"
+        );
+        app.transport_mut().inbox = Some((peer, wire, len));
+        app.poll(step as u64).unwrap();
+        let (_, wire, len) = app.transport_mut().last_send.take().unwrap();
+        let reply = decode(&wire[..len]).unwrap();
+        assert_eq!(reply.message_id(), MessageId::new(mid));
+        assert_eq!(reply.code(), expected, "step {step}");
+        if expected == Code::CHANGED {
+            assert_eq!(reply.payload().len(), 32);
+            assert_eq!(&reply.payload()[..16], &[value - 1; 16]);
+            assert_eq!(&reply.payload()[16..], &payload);
+        }
+    }
+    assert_eq!(app.metrics().saturated, 1);
+}
+
+#[test]
+fn qblock1_repeated_request_tags_direct_future_and_duplicate_to_the_right_window() {
+    type Profile = profiles::WithRxBody<profiles::Default, 2, 1024>;
+    let peer = Endpoint::v4([192, 0, 2, 1], 5683);
+    let mut app = App::profile::<Profile>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .route(LED_PATH, put(|_| panic!("incomplete upload")))
+        .allow_unprotected()
+        .bind(Loopback::default())
+        .unwrap();
+    // A never advances. B sees a future payload, closes its first window
+    // out of order, then repeats the block that triggered Continue.
+    for (step, num) in [0, 0, 10, 1, 2, 3, 4, 5, 6, 7, 9, 8, 8]
+        .into_iter()
+        .enumerate()
+    {
+        let mid = 0x4210 + step as u16;
+        let block = BlockValue::from_size(num, true, 16).unwrap().encode();
+        let size = encode_uint(192);
+        let options = [
+            Opt::uri_path("leds"),
+            Opt::uri_path("0"),
+            Opt::q_block1(&block),
+            Opt::size1(&size),
+            Opt::request_tag(b"origin"),
+            Opt::request_tag(if step == 0 { b"a" } else { b"b" }),
+        ];
+        let request = Message::new(Type::NonConfirmable, Code::PUT, MessageId::new(mid))
+            .with_token(Token::new(&mid.to_be_bytes()).unwrap())
+            .with_options(&options)
+            .with_payload(b"abcdefghijklmnop");
+        let mut wire = [0; 256];
+        let n = encode(&request, &mut wire).unwrap();
+        app.transport_mut().inbox = Some((peer, wire, n));
+        app.poll(step as u64).unwrap();
+        let sent = app.transport_mut().last_send.take();
+        if num == 8 {
+            let (_, wire, n) = sent.expect("Continue from the second window owner");
+            let reply = decode(&wire[..n]).unwrap();
+            assert_eq!(reply.code(), Code::CONTINUE);
+            assert_eq!(reply.q_block1().unwrap().unwrap().num(), 9);
+        } else {
+            assert!(sent.is_none(), "unexpected reply at step {step}");
+        }
+    }
+}
+
+#[test]
+fn qblock1_checks_each_tag_and_still_requires_size1_before_dispatch() {
     let block = BlockValue::from_size(0, false, 16).unwrap().encode();
-    for tags in [
-        &[][..],
-        &[&b"123456789"[..]][..],
-        &[&b"a"[..], &b"b"[..]][..],
+    for (tags, expected) in [
+        (&[][..], Code::BAD_REQUEST),
+        (&[&b"123456789"[..]][..], Code::BAD_OPTION),
+        (&[&b"a"[..], &b"123456789"[..]][..], Code::BAD_OPTION),
+        (&[&b"a"[..], &b"b"[..]][..], Code::BAD_REQUEST),
     ] {
         let mut opts = OptionsBuilder::<8>::new();
         opts.push(Opt::q_block1(&block)).unwrap();
@@ -6882,14 +7021,7 @@ fn malformed_or_missing_qblock_request_tag_is_refused_before_dispatch() {
             })
             .unwrap();
         app.poll(0).unwrap();
-        assert_eq!(
-            last_wide(&app).code(),
-            if tags.is_empty() {
-                Code::BAD_REQUEST
-            } else {
-                Code::BAD_OPTION
-            }
-        );
+        assert_eq!(last_wide(&app).code(), expected);
         assert_eq!(app.engine_mut().rx_occupied(), 0);
     }
 }
@@ -12371,6 +12503,140 @@ fn qblock2_confirmable_request_gets_empty_ack_then_all_non_payloads() {
 }
 
 #[test]
+fn qblock1_cancelled_upload_resets_the_missing_report_and_releases_both_owners() {
+    static BODY: [u8; 3000] = [b'Q'; 3000];
+    let uploader = Endpoint::v4([192, 0, 2, 1], 5683);
+    let receiver = Endpoint::v4([192, 0, 2, 2], 5683);
+    let mut server = App::profile::<profiles::Default>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .route("upload", put(|_| panic!("incomplete body")))
+        .allow_unprotected()
+        .bind(WideLoopback::default())
+        .unwrap();
+    let mut client = App::profile::<profiles::Default>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .allow_unprotected()
+        .bind(WideLoopback::default())
+        .unwrap();
+    let tag = crate::storage::BodyTag::new(b"missing").unwrap();
+    let call = client
+        .put("upload")
+        .q_block1()
+        .non()
+        .request_tag(tag)
+        .payload(&BODY)
+        .to(receiver)
+        .send(0)
+        .unwrap();
+    let send = client.transport();
+    assert_eq!(send.send_n, 3);
+    server.transport_mut().inbox = Some((uploader, send.sends[0], send.send_lens[0]));
+    server.poll(0).unwrap();
+    let key = BlockKey::new(call.token(), uploader).with_identity(tag);
+    assert!(server.engine().lookup_rx_body(key).is_some());
+    assert!(client.cancel(call));
+    assert!(matches!(
+        client.take_response(call),
+        Some(Err(crate::CallFailure::Cancelled))
+    ));
+    client.transport_mut().send_n = 0;
+    let due = u64::from(QBlockTransmission::NON_RECEIVE_TIMEOUT_MS);
+    server.poll(due).unwrap();
+    let report = last_wide(&server);
+    assert_eq!(report.code(), Code::REQUEST_ENTITY_INCOMPLETE);
+    assert_eq!(
+        report.content_format(),
+        Some(Ok(ContentFormat::MISSING_BLOCKS))
+    );
+    let mid = report.message_id();
+    let send = server.transport();
+    client.transport_mut().inbox = Some((receiver, send.sends[0], send.send_lens[0]));
+    client.poll(due).unwrap();
+    assert_eq!(client.transport().send_n, 1);
+    assert!(last_wide(&client).is_empty_rst());
+    assert_eq!(last_wide(&client).message_id(), mid);
+    let send = client.transport();
+    server.transport_mut().inbox = Some((uploader, send.sends[0], send.send_lens[0]));
+    server.poll(due + 1).unwrap();
+    assert!(server.engine().lookup_rx_body(key).is_none());
+    assert_eq!(client.engine().tx_body_occupied_hint(), Some(0));
+    server.poll(3 * due).unwrap();
+    assert_eq!(server.transport().send_n, 1);
+}
+
+#[test]
+fn qblock1_reset_matches_only_the_current_report_and_peer() {
+    let uploader = Endpoint::v4([192, 0, 2, 1], 5683);
+    let stranger = Endpoint::v4([192, 0, 2, 2], 5683);
+    let mut app = App::profile::<profiles::Constrained>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .route(LED_PATH, put(put_body))
+        .allow_unprotected()
+        .bind(Loopback::default())
+        .unwrap();
+    let (mut first, n) = encode_block_req(q_block1(&[1; 16], 0, true, 100, 48));
+    first[0] |= 0x10;
+    let key = BlockKey::new(decode(&first[..n]).unwrap().token(), uploader)
+        .with_identity(crate::storage::BodyTag::new(b"upload-1").unwrap());
+    app.transport_mut().inbox = Some((uploader, first, n));
+    app.poll(0).unwrap();
+    let due = u64::from(QBlockTransmission::NON_RECEIVE_TIMEOUT_MS);
+    app.poll(due).unwrap();
+    let (_, sent, len) = app.transport_mut().last_send.take().unwrap();
+    let original = decode(&sent[..len]).unwrap().message_id();
+    // Accepting another payload retires the old report even with holes left.
+    let (mut second, n2) = encode_block_req(q_block1(&[2; 16], 1, true, 101, 48));
+    second[0] |= 0x10;
+    app.transport_mut().inbox = Some((uploader, second, n2));
+    app.poll(due + 1).unwrap();
+    let mut wire = [0; 256];
+    let len = encode(&Message::empty_rst(original), &mut wire).unwrap();
+    app.transport_mut().inbox = Some((uploader, wire, len));
+    app.poll(due + 2).unwrap();
+    assert!(app.engine().lookup_rx_body(key).is_some());
+    let now = 2 * due + 1;
+    app.poll(now).unwrap();
+    let (_, sent, len) = app.transport_mut().last_send.take().unwrap();
+    let current = decode(&sent[..len]).unwrap().message_id();
+    assert_ne!(current, original);
+    for (from, control) in [
+        (uploader, Message::empty_rst(original)),
+        (uploader, Message::empty_ack(current)),
+        (stranger, Message::empty_rst(current)),
+    ] {
+        let len = encode(&control, &mut wire).unwrap();
+        app.transport_mut().inbox = Some((from, wire, len));
+        app.poll(now + 1).unwrap();
+        assert!(app.engine().lookup_rx_body(key).is_some());
+    }
+    // A successful retry supersedes its predecessor even with no progress.
+    let now = now + 2 * due;
+    app.poll(now).unwrap();
+    let (_, sent, len) = app.transport_mut().last_send.take().unwrap();
+    let retry = decode(&sent[..len]).unwrap().message_id();
+    assert_ne!(retry, current);
+    let len = encode(&Message::empty_rst(current), &mut wire).unwrap();
+    app.transport_mut().inbox = Some((uploader, wire, len));
+    app.poll(now + 1).unwrap();
+    assert!(app.engine().lookup_rx_body(key).is_some());
+    let len = encode(&Message::empty_rst(retry), &mut wire).unwrap();
+    app.transport_mut().inbox = Some((uploader, wire, len));
+    app.poll(now + 2).unwrap();
+    assert!(app.engine().lookup_rx_body(key).is_none());
+    // Delayed duplicate Reset must not delete a new occupant of the slot.
+    let (mut fresh, len_fresh) = encode_block_req(q_block1(&[4; 16], 0, true, 102, 48));
+    fresh[0] |= 0x10;
+    app.transport_mut().inbox = Some((uploader, fresh, len_fresh));
+    app.poll(now + 3).unwrap();
+    app.transport_mut().inbox = Some((uploader, wire, len));
+    app.poll(now + 4).unwrap();
+    assert!(app.engine().lookup_rx_body(key).is_some());
+}
+
+#[test]
 fn qblock1_missing_report_reissues_exact_ranges_and_retains_upload_until_final_response() {
     static BODY: [u8; 3000] = [b'Q'; 3000];
     let peer = Endpoint::v4([192, 0, 2, 1], 5683);
@@ -12514,9 +12780,31 @@ fn qblock1_invalid_missing_reports_are_silent_and_preserve_later_recovery() {
         assert_eq!(app.engine().tx_body_transfer(id), before);
         assert!(app.take_response(call).is_none());
     }
+    let unknown = Token::new(b"wrong").unwrap();
+    let repeated = [Opt::content_format(&cf), Opt::content_format(&cf)];
+    for (options, payload) in [
+        (&opts[..], &[2, 1][..]),
+        (&opts[..], &[][..]),
+        (&[][..], &[1][..]),
+        (&repeated[..], &[1][..]),
+    ] {
+        let report = Message::new(
+            Type::NonConfirmable,
+            Code::REQUEST_ENTITY_INCOMPLETE,
+            MessageId::new(549),
+        )
+        .with_token(unknown)
+        .with_options(options)
+        .with_payload(payload);
+        let n = encode(&report, &mut wire).unwrap();
+        app.transport_mut().inbox = Some((peer, wire, n));
+        app.poll(10).unwrap();
+        assert_eq!(app.transport().send_n, 0);
+        assert_eq!(app.engine().tx_body_transfer(id), before);
+    }
     for (from, token) in [
         (Endpoint::v4([192, 0, 2, 9], 5683), call.token()),
-        (peer, Token::new(b"wrong").unwrap()),
+        (peer, unknown),
     ] {
         let report = Message::new(
             Type::NonConfirmable,
@@ -12529,7 +12817,12 @@ fn qblock1_invalid_missing_reports_are_silent_and_preserve_later_recovery() {
         let n = encode(&report, &mut wire).unwrap();
         app.transport_mut().inbox = Some((from, wire, n));
         app.poll(11).unwrap();
-        assert_eq!(app.transport().send_n, 0);
+        // A valid report for an unknown (peer, token) is reset. It cannot
+        // cause a reissue on the still-live upload or change its occupancy.
+        assert_eq!(app.transport().send_n, 1);
+        assert!(last_wide(&app).is_empty_rst());
+        assert_eq!(last_wide(&app).message_id(), MessageId::new(550));
+        app.transport_mut().send_n = 0;
         assert_eq!(app.engine().tx_body_transfer(id), before);
     }
     let report = Message::new(
