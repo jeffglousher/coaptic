@@ -168,6 +168,10 @@ fn upload(request: Request<'_>) -> Response<'static> {
 }
 type Peer<S> = App<Buffers, Io, 1, true, S>;
 fn fixed() -> App<Buffers, Io, 1, true> {
+    fixed_with_put(upload)
+}
+
+fn fixed_with_put(handler: fn(Request<'_>) -> Response<'static>) -> App<Buffers, Io, 1, true> {
     App::with_resources(
         Resources::<Buffers>::new()
             .routes::<1>()
@@ -175,7 +179,7 @@ fn fixed() -> App<Buffers, Io, 1, true> {
     )
     .allow_unprotected()
     .deterministic_for_tests()
-    .route("upload", put(upload))
+    .route("upload", put(handler))
     .bind(Io::default())
     .unwrap()
 }
@@ -880,11 +884,14 @@ fn drain<S: AppStorage<Token = coaptic::message::Token>>(client: &mut Peer<S>) {
 }
 
 fn missing(frame: Frame, num: u8, mid: u16) -> Frame {
+    missing_report(frame, &[num], mid)
+}
+
+fn missing_report(frame: Frame, payload: &[u8], mid: u16) -> Frame {
     use coaptic::message::{ContentFormat, Message, MessageId, Opt, Type, encode};
     let token = decode(&frame.bytes[..frame.len]).unwrap().token();
     let cf = ContentFormat::MISSING_BLOCKS.encode();
     let opts = [Opt::content_format(&cf)];
-    let payload = [num];
     let report = Message::new(
         Type::NonConfirmable,
         Code::REQUEST_ENTITY_INCOMPLETE,
@@ -892,13 +899,274 @@ fn missing(frame: Frame, num: u8, mid: u16) -> Frame {
     )
     .with_token(token)
     .with_options(&opts)
-    .with_payload(&payload);
+    .with_payload(payload);
     let mut reply = Frame {
         peer: frame.peer,
         ..Frame::default()
     };
     reply.len = encode(&report, &mut reply.bytes).unwrap();
     reply
+}
+
+#[test]
+fn non_q1_paces_repairs_across_payload_sets_before_resuming() {
+    check_repair_sets(false);
+}
+
+#[test]
+fn non_q1_paces_repairs_across_payload_sets_after_the_last_block() {
+    check_repair_sets(true);
+}
+
+#[cfg(feature = "oscore")]
+#[test]
+fn non_q1_protected_report_paces_each_repair_set_once() {
+    use coaptic::message::{ContentFormat, Message, MessageId, Opt, Type};
+    let mut client = fixed();
+    let mut peer = context(&[2], &[1]);
+    client.set_oscore(&mut Some(context(&[1], &[2]))).unwrap();
+    without_allocating(|| {
+        let call = begin(&mut client, 0);
+        drain(&mut client);
+        client.poll(2000).unwrap();
+        let last = client.transport().output[9];
+        drain(&mut client);
+        let mut scratch = [0; 1280];
+        let packet = decode(&last.bytes[..last.len]).unwrap();
+        let (inner, binding) = peer.unprotect_request(&packet, &mut scratch).unwrap();
+        assert_eq!(inner.q_block1().unwrap().unwrap().num(), 19);
+        let format = ContentFormat::MISSING_BLOCKS.encode();
+        let options = [Opt::content_format(&format)];
+        let report = Message::new(
+            Type::NonConfirmable,
+            Code::REQUEST_ENTITY_INCOMPLETE,
+            MessageId::new(401),
+        )
+        .with_token(call.token())
+        .with_options(&options)
+        .with_payload(&[9, 10]);
+        let mut frame = Frame::default();
+        let seq = peer.sender_seq();
+        frame.len = peer
+            .protect_response_with_piv(&report, binding, &mut frame.bytes)
+            .unwrap();
+        client.transport_mut().incoming = Some(frame);
+        for (at, expected) in [(2100, 9), (4100, 10)] {
+            client.poll(at).unwrap();
+            assert!(!client.oscore().unwrap().replay_fresh(seq));
+            assert_eq!(client.transport().len, 1);
+            let repair = client.transport_mut().take().unwrap();
+            let packet = decode(&repair.bytes[..repair.len]).unwrap();
+            let (inner, _) = peer.unprotect_request(&packet, &mut scratch).unwrap();
+            assert_eq!(inner.q_block1().unwrap().unwrap().num(), expected);
+            assert_eq!(inner.payload(), &BODY[..1024]);
+            client.transport_mut().incoming = Some(frame);
+            client.poll(at + 1).unwrap();
+            assert_eq!(client.transport().len, 0);
+            assert_eq!(client.next_timeout(), Some(at + 2000));
+        }
+        assert!(client.cancel(call));
+        assert!(client.oscore().unwrap().lookup(call.token()).is_none());
+    });
+}
+
+fn check_repair_sets(final_set: bool) {
+    for distinct in [false, true] {
+        for asynchronous in [false, true] {
+            let mut client = fixed();
+            without_allocating(|| {
+                let request = client
+                    .put("upload")
+                    .to(PEER)
+                    .non()
+                    .payload(&BODY[..23 * 1024 + 1])
+                    .request_tag(BodyTag::new(b"sets").unwrap())
+                    .deadline(30000);
+                let call = if distinct {
+                    request.q_block1_distinct_tokens()
+                } else {
+                    request.q_block1()
+                }
+                .send(0)
+                .unwrap();
+                let step = |client: &mut LossPeer, now, packet: Option<Frame>| {
+                    client.transport_mut().incoming = packet;
+                    if asynchronous {
+                        if packet.is_some() {
+                            ready(client.wait_async(now, &mut Timer, std::future::pending()))
+                                .unwrap();
+                        }
+                        ready(client.progress_async(
+                            now,
+                            &mut || Ok::<_, ()>(now),
+                            &mut Timer,
+                            now + 10,
+                        ))
+                        .unwrap();
+                    } else {
+                        client.poll(now).unwrap();
+                    }
+                };
+                assert_eq!(client.transport().len, 10);
+                drain(&mut client);
+                step(&mut client, 2000, None);
+                assert_eq!(client.transport().len, 10);
+                let source = client.transport().output[9];
+                drain(&mut client);
+                let now = if final_set {
+                    step(&mut client, 4000, None);
+                    assert_eq!(client.transport().len, 4);
+                    drain(&mut client);
+                    4100
+                } else {
+                    2100
+                };
+                let report = if final_set {
+                    missing_report(source, &[8, 9, 10, 12, 20, 23], 100)
+                } else {
+                    missing_report(source, &[8, 9, 10, 12], 100)
+                };
+                step(&mut client, now, Some(report));
+                for (i, expected) in [
+                    [8, 9].as_slice(),
+                    if final_set { &[10, 11, 12] } else { &[10, 12] },
+                    if final_set {
+                        &[20, 23]
+                    } else {
+                        &[20, 21, 22, 23]
+                    },
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let due = now + i as u64 * 2000;
+                    if i != 0 {
+                        assert_eq!(client.next_timeout(), Some(due));
+                        step(&mut client, due - 1, None);
+                        assert_eq!(client.transport().len, 0);
+                        step(&mut client, due, None);
+                    }
+                    assert_eq!(client.transport().len, expected.len(), "set {i}");
+                    for &num in expected {
+                        let packet = client.transport_mut().take().unwrap();
+                        let msg = decode(&packet.bytes[..packet.len]).unwrap();
+                        let block = msg.q_block1().unwrap().unwrap();
+                        assert_eq!((block.num(), block.more(), block.szx()), (num, num < 23, 6));
+                        assert_eq!(msg.payload().len(), if num == 23 { 1 } else { 1024 });
+                        assert_eq!(msg.token() != call.token(), distinct);
+                    }
+                    step(&mut client, due + 1, Some(report));
+                    assert_eq!(client.transport().len, 0);
+                    if i == 0 {
+                        let followup = if final_set {
+                            // A fresh report shares one queued NUM and adds one.
+                            missing_report(source, &[11, 12], 101)
+                        } else {
+                            // Do not skip an outstanding repair on a racing Continue.
+                            response_to(source, false, Code::CONTINUE, Some(19))
+                        };
+                        step(&mut client, due + 2, Some(followup));
+                        assert_eq!(client.transport().len, 0);
+                    }
+                }
+                assert_eq!(client.next_timeout(), Some(30000));
+                assert!(client.cancel(call));
+                assert_eq!(client.storage_usage().tx_body.unwrap().occupied, 0);
+            });
+        }
+    }
+}
+
+#[test]
+fn non_q1_queued_repair_refusal_and_cancel_release_the_upload() {
+    use std::task::{Context, Waker};
+    let mut client = fixed();
+    without_allocating(|| {
+        for case in 0..4 {
+            let start = case * 12000;
+            let call = begin(&mut client, start);
+            drain(&mut client);
+            client.poll(start + 2000).unwrap();
+            let source = client.transport().output[9];
+            drain(&mut client);
+            client.transport_mut().incoming = Some(missing_report(
+                source,
+                &[9, 10, 11, 12, 13, 14, 15, 16, 17, 18],
+                105,
+            ));
+            client.poll(start + 2100).unwrap();
+            assert_eq!(client.transport().len, 1);
+            drain(&mut client);
+            let due = start + 4100;
+            assert_eq!(client.next_timeout(), Some(due));
+            match case {
+                0 => assert!(client.cancel(call)),
+                1 => {
+                    client.transport_mut().incoming = Some(missing(source, 19, 106));
+                    client.poll(due - 2).unwrap();
+                    assert_eq!(client.next_timeout(), Some(due));
+                    assert_eq!(client.transport().len, 0);
+                    // No room for a further set. This must not consume its
+                    // MID, displace a prior repair or terminate the upload.
+                    let retry = missing(source, 4, 107);
+                    client.transport_mut().incoming = Some(retry);
+                    client.poll(due - 1).unwrap();
+                    assert!(client.take_response(call).is_none());
+                    assert_eq!(client.next_timeout(), Some(due));
+                    client.poll(due).unwrap();
+                    assert_eq!(client.transport().len, 10);
+                    for num in 10..20 {
+                        let frame = client.transport_mut().take().unwrap();
+                        let msg = decode(&frame.bytes[..frame.len]).unwrap();
+                        assert_eq!(msg.q_block1().unwrap().unwrap().num(), num);
+                    }
+                    client.transport_mut().incoming = Some(retry);
+                    client.poll(due + 2000).unwrap();
+                    assert_eq!(client.transport().len, 1);
+                    let frame = client.transport_mut().take().unwrap();
+                    let msg = decode(&frame.bytes[..frame.len]).unwrap();
+                    assert_eq!(msg.q_block1().unwrap().unwrap().num(), 4);
+                    assert!(client.cancel(call));
+                }
+                2 => {
+                    client.transport_mut().refuse = true;
+                    assert!(client.poll(due).is_err());
+                    client.transport_mut().refuse = false;
+                }
+                _ => {
+                    client.transport_mut().pause_send = true;
+                    {
+                        let mut timer = Timer;
+                        let mut clock = || Ok::<_, ()>(due);
+                        let mut future = std::pin::pin!(client.progress_async(
+                            due,
+                            &mut clock,
+                            &mut timer,
+                            due + 10
+                        ));
+                        assert!(
+                            future
+                                .as_mut()
+                                .poll(&mut Context::from_waker(Waker::noop()))
+                                .is_pending()
+                        );
+                    }
+                    client.transport_mut().pause_send = false;
+                }
+            }
+            let failure = if case <= 1 {
+                coaptic::CallFailure::Cancelled
+            } else {
+                coaptic::CallFailure::ContinuationFailed
+            };
+            assert_eq!(client.take_response(call).unwrap().unwrap_err(), failure);
+            client.poll(due + 2001).unwrap();
+            assert_eq!(client.transport().len, 0);
+            assert_eq!(client.storage_usage().tx_body.unwrap().occupied, 0);
+            assert_eq!(client.engine_mut().tx_occupied(), 0);
+            assert_eq!(client.next_timeout(), None);
+        }
+    });
 }
 
 #[test]
@@ -1047,6 +1315,19 @@ fn distinct_q1_qblock2_response_keeps_only_the_replying_payload_token() {
         client.transport_mut().incoming = Some(fragment(last, 40, 0, 1));
         client.poll(1).unwrap();
         assert!(client.take_response(call).is_none());
+        // The answering token still matches the download exchange. Delayed
+        // upload feedback on it must leave that exchange intact.
+        let due = client.next_timeout();
+        for feedback in [
+            response_to(last, false, Code::CONTINUE, Some(2)),
+            missing(last, 1, 99),
+        ] {
+            client.transport_mut().incoming = Some(feedback);
+            client.poll(2).unwrap();
+            assert_eq!(client.next_timeout(), due);
+            assert_eq!(client.transport().len, 0);
+            assert!(client.take_response(call).is_none());
+        }
         client.transport_mut().incoming = Some(fragment(other, 41, 1, 9));
         client.poll(2).unwrap();
         assert!(client.take_response(call).is_none());
@@ -1126,16 +1407,7 @@ fn repair_write_result<const STATIC: bool>(
     }
 
     let mut client = fixed();
-    let mut server = App::with_resources(
-        Resources::<Buffers>::new()
-            .routes::<1>()
-            .block_wise::<true>(),
-    )
-    .allow_unprotected()
-    .deterministic_for_tests()
-    .route("upload", put(respond::<STATIC>))
-    .bind(Io::default())
-    .unwrap();
+    let mut server = fixed_with_put(respond::<STATIC>);
     protect(&mut client, &mut server, protected);
     DISPATCHES.with(|count| count.set(0));
     without_allocating(|| {
@@ -1537,6 +1809,316 @@ fn distinct_q1_reordered_loss_and_repair_complete_between_apps() {
         assert_eq!(response.code(), Code::CHANGED);
         assert_eq!(response.token(), Some(call.token()));
     });
+}
+
+#[test]
+fn distinct_q1_multiset_loss_repairs_both_directions_once() {
+    check_multiset_loss(Feedback::Distinct, false);
+}
+
+#[test]
+fn shared_q1_delayed_continue_does_not_end_the_q2_reply() {
+    check_multiset_loss(Feedback::DelayedContinue, false);
+}
+
+#[test]
+fn shared_q1_duplicate_report_does_not_end_the_q2_reply() {
+    check_multiset_loss(Feedback::DuplicateReport, false);
+}
+
+#[test]
+fn shared_q1_ordinary_incomplete_ends_the_q2_reply() {
+    check_multiset_loss(Feedback::OrdinaryError, false);
+}
+
+#[cfg(feature = "oscore")]
+#[test]
+fn protected_q1_late_continue_keeps_the_q2_reply_recoverable() {
+    check_multiset_loss(Feedback::DelayedContinue, true);
+}
+
+#[cfg(feature = "oscore")]
+#[test]
+fn protected_q1_late_report_keeps_the_q2_reply_recoverable() {
+    check_multiset_loss(Feedback::DuplicateReport, true);
+}
+
+#[cfg(feature = "oscore")]
+#[test]
+fn protected_q1_ordinary_incomplete_ends_the_q2_reply() {
+    check_multiset_loss(Feedback::OrdinaryError, true);
+}
+
+#[derive(Clone, Copy)]
+enum Feedback {
+    Distinct,
+    DelayedContinue,
+    DuplicateReport,
+    OrdinaryError,
+}
+
+type LossPeer = App<Buffers, Io, 1, true>;
+type Step<'a> = &'a dyn Fn(&mut LossPeer, u64, Option<Frame>);
+
+// The captured packets belong to older requests. They can be discarded
+// before Call matching. Also send feedback on the current request, using
+// the server's next response sequence and the normal OSCORE encoder.
+#[cfg(feature = "oscore")]
+fn current_feedback(server: &mut LossPeer, repair: Frame, feedback: Feedback) -> (Frame, u64) {
+    use coaptic::message::{BlockValue, ContentFormat, Message, MessageId, Opt, Type};
+    let outer = decode(&repair.bytes[..repair.len]).unwrap();
+    let mut scratch = [0; 1280];
+    let (inner, binding) = context(&[2], &[1])
+        .unprotect_request(&outer, &mut scratch)
+        .unwrap();
+    assert_eq!(inner.q_block1().unwrap().unwrap().num(), 21);
+    let q = BlockValue::new(19, true, 6).unwrap().encode();
+    let cf = ContentFormat::MISSING_BLOCKS.encode();
+    let continued = [Opt::q_block1(&q)];
+    let missing = [Opt::content_format(&cf)];
+    let incomplete = Code::REQUEST_ENTITY_INCOMPLETE;
+    let (code, options, payload): (_, &[_], &[u8]) = match feedback {
+        Feedback::DelayedContinue => (Code::CONTINUE, &continued, &[]),
+        Feedback::DuplicateReport => (incomplete, &missing, &[21]),
+        Feedback::OrdinaryError => (incomplete, &[], &[]),
+        Feedback::Distinct => unreachable!(),
+    };
+    let response = Message::new(Type::NonConfirmable, code, MessageId::new(500))
+        .with_token(outer.token())
+        .with_options(options)
+        .with_payload(payload);
+    let mut frame = Frame::default();
+    let ctx = server.oscore_mut().unwrap();
+    let sequence = ctx.sender_seq();
+    frame.len = ctx
+        .protect_response_with_piv(&response, binding, &mut frame.bytes)
+        .unwrap();
+    (frame, sequence)
+}
+
+fn finish_upload(
+    client: &mut LossPeer,
+    server: &mut LossPeer,
+    step: Step<'_>,
+    protected: bool,
+) -> (Frame, Frame, Frame) {
+    // Lose the first Continue and use the next one for immediate credit.
+    let mut delayed = None;
+    for now in [1, 2001] {
+        assert_eq!(client.transport().len, 10);
+        while let Some(frame) = client.transport_mut().take() {
+            step(server, now, Some(frame));
+        }
+        let ack = server.transport_mut().take().unwrap();
+        if !protected {
+            assert_eq!(
+                decode(&ack.bytes[..ack.len]).unwrap().code(),
+                Code::CONTINUE
+            );
+        }
+        if now == 1 {
+            delayed = Some(ack);
+            step(client, 2000, None);
+        } else {
+            step(client, now + 1, Some(ack));
+        }
+    }
+    // Lose block 21 and deliver the other blocks out of order.
+    assert_eq!(client.transport().len, 4);
+    for i in [3, 0, 2] {
+        step(server, 2003, Some(client.transport().output[i]));
+    }
+    drain(client);
+    assert_eq!(DISPATCHES.with(Cell::get), 0);
+    step(server, 6003, None);
+    let report = server.transport_mut().take().unwrap();
+    step(client, 6004, Some(report));
+    assert_eq!(client.transport().len, 1);
+    let repair = client.transport_mut().take().unwrap();
+    let packet = decode(&repair.bytes[..repair.len]).unwrap();
+    if !protected {
+        assert_eq!(packet.q_block1().unwrap().unwrap().num(), 21);
+    }
+    step(server, 6005, Some(repair));
+    assert_eq!(DISPATCHES.with(Cell::get), 1);
+    assert_eq!(server.transport().len, 10);
+    // Lose a reply block before delivering late upload feedback.
+    for i in 0..10 {
+        let frame = server.transport_mut().take().unwrap();
+        if i != 1 {
+            step(client, 6006, Some(frame));
+        }
+    }
+    (delayed.unwrap(), report, repair)
+}
+
+fn repair_multiset_reply(
+    client: &mut LossPeer,
+    server: &mut LossPeer,
+    step: Step<'_>,
+    token: coaptic::message::Token,
+    protected: bool,
+) {
+    step(client, 10006, None);
+    for (now, num, more, count) in [
+        (10007, 1, false, 1),
+        (10009, 10, true, 0),
+        (14009, 10, false, 2),
+    ] {
+        assert_eq!(client.transport().len, 1);
+        let pull = client.transport_mut().take().unwrap();
+        let msg = decode(&pull.bytes[..pull.len]).unwrap();
+        assert_eq!(msg.token(), token);
+        #[cfg(feature = "oscore")]
+        let mut scratch = [0; 1280];
+        #[cfg(feature = "oscore")]
+        let msg = if protected {
+            context(&[2], &[1])
+                .unprotect_request(&msg, &mut scratch)
+                .unwrap()
+                .0
+        } else {
+            msg
+        };
+        #[cfg(not(feature = "oscore"))]
+        assert!(!protected);
+        assert!(msg.payload().is_empty());
+        let mut selectors = msg.q_block2();
+        let block = selectors.next().unwrap().unwrap();
+        assert_eq!((block.num(), block.more()), (num, more));
+        if count == 2 {
+            assert_eq!(selectors.next().unwrap().unwrap().num(), 11);
+        }
+        assert!(selectors.next().is_none());
+        if more {
+            // Lose the window pull too. Size2 proves both tail blocks are missing.
+            step(client, 14008, None);
+            continue;
+        }
+        step(server, now, Some(pull));
+        assert_eq!(server.transport().len, count);
+        while let Some(frame) = server.transport_mut().take() {
+            step(client, now + 1, Some(frame));
+        }
+    }
+}
+
+fn check_multiset_loss(feedback: Feedback, protected: bool) {
+    // The pattern restarts at a different offset in each 1 KiB block.
+    static DATA: [u8; 23 * 1024 + 1] = {
+        let mut data = [0; 23 * 1024 + 1];
+        let mut i = 0;
+        while i < data.len() {
+            data[i] = (i % 251) as u8;
+            i += 1;
+        }
+        data
+    };
+    const REPLY: usize = 11 * 1024 + 3;
+    fn write(request: Request<'_>) -> Response<'static> {
+        DISPATCHES.with(|n| n.set(n.get() + 1));
+        assert_eq!(request.body(), Some(DATA.as_slice()));
+        Response::new(Code::CHANGED)
+            .etag(b"result")
+            .with_static(&DATA[..REPLY])
+    }
+    for asynchronous in [false, true] {
+        let mut client = fixed();
+        let mut server = fixed_with_put(write);
+        protect(&mut client, &mut server, protected);
+        let step = |app: &mut LossPeer, now: u64, frame: Option<Frame>| {
+            if protected && let Some(frame) = frame {
+                assert!(
+                    decode(&frame.bytes[..frame.len])
+                        .unwrap()
+                        .oscore()
+                        .is_some()
+                );
+            }
+            app.transport_mut().incoming = frame;
+            if asynchronous {
+                if frame.is_some() {
+                    ready(app.wait_async(now, &mut Timer, std::future::pending())).unwrap();
+                }
+                ready(app.progress_async(now, &mut || Ok::<_, ()>(now), &mut Timer, now + 10))
+                    .unwrap();
+            } else {
+                app.poll(now).unwrap();
+            }
+        };
+        DISPATCHES.with(|n| n.set(0));
+        without_allocating(|| {
+            let distinct = matches!(feedback, Feedback::Distinct);
+            let request = client
+                .put("upload")
+                .to(PEER)
+                .non()
+                .payload(&DATA)
+                .q_block2()
+                .request_tag(BodyTag::new(b"sets").unwrap())
+                .deadline(60000);
+            let request = if distinct {
+                request.q_block1_distinct_tokens()
+            } else {
+                request.q_block1()
+            };
+            let call = if asynchronous {
+                ready(request.send_async(0, || Ok::<_, ()>(0), &mut Timer)).unwrap()
+            } else {
+                request.send(0).unwrap()
+            };
+
+            let (delayed, report, repair) =
+                finish_upload(&mut client, &mut server, &step, protected);
+            let token = decode(&repair.bytes[..repair.len]).unwrap().token();
+            assert_eq!(token != call.token(), distinct);
+            assert_eq!(client.next_timeout(), Some(10006));
+            match feedback {
+                Feedback::Distinct => {}
+                Feedback::DelayedContinue => step(&mut client, 6007, Some(delayed)),
+                Feedback::DuplicateReport => step(&mut client, 6007, Some(report)),
+                Feedback::OrdinaryError if !protected => {
+                    let error = response_to(repair, false, Code::REQUEST_ENTITY_INCOMPLETE, None);
+                    step(&mut client, 6007, Some(error));
+                }
+                Feedback::OrdinaryError => {}
+            }
+            #[cfg(feature = "oscore")]
+            if protected {
+                let (fresh, seq) = current_feedback(&mut server, repair, feedback);
+                assert!(client.oscore().unwrap().replay_fresh(seq));
+                step(&mut client, 6008, Some(fresh));
+                if matches!(feedback, Feedback::DuplicateReport) {
+                    // The authenticated missing-block report reached App.
+                    assert!(!client.oscore().unwrap().replay_fresh(seq));
+                }
+            }
+            if matches!(feedback, Feedback::OrdinaryError) {
+                let response = client.take_response(call).unwrap().unwrap();
+                assert_eq!(response.code(), Code::REQUEST_ENTITY_INCOMPLETE);
+                assert_eq!(client.storage_usage().rx_body.unwrap().occupied, 0);
+                assert_eq!(client.next_timeout(), None);
+                return;
+            }
+            assert_eq!(client.transport().len, 0);
+            assert_eq!(client.next_timeout(), Some(10006));
+            assert!(client.take_response(call).is_none());
+            repair_multiset_reply(&mut client, &mut server, &step, token, protected);
+            assert_eq!(DISPATCHES.with(Cell::get), 1);
+            assert_eq!(
+                client.take_response_with(call, |response| {
+                    assert_eq!(response.code(), Code::CHANGED);
+                    assert_eq!(response.token(), Some(call.token()));
+                    assert_eq!(response.body(), Some(&DATA[..REPLY]));
+                }),
+                Ok(Some(Ok(())))
+            );
+            assert_eq!(client.storage_usage().rx_body.unwrap().occupied, 0);
+            assert_eq!(client.storage_usage().tx_body.unwrap().occupied, 0);
+            assert_eq!(server.storage_usage().rx_body.unwrap().occupied, 0);
+            assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 1);
+        });
+    }
 }
 
 #[test]

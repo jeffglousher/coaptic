@@ -45,11 +45,19 @@ shared token per upload. Unprotected NON uploads can now select
 The first token identifies the Call. Later tokens and their payload-set
 indices use the remaining space in its 512-byte request buffer. Independent
 unprotected loopback checks covered completion on earlier tokens, repair,
-cancellation and Q-Block2 replies on the answering token. Keep multi-set
-loss and async checks open. NON Q-Block1 clients check
-Continue against the current payload set and use
-one randomized interval per upload when feedback is lost. Timer progress
-does not acknowledge data. Unprotected uploads retain missing-block report
+cancellation and Q-Block2 replies on the answering token. Delayed NON
+Continue and missing-block reports from a completed Q-Block1 upload
+cannot replace its partial reply. An ordinary 4.08 still ends the Call.
+Local sync and async checks cover a lost upload block, reordered delivery,
+a missing reply block and a lost window request in one exchange. OSCORE
+checks distinguish old packets from fresh feedback bound to the final
+repair. Keep independent multi-set loss and protected checks open.
+
+NON Q-Block1 clients check Continue against the current payload set and use
+one randomized interval per upload when feedback is lost. A missing-block
+report that crosses payload sets triggers one set of repairs per interval,
+including after the final upload block. Timer progress does not acknowledge
+data. Unprotected uploads retain missing-block report
 IDs for the life of the upload. Duplicate reports cannot postpone the next
 set. Exhausting the bounded history retires that Call before another send.
 Verify lost, delayed and repeated Continue and repair reports, protected
