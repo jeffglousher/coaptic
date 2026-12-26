@@ -671,6 +671,67 @@ fn plain_q_full_snapshot_survives_a_changed_handler() {
 }
 
 #[test]
+fn tagged_write_unstored_key_refuses_repairs_without_hiding_another_result() {
+    static FULL: [u8; 12288] = [0x67; 12288];
+    let field = "x".repeat(255);
+    for borrowed in [false, true] {
+        let mut server = fixed();
+        let mut peer = Peer::new(&mut server, false);
+        let mut calls = 0;
+        without_allocating(|| {
+            // The first result leaves no spare bytes for its selection.
+            // The other result has the same query but a different tag.
+            for (mid, tag, write, expected) in [
+                (1u16, b"a", true, Code::CHANGED),
+                (2, b"a", false, Code::SERVICE_UNAVAILABLE),
+                (3, b"b", true, Code::CHANGED),
+                (4, b"b", false, Code::CHANGED),
+                (5, b"a", false, Code::SERVICE_UNAVAILABLE),
+            ] {
+                let token = Token::new(&mid.to_be_bytes()).unwrap();
+                let block = BlockValue::from_size(0, false, 1024).unwrap().encode();
+                let options = [
+                    Opt::uri_path("object"),
+                    Opt::uri_query(&field),
+                    Opt::uri_query(&field),
+                    Opt::q_block2(&block),
+                    Opt::request_tag(tag),
+                ];
+                let msg = Message::new(Type::NonConfirmable, Code::POST, MessageId::new(mid))
+                    .with_token(token)
+                    .with_options(&options)
+                    .with_payload(if write { b"apply" } else { b"" });
+                server.transport_mut().incoming = Some(peer.encode(&msg));
+                let body = if tag == b"a" { &FULL[..] } else { &BODY[..] };
+                server
+                    .poll_with(u64::from(mid), |_, _| {
+                        calls += 1;
+                        let response = Response::new(Code::CHANGED).etag(tag);
+                        if borrowed {
+                            response.payload_borrowed(body)
+                        } else {
+                            response.with_static(body)
+                        }
+                    })
+                    .unwrap();
+                assert_eq!(calls, if mid < 3 { 1 } else { 2 }, "write count at {mid}");
+                let frame = server.transport_mut().take().unwrap();
+                let reply = decode(&frame.bytes[..frame.len]).unwrap();
+                assert_eq!(reply.code(), expected);
+                assert_eq!(reply.token(), token);
+                if expected == Code::CHANGED {
+                    assert_eq!(reply.payload(), &body[..1024]);
+                    assert_eq!(reply.etag().next(), Some(&tag[..]));
+                } else {
+                    assert!(reply.q_block2().next().is_none());
+                }
+                assert!(server.transport_mut().take().is_none());
+            }
+        });
+    }
+}
+
+#[test]
 fn plain_q_unstored_key_does_not_hide_a_distinct_complete_owner() {
     static FULL: [u8; 12288] = [0x67; 12288];
     let common = "q".repeat(255);
@@ -1644,6 +1705,180 @@ fn fetch_selection(repeated: bool, initial_repeated: bool) {
                 .unwrap();
             ack(&mut server, 10);
             packets(&mut server, &peer, if repeated { 9 } else { 10 }, 11, 6);
+        });
+    }
+}
+
+#[test]
+fn pending_tagged_post_refuses_repair_before_a_result_exists() {
+    check_pending_write_repair(false);
+}
+
+#[test]
+fn pending_tagged_post_repairs_its_partial_result_before_completion_retry() {
+    check_pending_write_repair(true);
+}
+
+fn check_pending_write_repair(partial: bool) {
+    for protected in [false, true]
+        .into_iter()
+        .filter(|v| !*v || cfg!(feature = "oscore"))
+    {
+        let mut server = fixed();
+        let mut peer = Peer::new(&mut server, protected);
+        let owner = Token::new(b"write").unwrap();
+        let request = |peer: &mut Peer, mid, token, initial| {
+            let block = BlockValue::new(0, initial, 0).unwrap().encode();
+            let options = [
+                Opt::uri_path("change"),
+                Opt::q_block2(&block),
+                Opt::request_tag(b"defer"),
+            ];
+            peer.encode(
+                &Message::new(Type::NonConfirmable, Code::POST, MessageId::new(mid))
+                    .with_token(token)
+                    .with_options(&options)
+                    .with_payload(if initial { b"apply" } else { b"" }),
+            )
+        };
+        let response = || {
+            Response::new(Code::CHANGED)
+                .etag(b"done")
+                .max_age(23)
+                .payload_borrowed(&BODY[..45])
+        };
+        without_allocating(|| {
+            server.transport_mut().incoming = Some(request(&mut peer, 1, owner, true));
+            let mut handle = None;
+            server
+                .poll_with(0, |_, candidate| {
+                    handle = candidate;
+                    Response::deferred()
+                })
+                .unwrap();
+            let handle = handle.unwrap();
+            if partial {
+                server.transport_mut().fail_at = Some(2);
+                assert!(matches!(
+                    server.complete(handle, response(), 1),
+                    Err(coaptic::app::Error::Io(_))
+                ));
+                assert_eq!(server.transport().len, 1);
+                server.transport_mut().take().unwrap();
+                server.transport_mut().fail_at = None;
+            }
+            for (mid, token) in [(2, Token::new(b"repair").unwrap()), (3, owner)] {
+                server.transport_mut().incoming = Some(request(&mut peer, mid, token, false));
+                server
+                    .poll_with(u64::from(mid), |_, _| panic!("repeated deferred POST"))
+                    .unwrap();
+                let frame = peer.open(server.transport_mut().take().unwrap());
+                let reply = decode(&frame.bytes[..frame.len]).unwrap();
+                assert_eq!(reply.token(), token);
+                if partial {
+                    assert_eq!(reply.code(), Code::CHANGED);
+                    assert_eq!(reply.max_age(), Some(Ok(23)));
+                    assert_eq!(reply.payload(), &BODY[..16]);
+                } else {
+                    assert_eq!(reply.code(), Code::SERVICE_UNAVAILABLE);
+                    assert!(reply.q_block2().next().is_none());
+                }
+                assert!(server.transport_mut().take().is_none());
+            }
+            server.complete(handle, response(), 4).unwrap();
+            assert_eq!(server.transport().len, 3);
+            server.poll(41).unwrap();
+            assert_eq!(server.storage_usage().tx_body.unwrap().occupied, 0);
+        });
+    }
+}
+
+#[test]
+fn deferred_tagged_post_repairs_first_and_last_without_reapplying() {
+    for protected in [false, true]
+        .into_iter()
+        .filter(|v| !*v || cfg!(feature = "oscore"))
+    {
+        let mut server = fixed();
+        let mut peer = Peer::new(&mut server, protected);
+        without_allocating(|| {
+            let first = BlockValue::new(0, true, 0).unwrap().encode();
+            let options = [
+                Opt::uri_path("change"),
+                Opt::q_block2(&first),
+                Opt::request_tag(b"a"),
+                Opt::request_tag(b"b"),
+            ];
+            server.transport_mut().incoming = Some(
+                peer.encode(
+                    &Message::new(Type::NonConfirmable, Code::POST, MessageId::new(1))
+                        .with_token(Token::new(b"change").unwrap())
+                        .with_options(&options)
+                        .with_payload(b"apply"),
+                ),
+            );
+            let mut handle = None;
+            server
+                .poll_with(0, |_, candidate| {
+                    handle = candidate;
+                    Response::deferred()
+                })
+                .unwrap();
+            server
+                .complete(
+                    handle.unwrap(),
+                    Response::new(Code::CHANGED)
+                        .etag(b"done")
+                        .max_age(23)
+                        .payload_borrowed(&BODY[..45]),
+                    1,
+                )
+                .unwrap();
+            assert_eq!(server.transport().len, 3);
+            while server.transport_mut().take().is_some() {}
+
+            let zero = BlockValue::new(0, false, 0).unwrap().encode();
+            let two = BlockValue::new(2, false, 0).unwrap().encode();
+            let repair = Token::new(b"repair").unwrap();
+            for (mid, tag) in [(2, b"x"), (3, b"b")] {
+                let options = [
+                    Opt::uri_path("change"),
+                    Opt::q_block2(&zero),
+                    Opt::q_block2(&two),
+                    Opt::request_tag(b"a"),
+                    Opt::request_tag(tag),
+                ];
+                server.transport_mut().incoming = Some(
+                    peer.encode(
+                        &Message::new(Type::NonConfirmable, Code::POST, MessageId::new(mid))
+                            .with_token(repair)
+                            .with_options(&options),
+                    ),
+                );
+                server
+                    .poll_with(u64::from(mid), |_, _| panic!("repeated POST"))
+                    .unwrap();
+                if tag != b"b" {
+                    let frame = peer.open(server.transport_mut().take().unwrap());
+                    assert_eq!(
+                        decode(&frame.bytes[..frame.len]).unwrap().code(),
+                        Code::BAD_REQUEST
+                    );
+                } else {
+                    for (num, bytes) in [(0, &BODY[..16]), (2, &BODY[32..45])] {
+                        let frame = peer.open(server.transport_mut().take().unwrap());
+                        let msg = decode(&frame.bytes[..frame.len]).unwrap();
+                        assert_eq!(msg.token(), repair);
+                        assert_eq!(msg.code(), Code::CHANGED);
+                        assert_eq!(msg.q_block2().next().unwrap().unwrap().num(), num);
+                        assert_eq!(msg.etag().next(), Some(b"done".as_slice()));
+                        assert_eq!(msg.max_age(), Some(Ok(23)));
+                        assert_eq!(msg.size2(), Some(Ok(45)));
+                        assert_eq!(msg.payload(), bytes);
+                    }
+                }
+                assert!(server.transport_mut().take().is_none());
+            }
         });
     }
 }
