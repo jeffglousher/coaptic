@@ -5269,15 +5269,15 @@ where
             let which = crate::storage::RxBlockOpt::QBlock2;
             let (key, expected) =
                 which.body_key(call.token(), peer, options.size2, options.etag)?;
-            // Supersede only the matching Call's previous notification.
-            // An uncollected reply can itself hold the only receive slot.
+            // A newer Observe serial owns its own header and deadline even
+            // when the ETag is unchanged. Fragments of the same notification
+            // were classified as Ordinary and keep the original deadline.
             if matches!(observation, ResponseObservation::New { .. })
                 && let Some(live) = lives.get(call)
-                && match live.download {
-                    Download::Notification(previous) => previous != key.identity(),
-                    Download::Delivered => true,
-                    _ => false,
-                }
+                && matches!(
+                    live.download,
+                    Download::Notification(_) | Download::Delivered
+                )
                 && let Some(slot) = inbox.slot_for(call)
             {
                 replace_reply(engine, slot, None);

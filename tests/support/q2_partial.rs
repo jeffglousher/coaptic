@@ -538,6 +538,48 @@ fn newer_notification_replaces_an_incomplete_body_in_one_slot() {
 }
 
 #[test]
+fn newer_observe_serial_replaces_partial_timing_even_if_the_etag_is_unchanged() {
+    for asynchronous in [false, true] {
+        for first in [0, 2] {
+            let mut app = peer();
+            without_allocating(|| {
+                let call = app
+                    .get("data")
+                    .observe()
+                    .q_block2()
+                    .non()
+                    .to(PEER)
+                    .send(0)
+                    .unwrap();
+                app.transport_mut().take().unwrap();
+                let packet = |mid, seq, num, age| {
+                    encode_notification(call, age, mid, Some(seq), 7, num, |msg, bytes| {
+                        coaptic::message::encode(msg, bytes).unwrap()
+                    })
+                };
+                step(&mut app, 2, packet(10, 1, 0, 1), asynchronous);
+                step(&mut app, 400, packet(11, 1, 0, 1), asynchronous);
+                assert_eq!(app.next_timeout(), Some(1002));
+
+                // A new serial announces unchanged bytes. Neither a delayed
+                // old block nor the previous expiry may end this notification.
+                step(&mut app, 900, packet(20, 2, first, 2), asynchronous);
+                step(&mut app, 901, packet(12, 1, 1, 1), asynchronous);
+                assert_eq!(app.next_timeout(), Some(2900));
+                step(&mut app, 1010, packet(21, 2, 2 - first, 2), asynchronous);
+                assert!(app.take_response(call).is_none());
+                step(&mut app, 1011, packet(22, 2, 1, 2), asynchronous);
+                let reply = app.take_response(call).unwrap().unwrap();
+                assert_eq!(reply.received_at_ms(), Some(900));
+                assert_eq!(reply.observe_seq(), Some(2));
+                assert_eq!(reply.body(), Some(&[7; 48][..]));
+                assert!(app.cancel(call));
+            });
+        }
+    }
+}
+
+#[test]
 fn late_repair_cannot_displace_a_notification_started_after_expiry() {
     for asynchronous in [false, true] {
         competing_notifications(asynchronous, true);
