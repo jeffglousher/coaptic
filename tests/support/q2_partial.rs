@@ -623,3 +623,81 @@ fn late_repairs_cannot_replace_or_reopen_a_completed_notification() {
         });
     }
 }
+
+fn delayed_repair_after_whole_update(asynchronous: bool, expire: bool, collect: bool) {
+    use coaptic::message::{Message, MessageId, Opt, Type, encode_uint};
+
+    let mut app = peer();
+    without_allocating(|| {
+        let call = app
+            .get("data")
+            .observe()
+            .q_block2()
+            .non()
+            .to(PEER)
+            .send(0)
+            .unwrap();
+        app.transport_mut().take().unwrap();
+        let packet = |mid, seq, num| notification(call, 5, mid, seq, num);
+        step(&mut app, 2, packet(11, Some(1), 0), asynchronous);
+        step(&mut app, 3, packet(12, Some(1), 2), asynchronous);
+        step(&mut app, 4003, None, asynchronous);
+        let request = app.transport_mut().take().unwrap();
+        let repair = decode(&request.bytes[..request.len]).unwrap();
+        assert_eq!(repair.token(), call.token());
+        assert_eq!(repair.q_block2().next().unwrap().unwrap().num(), 1);
+        let now = if expire {
+            step(&mut app, 5002, None, asynchronous);
+            assert_eq!(app.storage_usage().rx_body.unwrap().occupied, 0);
+            5003
+        } else {
+            4004
+        };
+
+        // A shorter representation needs no Q-Block2 option. Its arrival
+        // must still retire the missing-block request for the previous one.
+        let serial = encode_uint(2);
+        let options = [Opt::etag(&[2]), Opt::observe(&serial)];
+        let msg = Message::new(Type::NonConfirmable, Code::CONTENT, MessageId::new(13))
+            .with_token(call.token())
+            .with_options(&options)
+            .with_payload(b"ok");
+        let mut frame = Frame::default();
+        frame.len = coaptic::message::encode(&msg, &mut frame.bytes).unwrap();
+        step(&mut app, now, Some(frame), asynchronous);
+        assert_eq!(app.storage_usage().rx_body.unwrap().occupied, 0);
+        if collect {
+            assert_eq!(app.take_response(call).unwrap().unwrap().payload(), b"ok");
+        }
+        step(&mut app, now + 1, packet(14, None, 1), asynchronous);
+        assert_eq!(app.storage_usage().rx_body.unwrap().occupied, 0);
+        if !collect {
+            assert_eq!(app.take_response(call).unwrap().unwrap().payload(), b"ok");
+        }
+        assert!(app.take_response(call).is_none());
+        for num in 0..3 {
+            step(
+                &mut app,
+                now + 2,
+                packet(20 + num as u16, Some(3), num),
+                asynchronous,
+            );
+        }
+        assert_eq!(
+            app.take_response(call).unwrap().unwrap().body(),
+            Some(&[3; 48][..])
+        );
+        assert!(app.cancel(call));
+    });
+}
+
+#[test]
+fn a_whole_notification_keeps_late_repairs_from_reopening_the_body() {
+    for asynchronous in [false, true] {
+        for expire in [false, true] {
+            for collect in [false, true] {
+                delayed_repair_after_whole_update(asynchronous, expire, collect);
+            }
+        }
+    }
+}

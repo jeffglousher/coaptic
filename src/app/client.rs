@@ -1083,6 +1083,19 @@ impl<K: OwnedToken> LiveCall<K> {
         self.download = Download::Inactive;
     }
 
+    fn finish_download<const REQUESTS: usize>(
+        &mut self,
+        oscore: &mut super::oscore::Field<REQUESTS, K>,
+        notification: bool,
+    ) {
+        self.release_download(oscore);
+        // A late Q-Block2 repair can still match the registration token
+        // even when the newer notification arrived in one datagram.
+        if notification {
+            self.download = Download::Delivered;
+        }
+    }
+
     fn arm_lifetime(&mut self, now_ms: u64) {
         let duration = if self.ty == Type::NonConfirmable {
             Transmission::NON_LIFETIME_MS
@@ -5190,7 +5203,6 @@ where
                     call,
                     rx,
                     progress.id(),
-                    crate::storage::RxBlockOpt::Block2,
                     metadata,
                     full_responses,
                 );
@@ -5299,7 +5311,6 @@ where
                     call,
                     rx,
                     progress.id(),
-                    crate::storage::RxBlockOpt::QBlock2,
                     metadata,
                     full_responses,
                 );
@@ -5452,7 +5463,7 @@ where
 
     lives.record_observation(call, observation, now_ms);
     if let Some(live) = lives.get_mut(call) {
-        live.release_download(oscore);
+        live.finish_download(oscore, metadata.observe_age.is_some());
     }
     accept_client_observe(engine, lives, call, metadata.observe_age, now_ms);
     take_exchange(engine, exchange_token, peer);
@@ -5490,7 +5501,6 @@ fn finish_assembled<Mem, const CALLS: usize, const REQUESTS: usize>(
     call: Call<Mem::Token>,
     rx: SlotId,
     body: SlotId,
-    option: crate::storage::RxBlockOpt,
     metadata: ReplyCapture<'_, '_, Mem::Token>,
     full_responses: bool,
 ) where
@@ -5517,12 +5527,7 @@ fn finish_assembled<Mem, const CALLS: usize, const REQUESTS: usize>(
     let timing = store_block_reply(engine, inbox.slot_for(call), call, body, metadata, true)
         .unwrap_or(incoming);
     if let Some(live) = lives.get_mut(call) {
-        live.release_download(oscore);
-        // Ignore late repairs, but allow the server to send another
-        // notification for the same successfully delivered representation.
-        if matches!(option, crate::storage::RxBlockOpt::QBlock2) && timing.observe_age.is_some() {
-            live.download = Download::Delivered;
-        }
+        live.finish_download(oscore, timing.observe_age.is_some());
     }
     accept_client_observe(engine, lives, call, timing.observe_age, timing.received_at);
     take_exchange(engine, exchange_token, call.peer);

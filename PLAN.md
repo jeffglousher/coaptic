@@ -68,8 +68,10 @@ Max-Age (60 seconds if omitted) and NON_PARTIAL_TIMEOUT. Expiry frees
 the receive slot before another response is admitted. A partial Observe
 notification can expire without ending the registration. A newer
 unprotected Observe serial starts a new lifetime even if the ETag stays
-the same. Duplicate fragments preserve the original deadline. Verify
-expiry, late repairs and reuse independently across client profiles.
+the same. Duplicate fragments preserve the original deadline. A late
+repair cannot reopen an old body after a newer notification fits in
+one datagram. Verify expiry, late repairs and reuse independently
+across client profiles.
 
 For tagged NON writes, retain the Q-Block2 result for repair
 without dispatching the write again. An empty request can retrieve the
