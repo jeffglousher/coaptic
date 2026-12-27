@@ -198,14 +198,15 @@ fn encode_notification(
     age_secs: u32,
     mid: u16,
     seq: Option<u8>,
+    version: u8,
     num: u32,
     encode: impl FnOnce(&coaptic::message::Message<'_>, &mut [u8]) -> usize,
 ) -> Option<Frame> {
     use coaptic::message::{
         BlockValue, Message, MessageId, Opt, OptionsBuilder, Type, encode_uint,
     };
-    let tag = [seq.unwrap_or(1)];
-    let serial = encode_uint(u32::from(tag[0]));
+    let tag = [version];
+    let serial = encode_uint(u32::from(seq.unwrap_or_default()));
     let age = encode_uint(age_secs);
     let size = encode_uint(48);
     let q = BlockValue::from_size(num, num != 2, 16).unwrap().encode();
@@ -234,9 +235,15 @@ fn notification(
     seq: Option<u8>,
     num: u32,
 ) -> Option<Frame> {
-    encode_notification(call, age_secs, mid, seq, num, |msg, bytes| {
-        coaptic::message::encode(msg, bytes).unwrap()
-    })
+    encode_notification(
+        call,
+        age_secs,
+        mid,
+        seq,
+        seq.unwrap_or(1),
+        num,
+        |msg, bytes| coaptic::message::encode(msg, bytes).unwrap(),
+    )
 }
 
 #[test]
@@ -297,7 +304,7 @@ fn protected_expired_body_stays_retired_across_fresh_response_ivs() {
                 .unprotect_request(&decode(&req.bytes[..req.len]).unwrap(), &mut [0; 1280])
                 .unwrap();
             let mut packet = |mid, seq, num| {
-                encode_notification(call, 1, mid, Some(seq), num, |msg, bytes| {
+                encode_notification(call, 1, mid, Some(seq), seq, num, |msg, bytes| {
                     server
                         .protect_response_with_piv(msg, binding, bytes)
                         .unwrap()
@@ -324,6 +331,101 @@ fn protected_expired_body_stays_retired_across_fresh_response_ivs() {
             );
             assert!(app.cancel(call));
         });
+    }
+}
+
+#[cfg(feature = "oscore")]
+fn protected_replacement(asynchronous: bool, expire: bool, collect: bool) {
+    let mut app = peer();
+    app.set_oscore(&mut Some(context(&[1], &[2]))).unwrap();
+    let mut server = context(&[2], &[1]);
+    without_allocating(|| {
+        let call = app
+            .get("data")
+            .observe()
+            .q_block2()
+            .non()
+            .to(PEER)
+            .send(0)
+            .unwrap();
+        let req = app.transport_mut().take().unwrap();
+        let (_, binding) = server
+            .unprotect_request(&decode(&req.bytes[..req.len]).unwrap(), &mut [0; 1280])
+            .unwrap();
+        let mut packet = |mid, seq, tag, num| {
+            encode_notification(call, 1, mid, Some(seq), tag, num, |msg, bytes| {
+                server
+                    .protect_response_with_piv(msg, binding, bytes)
+                    .unwrap()
+            })
+        };
+        step(&mut app, 2, packet(10, 1, 1, 0), asynchronous);
+        if expire {
+            step(&mut app, 1002, None, asynchronous);
+            step(&mut app, 1003, packet(11, 1, 1, 1), asynchronous);
+            assert_eq!(app.storage_usage().rx_body.unwrap().occupied, 0);
+        } else {
+            step(&mut app, 3, packet(11, 1, 1, 1), asynchronous);
+            step(&mut app, 4, packet(12, 1, 1, 2), asynchronous);
+            if collect {
+                assert_eq!(
+                    app.take_response(call).unwrap().unwrap().body(),
+                    Some(&[1; 48][..])
+                );
+            }
+        }
+        // Seal before the new notification, then deliver it afterwards.
+        // The previous Partial IV must not displace the new assembly.
+        let delayed = packet(13, 1, 1, 2);
+        let tag = if expire { 1 } else { 2 };
+        step(&mut app, 1100, packet(20, 2, tag, 0), asynchronous);
+        assert_eq!(app.next_timeout(), Some(2100));
+        step(&mut app, 1101, delayed, asynchronous);
+        step(&mut app, 1102, packet(21, 2, tag, 1), asynchronous);
+        assert!(app.take_response(call).is_none());
+        step(&mut app, 1103, packet(22, 2, tag, 2), asynchronous);
+        assert_eq!(
+            app.take_response(call).unwrap().unwrap().body(),
+            Some(&[tag; 48][..])
+        );
+        // A new authenticated notification can return to an earlier value.
+        for num in 0..3 {
+            step(
+                &mut app,
+                1200,
+                packet(30 + num as u16, 3, 1, num),
+                asynchronous,
+            );
+        }
+        assert_eq!(
+            app.take_response(call).unwrap().unwrap().body(),
+            Some(&[1; 48][..])
+        );
+        assert!(app.cancel(call));
+    });
+}
+
+#[cfg(feature = "oscore")]
+#[test]
+fn fresh_protected_block_zero_can_restart_an_expired_etag() {
+    for asynchronous in [false, true] {
+        protected_replacement(asynchronous, true, false);
+    }
+}
+
+#[cfg(feature = "oscore")]
+#[test]
+fn fresh_protected_notification_supersedes_an_uncollected_body() {
+    for asynchronous in [false, true] {
+        protected_replacement(asynchronous, false, false);
+    }
+}
+
+#[cfg(feature = "oscore")]
+#[test]
+fn protected_delivery_orders_delayed_packets_and_reannounced_etags_by_iv() {
+    for asynchronous in [false, true] {
+        protected_replacement(asynchronous, false, true);
     }
 }
 

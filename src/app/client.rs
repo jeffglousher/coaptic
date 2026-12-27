@@ -1436,10 +1436,18 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
                 Download::Expired(_) | Download::Delivered if options.observe.is_none() => {
                     return Ok(ResponseObservation::Stale);
                 }
-                Download::Expired(tag)
-                    if tag.as_slice() == options.etag && (protected || same_sequence) =>
-                {
-                    return Ok(ResponseObservation::Stale);
+                Download::Expired(tag) if tag.as_slice() == options.etag => {
+                    // Inner Observe is empty under OSCORE. A fresh protected
+                    // block zero may announce the same representation again,
+                    // but a trailing fragment cannot restart an expired body.
+                    let stale = if protected {
+                        options.later_block2
+                    } else {
+                        same_sequence
+                    };
+                    if stale {
+                        return Ok(ResponseObservation::Stale);
+                    }
                 }
                 Download::Notification(tag) => {
                     if tag.as_slice() == options.etag && same_sequence {
@@ -5261,14 +5269,18 @@ where
             let which = crate::storage::RxBlockOpt::QBlock2;
             let (key, expected) =
                 which.body_key(call.token(), peer, options.size2, options.etag)?;
-            // A new notification supersedes this Call's previous ETag
-            // before admission, even if only one receive slot exists.
+            // Supersede only the matching Call's previous notification.
+            // An uncollected reply can itself hold the only receive slot.
             if matches!(observation, ResponseObservation::New { .. })
-                && let Some(Download::Notification(previous)) =
-                    lives.get(call).map(|row| row.download)
-                && previous != key.identity()
+                && let Some(live) = lives.get(call)
+                && match live.download {
+                    Download::Notification(previous) => previous != key.identity(),
+                    Download::Delivered => true,
+                    _ => false,
+                }
+                && let Some(slot) = inbox.slot_for(call)
             {
-                discard_partial(engine, inbox, call);
+                replace_reply(engine, slot, None);
             }
             engine
                 .apply_call_block2(key, block, parsed.payload(), expected, true)
