@@ -194,7 +194,7 @@ fn zero_age_and_a_competing_reply_on_the_expiry_poll_reuse_the_slot() {
 }
 
 fn encode_notification(
-    call: coaptic::Call,
+    token: coaptic::message::Token,
     age_secs: u32,
     mid: u16,
     seq: Option<u8>,
@@ -220,7 +220,7 @@ fn encode_notification(
     options.push(Opt::q_block2(&q)).unwrap();
     let payload = [tag[0]; 16];
     let msg = Message::new(Type::NonConfirmable, Code::CONTENT, MessageId::new(mid))
-        .with_token(call.token())
+        .with_token(token)
         .with_options(options.as_slice())
         .with_payload(&payload);
     let mut frame = Frame::default();
@@ -236,7 +236,7 @@ fn notification(
     num: u32,
 ) -> Option<Frame> {
     encode_notification(
-        call,
+        call.token(),
         age_secs,
         mid,
         seq,
@@ -304,7 +304,7 @@ fn protected_expired_body_stays_retired_across_fresh_response_ivs() {
                 .unprotect_request(&decode(&req.bytes[..req.len]).unwrap(), &mut [0; 1280])
                 .unwrap();
             let mut packet = |mid, seq, num| {
-                encode_notification(call, 1, mid, Some(seq), seq, num, |msg, bytes| {
+                encode_notification(call.token(), 1, mid, Some(seq), seq, num, |msg, bytes| {
                     server
                         .protect_response_with_piv(msg, binding, bytes)
                         .unwrap()
@@ -353,7 +353,7 @@ fn protected_replacement(asynchronous: bool, expire: bool, collect: bool) {
             .unprotect_request(&decode(&req.bytes[..req.len]).unwrap(), &mut [0; 1280])
             .unwrap();
         let mut packet = |mid, seq, tag, num| {
-            encode_notification(call, 1, mid, Some(seq), tag, num, |msg, bytes| {
+            encode_notification(call.token(), 1, mid, Some(seq), tag, num, |msg, bytes| {
                 server
                     .protect_response_with_piv(msg, binding, bytes)
                     .unwrap()
@@ -553,7 +553,7 @@ fn newer_observe_serial_replaces_partial_timing_even_if_the_etag_is_unchanged() 
                     .unwrap();
                 app.transport_mut().take().unwrap();
                 let packet = |mid, seq, num, age| {
-                    encode_notification(call, age, mid, Some(seq), 7, num, |msg, bytes| {
+                    encode_notification(call.token(), age, mid, Some(seq), 7, num, |msg, bytes| {
                         coaptic::message::encode(msg, bytes).unwrap()
                     })
                 };
@@ -624,7 +624,11 @@ fn late_repairs_cannot_replace_or_reopen_a_completed_notification() {
     }
 }
 
-fn pending_notification_repair(app: &mut Reader, asynchronous: bool) -> coaptic::Call {
+fn pending_notification_repair(
+    app: &mut Reader,
+    asynchronous: bool,
+    missing: u32,
+) -> (coaptic::Call, coaptic::message::Token) {
     let call = app
         .get("data")
         .observe()
@@ -634,14 +638,84 @@ fn pending_notification_repair(app: &mut Reader, asynchronous: bool) -> coaptic:
         .send(0)
         .unwrap();
     app.transport_mut().take().unwrap();
-    step(app, 2, notification(call, 5, 11, Some(1), 0), asynchronous);
+    step(
+        app,
+        2,
+        notification(call, 5, 11, Some(1), 1 - missing),
+        asynchronous,
+    );
     step(app, 3, notification(call, 5, 12, Some(1), 2), asynchronous);
     step(app, 4003, None, asynchronous);
     let request = app.transport_mut().take().unwrap();
     let repair = decode(&request.bytes[..request.len]).unwrap();
-    assert_eq!(repair.token(), call.token());
-    assert_eq!(repair.q_block2().next().unwrap().unwrap().num(), 1);
-    call
+    assert_ne!(repair.token(), call.token());
+    assert_eq!(repair.q_block2().next().unwrap().unwrap().num(), missing);
+    (call, repair.token())
+}
+
+fn repair_response(token: coaptic::message::Token, mid: u16, num: u32) -> Option<Frame> {
+    encode_notification(token, 5, mid, None, 1, num, |msg, bytes| {
+        coaptic::message::encode(msg, bytes).unwrap()
+    })
+}
+
+fn refresh_with_pending_repair(asynchronous: bool, expire: bool, observe: bool, missing: u32) {
+    let mut app = peer();
+    without_allocating(|| {
+        let (call, repair) = pending_notification_repair(&mut app, asynchronous, missing);
+        let now = if expire {
+            step(&mut app, 5002, None, asynchronous);
+            12_000
+        } else {
+            4004
+        };
+        let renewed = app
+            .get("data")
+            .reregister_call(call)
+            .q_block2()
+            .non()
+            .to(PEER)
+            .send(now)
+            .unwrap();
+        let request = app.transport_mut().take().unwrap();
+        let registration = decode(&request.bytes[..request.len]).unwrap();
+        assert_eq!(registration.token(), call.token());
+        assert_eq!(renewed, call);
+        assert_eq!(app.storage_usage().rx_body.unwrap().occupied, 0);
+
+        // The old missing-block response has no Observe option. It arrives
+        // before any fragment answering the same-token re-registration.
+        let late = repair_response(repair, 13, missing);
+        step(&mut app, now + 1, late, asynchronous);
+        assert_eq!(app.storage_usage().rx_body.unwrap().occupied, 0);
+        assert!(app.take_response(call).is_none());
+
+        // A server declining Observe may answer with the unchanged ETag.
+        let serial = observe.then_some(2);
+        for num in [2, 0, 1] {
+            let frame = notification(call, 5, 20 + num as u16, serial, num);
+            step(&mut app, now + 2, frame, asynchronous);
+        }
+        let reply = app.take_response(call).unwrap().unwrap();
+        assert_eq!(reply.observe_seq(), serial.map(u32::from));
+        assert_eq!(reply.received_at_ms(), Some(now + 2));
+        assert_eq!(reply.body(), Some(&[serial.unwrap_or(1); 48][..]));
+        assert_eq!(app.storage_usage().rx_body.unwrap().occupied, 0);
+        assert_eq!(app.cancel(call), observe);
+    });
+}
+
+#[test]
+fn a_delayed_repair_cannot_start_the_reply_to_a_refreshed_observation() {
+    for asynchronous in [false, true] {
+        for expire in [false, true] {
+            for observe in [false, true] {
+                for missing in [0, 1] {
+                    refresh_with_pending_repair(asynchronous, expire, observe, missing);
+                }
+            }
+        }
+    }
 }
 
 fn delayed_repair_after_whole_update(asynchronous: bool, expire: bool, collect: bool) {
@@ -649,7 +723,7 @@ fn delayed_repair_after_whole_update(asynchronous: bool, expire: bool, collect: 
 
     let mut app = peer();
     without_allocating(|| {
-        let call = pending_notification_repair(&mut app, asynchronous);
+        let (call, repair) = pending_notification_repair(&mut app, asynchronous, 1);
         let packet = |mid, seq, num| notification(call, 5, mid, seq, num);
         let now = if expire {
             step(&mut app, 5002, None, asynchronous);
@@ -674,7 +748,13 @@ fn delayed_repair_after_whole_update(asynchronous: bool, expire: bool, collect: 
         if collect {
             assert_eq!(app.take_response(call).unwrap().unwrap().payload(), b"ok");
         }
-        step(&mut app, now + 1, packet(14, None, 1), asynchronous);
+        step(
+            &mut app,
+            now + 1,
+            repair_response(repair, 14, 1),
+            asynchronous,
+        );
+        step(&mut app, now + 1, packet(15, None, 1), asynchronous);
         assert_eq!(app.storage_usage().rx_body.unwrap().occupied, 0);
         if !collect {
             assert_eq!(app.take_response(call).unwrap().unwrap().payload(), b"ok");
@@ -714,7 +794,7 @@ fn switch_to_classic(asynchronous: bool, expire: bool) {
 
     let mut app = peer();
     without_allocating(|| {
-        let call = pending_notification_repair(&mut app, asynchronous);
+        let (call, repair) = pending_notification_repair(&mut app, asynchronous, 1);
         let now = if expire { 5002 } else { 4004 };
         let classic = |token, num| {
             let mut opts = OptionsBuilder::<4>::new();
@@ -744,8 +824,15 @@ fn switch_to_classic(asynchronous: bool, expire: bool) {
         let follow = decode(&request.bytes[..request.len]).unwrap();
         assert_ne!(follow.token(), call.token());
         assert_eq!(follow.block2().unwrap().unwrap().num(), 1);
-        // The previous repair uses the registration token. It cannot
-        // supersede the separate exchange for the newer notification.
+        // Neither the retired repair nor a message on the registration
+        // token can supersede the newer notification's separate exchange.
+        assert_ne!(follow.token(), repair);
+        step(
+            &mut app,
+            now + 1,
+            repair_response(repair, 13, 1),
+            asynchronous,
+        );
         step(
             &mut app,
             now + 1,
@@ -808,7 +895,7 @@ fn check_late_repair(asynchronous: bool, deadline: u64) {
         let request = decode(&frame.bytes[..frame.len]).unwrap();
         assert_eq!(request.q_block2().next().unwrap().unwrap().num(), 1);
         assert_eq!(app.next_timeout(), Some(deadline.min(305_000)));
-        let repair = notification(call, 5, 23, None, 1);
+        let repair = repair_response(request.token(), 23, 1);
         step(&mut app, 304_001, repair, asynchronous);
         let result = app.take_response(call).unwrap();
         if deadline == 304_001 {
@@ -832,29 +919,105 @@ fn notification_repair_outlives_the_registration_request() {
 }
 
 fn large_update(call: coaptic::Call, num: u32) -> Option<Frame> {
-    use coaptic::message::{BlockValue, Message, MessageId, Opt, Type, encode, encode_uint};
+    window_block(call.token(), num, true, 1)
+}
+
+fn window_block(
+    token: coaptic::message::Token,
+    num: u32,
+    observed: bool,
+    max_age: u32,
+) -> Option<Frame> {
+    use coaptic::message::{
+        BlockValue, Message, MessageId, Opt, OptionsBuilder, Type, encode, encode_uint,
+    };
     let serial = encode_uint(2);
-    let age = encode_uint(1);
+    let age = encode_uint(max_age);
     let size = encode_uint(176);
     let q = BlockValue::from_size(num, num < 10, 16).unwrap().encode();
-    let opts = [
-        Opt::etag(&[2]),
-        Opt::observe(&serial),
-        Opt::max_age(&age),
-        Opt::size2(&size),
-        Opt::q_block2(&q),
-    ];
+    let mut opts = OptionsBuilder::<5>::new();
+    opts.push(Opt::etag(&[2])).unwrap();
+    if observed {
+        opts.push(Opt::observe(&serial)).unwrap();
+    }
+    opts.push(Opt::max_age(&age)).unwrap();
+    opts.push(Opt::size2(&size)).unwrap();
+    opts.push(Opt::q_block2(&q)).unwrap();
     let msg = Message::new(
         Type::NonConfirmable,
         Code::CONTENT,
         MessageId::new(20 + num as u16),
     )
-    .with_token(call.token())
-    .with_options(&opts)
+    .with_token(token)
+    .with_options(opts.as_slice())
     .with_payload(&[2; 16]);
     let mut frame = Frame::default();
     frame.len = encode(&msg, &mut frame.bytes).unwrap();
     Some(frame)
+}
+
+#[test]
+fn original_and_repaired_blocks_finish_one_window_then_continue_on_the_observation() {
+    use coaptic::storage::ExchangeKey;
+    for asynchronous in [false, true] {
+        for repair_last in [false, true] {
+            let mut app = peer();
+            without_allocating(|| {
+                let call = app
+                    .get("data")
+                    .observe()
+                    .q_block2()
+                    .non()
+                    .to(PEER)
+                    .send(0)
+                    .unwrap();
+                app.transport_mut().take().unwrap();
+                let original = |num| window_block(call.token(), num, true, 30);
+                for num in [0, 2, 3, 5, 6, 7, 8, 9] {
+                    step(&mut app, 2, original(num), asynchronous);
+                }
+                step(&mut app, 4002, None, asynchronous);
+                let frame = app.transport_mut().take().unwrap();
+                let missing = decode(&frame.bytes[..frame.len]).unwrap();
+                assert!(missing.q_block2().map(|b| b.unwrap().num()).eq([1, 4]));
+                assert_ne!(missing.token(), call.token());
+                let repair = ExchangeKey::new(missing.token(), PEER);
+                let owner = ExchangeKey::new(call.token(), PEER);
+                assert!(app.engine().lookup_exchange(owner).is_none());
+                assert!(app.engine().lookup_exchange(repair).is_some());
+
+                // Bytes from a different ETag on the repair Token cannot
+                // displace the notification or consume its repair exchange.
+                step(
+                    &mut app,
+                    4003,
+                    repair_response(missing.token(), 40, 1),
+                    asynchronous,
+                );
+                let mut replies = [original(1), window_block(missing.token(), 4, false, 30)];
+                if !repair_last {
+                    replies.reverse();
+                }
+                step(&mut app, 4004, replies[0], asynchronous);
+                assert!(app.engine().lookup_exchange(repair).is_some());
+                step(&mut app, 4005, replies[1], asynchronous);
+                assert!(app.engine().lookup_exchange(repair).is_none());
+                let frame = app.transport_mut().take().expect("Continue");
+                let next = decode(&frame.bytes[..frame.len]).unwrap();
+                let block = next.q_block2().next().unwrap().unwrap();
+                assert_eq!(
+                    (next.token(), block.num(), block.more()),
+                    (call.token(), 10, true)
+                );
+                step(&mut app, 4006, original(10), asynchronous);
+                let reply = app.take_response(call).unwrap().unwrap();
+                assert_eq!(reply.observe_seq(), Some(2));
+                assert_eq!(reply.body(), Some(&[2; 176][..]));
+                assert!(app.engine().lookup_exchange(owner).is_none());
+                assert!(app.cancel(call));
+            });
+        }
+    }
 }
 
 fn check_non_continue(asynchronous: bool, now: u64, lose: bool) {

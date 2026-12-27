@@ -72,8 +72,11 @@ A NON notification uses NON Continue even after a CON registration.
 A newer unprotected Observe serial starts a new lifetime even if the ETag stays
 the same. Duplicate fragments preserve the original deadline. A late
 repair cannot reopen an old body after a newer notification fits in
-one datagram or replace a newer classic Block2 exchange. Verify
-expiry, late repairs and reuse independently across client profiles.
+one datagram or replace a newer classic Block2 exchange. Unprotected
+notification repairs use a separate token so a delayed block cannot
+start a reply to a renewed registration. Continue uses the observation
+token. OSCORE retains its request binding. Verify expiry, renewal, late
+repairs and reuse independently across client profiles.
 
 For tagged NON writes, retain the Q-Block2 result for repair
 without dispatching the write again. An empty request can retrieve the
