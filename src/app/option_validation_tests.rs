@@ -56,10 +56,18 @@ fn compare_case(code: Code, extra: &[Opt<'_>], oscore: &oscore::Field<4>) {
     let mut wire = [0; 128];
     let n = encode(&message, &mut wire).unwrap();
     let parsed = decode(&wire[..n]).unwrap();
-    // The only deliberate change from ac39f907 is accepting repeatable,
-    // individually valid Request-Tags (RFC 9175 §3.2).
+    // Deliberate RFC changes from ac39f907:
+    // - Accept repeatable, individually valid Request-Tags (RFC 9175 §3.2).
+    // - Reject supernumerary Block1/Block2, repeated OSCORE, and undecodable
+    //   Q-Block1 (RFC 7252 §§5.4.3/5.4.5, RFC 7959 §2.1, RFC 8613 §4.1.3, RFC 9177 §4.1).
     let legacy = legacy_bad_option_request(&parsed, oscore);
-    let expected = if parsed.request_tag().nth(1).is_some()
+    let strengthened_critical = parsed.get_options(OptionNumber::BLOCK1).nth(1).is_some()
+        || parsed.get_options(OptionNumber::BLOCK2).nth(1).is_some()
+        || parsed.get_options(OptionNumber::OSCORE).nth(1).is_some()
+        || parsed.q_block1().is_some_and(|block| block.is_err());
+    let expected = if strengthened_critical {
+        true
+    } else if parsed.request_tag().nth(1).is_some()
         && parsed.request_tag().all(|value| value.len() <= 8)
     {
         assert!(legacy);

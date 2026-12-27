@@ -3828,6 +3828,7 @@ struct RequestOptions<'a> {
     no_response: Option<NoResponse>,
     proxy: bool,
     bad_option: bool,
+    critical_reject: bool,
     unknown_critical: Option<crate::message::OptionNumber>,
     missing_q1_metadata: bool,
     missing_fetch_format: bool,
@@ -3839,18 +3840,87 @@ fn request_options<'a, K: OwnedToken, const REQUESTS: usize>(
     oscore: &oscore::Field<REQUESTS, K>,
 ) -> (RequestOptions<'a>, request::RequestUri<'a>) {
     use crate::message::OptionNumber;
+    const SEEN_URI_HOST: u16 = 1 << 0;
+    const SEEN_IF_NONE_MATCH: u16 = 1 << 1;
+    const SEEN_URI_PORT: u16 = 1 << 2;
+    const SEEN_OSCORE: u16 = 1 << 3;
+    const SEEN_ACCEPT: u16 = 1 << 4;
+    const SEEN_BLOCK1: u16 = 1 << 5;
+    const SEEN_BLOCK2: u16 = 1 << 6;
+    const SEEN_PROXY_URI: u16 = 1 << 7;
+    const SEEN_PROXY_SCHEME: u16 = 1 << 8;
+
     let fetch = parsed.code() == Code::FETCH;
     let mut uri = request::RequestUri::default();
     let mut result = RequestOptions {
         valid_q_selections: true,
         ..Default::default()
     };
+    let mut seen = 0u16;
     let mut format = false;
     let mut q_start = false;
     for (tail, option) in parsed.options().positioned() {
         match option.number() {
-            OptionNumber::URI_PATH | OptionNumber::URI_QUERY => uri.record(tail, option),
-            OptionNumber::PROXY_URI | OptionNumber::PROXY_SCHEME => result.proxy = true,
+            OptionNumber::IF_MATCH => {
+                if option.value().len() > 8 {
+                    result.bad_option = true;
+                    result.critical_reject = true;
+                }
+            }
+            OptionNumber::URI_HOST => {
+                let bad = (seen & SEEN_URI_HOST) != 0
+                    || option.value().is_empty()
+                    || option.value().len() > 255
+                    || option.as_str().is_err();
+                seen |= SEEN_URI_HOST;
+                result.bad_option |= bad;
+                result.critical_reject |= bad;
+            }
+            OptionNumber::IF_NONE_MATCH => {
+                let bad = (seen & SEEN_IF_NONE_MATCH) != 0 || !option.value().is_empty();
+                seen |= SEEN_IF_NONE_MATCH;
+                result.bad_option |= bad;
+                result.critical_reject |= bad;
+            }
+            OptionNumber::URI_PORT => {
+                let bad = (seen & SEEN_URI_PORT) != 0 || option.value().len() > 2;
+                seen |= SEEN_URI_PORT;
+                result.bad_option |= bad;
+                result.critical_reject |= bad;
+            }
+            OptionNumber::URI_PATH | OptionNumber::URI_QUERY => {
+                if option.value().len() > 255 {
+                    result.bad_option = true;
+                    result.critical_reject = true;
+                }
+                uri.record(tail, option);
+            }
+            OptionNumber::ACCEPT => {
+                let bad = (seen & SEEN_ACCEPT) != 0 || option.value().len() > 2;
+                seen |= SEEN_ACCEPT;
+                result.bad_option |= bad;
+                result.critical_reject |= bad;
+            }
+            OptionNumber::PROXY_URI => {
+                let bad = (seen & SEEN_PROXY_URI) != 0
+                    || option.value().is_empty()
+                    || option.value().len() > 1034
+                    || option.as_str().is_err();
+                seen |= SEEN_PROXY_URI;
+                result.proxy = true;
+                result.bad_option |= bad;
+                result.critical_reject |= bad;
+            }
+            OptionNumber::PROXY_SCHEME => {
+                let bad = (seen & SEEN_PROXY_SCHEME) != 0
+                    || option.value().is_empty()
+                    || option.value().len() > 255
+                    || option.as_str().is_err();
+                seen |= SEEN_PROXY_SCHEME;
+                result.proxy = true;
+                result.bad_option |= bad;
+                result.critical_reject |= bad;
+            }
             OptionNumber::NO_RESPONSE if result.no_response.is_none() => {
                 result.no_response =
                     Some(NoResponse::decode(option.value()).unwrap_or(NoResponse::DEFAULT));
@@ -3869,22 +3939,51 @@ fn request_options<'a, K: OwnedToken, const REQUESTS: usize>(
             OptionNumber::OBSERVE if result.observe.is_none() => {
                 result.observe = Some(crate::message::decode_observe(option.value()));
             }
-            OptionNumber::OSCORE => result.bad_option |= !oscore::is_active(oscore),
-            OptionNumber::BLOCK1 if result.block1.is_none() => {
-                result.block1 = option.as_block().ok();
-                result.bad_option |= result.block1.is_none();
+            OptionNumber::OSCORE => {
+                let bad = (seen & SEEN_OSCORE) != 0
+                    || option.value().len() > 255
+                    || !oscore::is_active(oscore);
+                seen |= SEEN_OSCORE;
+                result.bad_option |= bad;
+                result.critical_reject |= bad;
             }
-            OptionNumber::BLOCK2 if result.block2.is_none() => {
-                result.block2 = option.as_block().ok();
-                result.bad_option |= result.block2.is_none();
+            OptionNumber::BLOCK1 => {
+                if (seen & SEEN_BLOCK1) != 0 {
+                    result.bad_option = true;
+                    result.critical_reject = true;
+                } else {
+                    seen |= SEEN_BLOCK1;
+                    result.block1 = option.as_block().ok();
+                    if result.block1.is_none() {
+                        result.bad_option = true;
+                        result.critical_reject = true;
+                    }
+                }
+            }
+            OptionNumber::BLOCK2 => {
+                if (seen & SEEN_BLOCK2) != 0 {
+                    result.bad_option = true;
+                    result.critical_reject = true;
+                } else {
+                    seen |= SEEN_BLOCK2;
+                    result.block2 = option.as_block().ok();
+                    if result.block2.is_none() {
+                        result.bad_option = true;
+                        result.critical_reject = true;
+                    }
+                }
             }
             OptionNumber::Q_BLOCK1 => {
-                result.bad_option |= result.q_block1.is_some();
-                result.q_block1.get_or_insert_with(|| option.as_block());
+                let block = option.as_block();
+                let bad = result.q_block1.is_some() || block.is_err();
+                result.bad_option |= bad;
+                result.critical_reject |= bad;
+                result.q_block1.get_or_insert(block);
             }
             OptionNumber::Q_BLOCK2 => {
                 let Ok(value) = option.as_block() else {
                     result.bad_option = true;
+                    result.critical_reject = true;
                     continue;
                 };
                 result.bad_option |= value.is_bert();
@@ -3902,6 +4001,7 @@ fn request_options<'a, K: OwnedToken, const REQUESTS: usize>(
             number if number.is_critical() && !number.is_known() => {
                 result.unknown_critical.get_or_insert(number);
                 result.bad_option = true;
+                result.critical_reject = true;
             }
             _ => {}
         }
@@ -4486,14 +4586,43 @@ where
     }
 
     let (options, uri) = request_options(&parsed, oscore);
-    // RFC 7252 §§4.3 and 5.4.1. Reject an unsupported critical option in
-    // a NON request before selecting a response or dispatching the resource.
-    if parsed.ty() == Type::NonConfirmable && options.unknown_critical.is_some() {
-        let outcome = send_empty_rst(engine, io, peer, parsed.message_id());
+    // RFC 7252 §§4.3, 5.4.1, 5.4.3 and 5.4.5. Reject an unrecognized,
+    // out-of-range, or supernumerary critical option before proxy or
+    // resource dispatch (Reset for NON, 4.02 Bad Option for CON).
+    let no_response = options.no_response.unwrap_or(NoResponse::DEFAULT);
+    if options.unknown_critical.is_some() || options.critical_reject {
+        if parsed.ty() == Type::NonConfirmable {
+            let outcome = send_empty_rst(engine, io, peer, parsed.message_id());
+            let _ = engine.release_rx(rx);
+            return outcome;
+        }
+        let meta = SendResponse {
+            dest: peer,
+            ty: parsed.ty(),
+            mid: parsed.message_id(),
+            token: parsed.token(),
+            no_response,
+            block2: None,
+            q_block2: None,
+            q_request: None,
+            block1: None,
+            oscore: oscore_req,
+            request: parsed.code(),
+        };
+        let response = Response::bad_option(options.unknown_critical);
+        let outcome = send_response(
+            engine,
+            io,
+            ids,
+            meta,
+            &response,
+            now_ms,
+            oscore,
+            dedup_closed,
+        );
         let _ = engine.release_rx(rx);
         return outcome;
     }
-    let no_response = options.no_response.unwrap_or(NoResponse::DEFAULT);
     // Origin: Proxy-Uri / Proxy-Scheme MUST 5.05 (RFC 7252 §5.10.2).
     // Before the site so a missing Uri-Path is not 4.04.
     if options.proxy {

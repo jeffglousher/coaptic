@@ -516,12 +516,14 @@ fn q_if_none_match_changed_num0_illegal_later_and_malformed_refuse_without_corru
                 server.transport_mut().incoming = Some(bad);
                 server.poll(2).unwrap();
                 let response = server.transport_mut().take().unwrap();
-                assert!(
-                    decode(&response.bytes[..response.len])
-                        .unwrap()
-                        .code()
-                        .is_client_error()
-                );
+                let reply = decode(&response.bytes[..response.len]).unwrap();
+                if mutation < 2 {
+                    assert!(reply.code().is_client_error());
+                } else {
+                    // RFC 7252 §§5.4.1, 5.4.3, 5.4.5: malformed or repeated critical
+                    // If-None-Match in a NON request MUST be rejected with Reset.
+                    assert!(reply.is_empty_rst());
+                }
                 assert_eq!(DISPATCHES.with(Cell::get), 0);
                 assert_eq!(EFFECTS.with(Cell::get), 0);
                 server.transport_mut().incoming = Some(later);
