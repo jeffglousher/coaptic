@@ -950,7 +950,8 @@ enum Download<K> {
     Continuation(K),
     Partial(Option<K>),
     Notification(BodyTag),
-    AwaitNotification(BodyTag),
+    Expired(BodyTag),
+    Delivered,
 }
 
 impl<K: Copy> Download<K> {
@@ -1432,9 +1433,11 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
             // Partial IV orders messages, but does not identify a new body.
             let same_sequence = options.observe == Some(row.observed_seq);
             match row.download {
-                Download::AwaitNotification(tag)
-                    if options.observe.is_none()
-                        || (tag.as_slice() == options.etag && (protected || same_sequence)) =>
+                Download::Expired(_) | Download::Delivered if options.observe.is_none() => {
+                    return Ok(ResponseObservation::Stale);
+                }
+                Download::Expired(tag)
+                    if tag.as_slice() == options.etag && (protected || same_sequence) =>
                 {
                     return Ok(ResponseObservation::Stale);
                 }
@@ -5179,7 +5182,7 @@ where
                     call,
                     rx,
                     progress.id(),
-                    None,
+                    crate::storage::RxBlockOpt::Block2,
                     metadata,
                     full_responses,
                 );
@@ -5272,7 +5275,7 @@ where
                 .map(|progress| (progress, key.identity()))
         });
         match progress {
-            Ok((progress, tag)) if progress.complete() => {
+            Ok((progress, _)) if progress.complete() => {
                 lives.record_observation(call, observation, now_ms);
                 let _ = engine.note_q2_receive(progress.id(), now_ms, parsed.ty());
                 finish_assembled(
@@ -5284,7 +5287,7 @@ where
                     call,
                     rx,
                     progress.id(),
-                    Some(tag),
+                    crate::storage::RxBlockOpt::QBlock2,
                     metadata,
                     full_responses,
                 );
@@ -5475,7 +5478,7 @@ fn finish_assembled<Mem, const CALLS: usize, const REQUESTS: usize>(
     call: Call<Mem::Token>,
     rx: SlotId,
     body: SlotId,
-    q_tag: Option<BodyTag>,
+    option: crate::storage::RxBlockOpt,
     metadata: ReplyCapture<'_, '_, Mem::Token>,
     full_responses: bool,
 ) where
@@ -5503,12 +5506,10 @@ fn finish_assembled<Mem, const CALLS: usize, const REQUESTS: usize>(
         .unwrap_or(incoming);
     if let Some(live) = lives.get_mut(call) {
         live.release_download(oscore);
-        // A late repair must neither replace a queued notification nor
-        // start assembling it again after the application collects it.
-        if let Some(tag) = q_tag
-            && timing.observe_age.is_some()
-        {
-            live.download = Download::AwaitNotification(tag);
+        // Ignore late repairs, but allow the server to send another
+        // notification for the same successfully delivered representation.
+        if matches!(option, crate::storage::RxBlockOpt::QBlock2) && timing.observe_age.is_some() {
+            live.download = Download::Delivered;
         }
     }
     accept_client_observe(engine, lives, call, timing.observe_age, timing.received_at);
@@ -7603,7 +7604,7 @@ fn expire_q2_partial<Mem, const CALLS: usize, const REQUESTS: usize>(
         }
         take_exchange(engine, call.token(), call.peer);
         live.release_download(oscore);
-        live.download = Download::AwaitNotification(tag);
+        live.download = Download::Expired(tag);
     } else {
         fail_call_row(
             engine,
