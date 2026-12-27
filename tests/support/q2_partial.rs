@@ -774,3 +774,158 @@ fn classic_notification_keeps_its_exchange_after_q_block2_expiry() {
         switch_to_classic(asynchronous, true);
     }
 }
+
+fn check_late_repair(asynchronous: bool, deadline: u64) {
+    let mut app = peer();
+    without_allocating(|| {
+        let call = app
+            .get("data")
+            .observe()
+            .q_block2()
+            .non()
+            .to(PEER)
+            .deadline(deadline)
+            .send(0)
+            .unwrap();
+        app.transport_mut().take().unwrap();
+        for num in 0..3 {
+            let initial = notification(call, 600, 10 + num as u16, Some(0), num);
+            step(&mut app, 2, initial, asynchronous);
+        }
+        assert_eq!(
+            app.take_response(call).unwrap().unwrap().observe_seq(),
+            Some(0)
+        );
+
+        // The registration request's exchange lifetime has elapsed.
+        // The new partial has five seconds of its own to repair block 1.
+        for num in [0, 2] {
+            let update = notification(call, 5, 20 + num as u16, Some(1), num);
+            step(&mut app, 300_000, update, asynchronous);
+        }
+        step(&mut app, 304_000, None, asynchronous);
+        let frame = app.transport_mut().take().unwrap();
+        let request = decode(&frame.bytes[..frame.len]).unwrap();
+        assert_eq!(request.q_block2().next().unwrap().unwrap().num(), 1);
+        assert_eq!(app.next_timeout(), Some(deadline.min(305_000)));
+        let repair = notification(call, 5, 23, None, 1);
+        step(&mut app, 304_001, repair, asynchronous);
+        let result = app.take_response(call).unwrap();
+        if deadline == 304_001 {
+            assert_eq!(result.unwrap_err(), CallFailure::DeadlineExceeded);
+        } else {
+            let reply = result.unwrap();
+            assert_eq!(reply.body(), Some(&[1; 48][..]));
+            assert_eq!(reply.observe_seq(), Some(1));
+            assert!(app.cancel(call));
+        }
+        assert_eq!(app.storage_usage().rx_body.unwrap().occupied, 0);
+    });
+}
+
+#[test]
+fn notification_repair_outlives_the_registration_request() {
+    for asynchronous in [false, true] {
+        check_late_repair(asynchronous, 310_000);
+        check_late_repair(asynchronous, 304_001);
+    }
+}
+
+fn large_update(call: coaptic::Call, num: u32) -> Option<Frame> {
+    use coaptic::message::{BlockValue, Message, MessageId, Opt, Type, encode, encode_uint};
+    let serial = encode_uint(2);
+    let age = encode_uint(1);
+    let size = encode_uint(176);
+    let q = BlockValue::from_size(num, num < 10, 16).unwrap().encode();
+    let opts = [
+        Opt::etag(&[2]),
+        Opt::observe(&serial),
+        Opt::max_age(&age),
+        Opt::size2(&size),
+        Opt::q_block2(&q),
+    ];
+    let msg = Message::new(
+        Type::NonConfirmable,
+        Code::CONTENT,
+        MessageId::new(20 + num as u16),
+    )
+    .with_token(call.token())
+    .with_options(&opts)
+    .with_payload(&[2; 16]);
+    let mut frame = Frame::default();
+    frame.len = encode(&msg, &mut frame.bytes).unwrap();
+    Some(frame)
+}
+
+fn check_non_continue(asynchronous: bool, now: u64, lose: bool) {
+    use coaptic::message::{Message, Opt, Type, encode, encode_uint};
+    let mut app = peer();
+    without_allocating(|| {
+        let call = app
+            .get("data")
+            .observe()
+            .q_block2()
+            .to(PEER)
+            .send(0)
+            .unwrap();
+        let request = app.transport_mut().take().unwrap();
+        let registration = decode(&request.bytes[..request.len]).unwrap();
+        assert_eq!(registration.ty(), Type::Confirmable);
+        let first = encode_uint(1);
+        let age = encode_uint(600);
+        let options = [Opt::observe(&first), Opt::max_age(&age)];
+        let ack = Message::new(
+            Type::Acknowledgement,
+            Code::CONTENT,
+            registration.message_id(),
+        )
+        .with_token(call.token())
+        .with_options(&options)
+        .with_payload(b"v1");
+        let mut frame = Frame::default();
+        frame.len = encode(&ack, &mut frame.bytes).unwrap();
+        step(&mut app, 1, Some(frame), asynchronous);
+        assert_eq!(app.take_response(call).unwrap().unwrap().payload(), b"v1");
+        assert_eq!(app.engine_mut().tx_occupied(), 0);
+
+        for num in 0..10 {
+            step(&mut app, now, large_update(call, num), asynchronous);
+        }
+        let request = app.transport_mut().take().expect("Continue");
+        let pull = decode(&request.bytes[..request.len]).unwrap();
+        let block = pull.q_block2().next().unwrap().unwrap();
+        assert_eq!((block.num(), block.more()), (10, true));
+        assert_eq!(app.next_timeout(), Some(now + 1000));
+        if lose {
+            step(&mut app, now + 1000, None, asynchronous);
+            assert!(app.take_response(call).is_none());
+        } else {
+            step(&mut app, now + 1, large_update(call, 10), asynchronous);
+            let reply = app.take_response(call).unwrap().unwrap();
+            assert_eq!(reply.body(), Some(&[2; 176][..]));
+        }
+        assert_eq!(app.storage_usage().rx_body.unwrap().occupied, 0);
+        step(&mut app, now + 3500, None, asynchronous);
+        assert_eq!(app.transport().len, 0, "stale Continue retried");
+        assert_eq!(pull.ty(), Type::NonConfirmable);
+        assert_eq!(app.engine_mut().tx_occupied(), 0);
+        for num in 0..3 {
+            let next = notification(call, 5, 40 + num as u16, Some(3), num);
+            step(&mut app, now + 3501, next, asynchronous);
+        }
+        assert_eq!(
+            app.take_response(call).unwrap().unwrap().body(),
+            Some(&[3; 48][..])
+        );
+        assert!(app.cancel(call));
+    });
+}
+
+#[test]
+fn expired_non_notification_stops_continue_after_confirmable_registration() {
+    for asynchronous in [false, true] {
+        check_non_continue(asynchronous, 2, true);
+        check_non_continue(asynchronous, 300_000, true);
+        check_non_continue(asynchronous, 300_000, false);
+    }
+}

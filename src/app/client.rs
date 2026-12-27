@@ -1104,6 +1104,13 @@ impl<K: OwnedToken> LiveCall<K> {
         };
         self.due_ms = now_ms.saturating_add(u64::from(duration));
     }
+
+    fn exchange_expiry(&self) -> Option<u64> {
+        // A notification may arrive long after the registration request.
+        // Its Continue and repairs share the first fragment's deadline.
+        (self.due_ms != 0 && !matches!(self.download, Download::Notification(_)))
+            .then_some(self.due_ms)
+    }
 }
 
 /// Path / type for an outstanding client request (Block1 / Block2 Continue).
@@ -1245,9 +1252,9 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
             // requested interval or beyond the current minimum cannot win.
             let earlier = |time: &u64| eligible(*time) && next.is_none_or(|old| *time < old);
             let deadline = live.deadline().filter(earlier);
-            let lifetime = Some(live.due_ms).filter(|time| {
-                *time != 0 && earlier(time) && deadline.is_none_or(|end| *time < end)
-            });
+            let lifetime = live
+                .exchange_expiry()
+                .filter(|time| earlier(time) && deadline.is_none_or(|end| *time < end));
             if (deadline.is_none() && lifetime.is_none())
                 || (inbox.contains(live.call) && !client_observe_live(engine, live.call))
             {
@@ -5388,7 +5395,7 @@ where
                 let _ = engine.note_q2_receive(progress.id(), now_ms, parsed.ty());
                 // CON payloads advance through their individual ACKs (RFC 9177
                 // appendix A.2). A window pull races the sender's next CON train.
-                let outcome = if parsed.ty() != Type::Confirmable
+                let outcome = if parsed.ty() == Type::NonConfirmable
                     && needs_q_continue(engine, progress.id())
                 {
                     take_exchange(engine, exchange_token, peer);
@@ -5857,7 +5864,9 @@ where
         peer,
         None,
         &[block],
-        None,
+        // Continue the NON stream even if the registration was CON.
+        // A separate CON retry could outlive the partial notification.
+        Some(Type::NonConfirmable),
     )
 }
 
@@ -7678,7 +7687,7 @@ pub(crate) fn expire_client_exchanges<Mem, const CALLS: usize, const REQUESTS: u
             expire_q2_partial(engine, inbox, oscore, live);
             continue;
         }
-        let lifetime_reached = live.due_ms != 0 && now_ms >= live.due_ms;
+        let lifetime_reached = live.exchange_expiry().is_some_and(|due| now_ms >= due);
         if live.retired || (!deadline_reached && !lifetime_reached) {
             continue;
         }

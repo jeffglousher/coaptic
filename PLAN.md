@@ -66,8 +66,10 @@ recovery and concurrent proxy-tagged uploads independently.
 The client bounds incomplete Q-Block2 replies by the first fragment's
 Max-Age (60 seconds if omitted) and NON_PARTIAL_TIMEOUT. Expiry frees
 the receive slot before another response is admitted. A partial Observe
-notification can expire without ending the registration. A newer
-unprotected Observe serial starts a new lifetime even if the ETag stays
+notification can expire without ending the registration. Continue and
+repair requests follow the notification's lifetime and the Call deadline.
+A NON notification uses NON Continue even after a CON registration.
+A newer unprotected Observe serial starts a new lifetime even if the ETag stays
 the same. Duplicate fragments preserve the original deadline. A late
 repair cannot reopen an old body after a newer notification fits in
 one datagram or replace a newer classic Block2 exchange. Verify
