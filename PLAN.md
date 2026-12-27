@@ -1,6 +1,6 @@
 # Project plan
 
-Updated 2026-12-26 UTC. Full-time adoption depends on predictable timing under
+Updated 2026-12-27 UTC. Full-time adoption depends on predictable timing under
 changing load, followed by CPU per verified completion, equivalent blockwise
 memory and sustained stability. Track implementation and comparison work in
 [#650](https://github.com/jeffglousher/coaptic/issues/650) and remaining device
@@ -151,13 +151,14 @@ poll sends one set, and a failed send resumes at the first unsent block.
 If Continue arrives during that retry interval, resume at the block
 containing the first unsent byte in the requested block size. Explicit
 repairs leave the stream cursor in place.
-If the first set stops partway through a deferred whole-body GET or
-FETCH, matching repairs and Continue can read the retained response
-while the application still holds its retryable completion handle.
-The original deferred deadline still releases the body and pending work.
-Verify both boundaries independently, including competing repairs,
-cancellation, OSCORE binding and expiry during a gap. Check Observe
-responses separately.
+On 30ec6f9a (#888), a deferred whole-body GET or FETCH can serve repairs
+and Continue after an interrupted first set while the caller retains
+the completion handle. Local sync and async checks cover an outstanding
+three-set repair, a competing request, cancellation, expiry at the next
+send deadline and reuse, both unprotected and with OSCORE.
+Next, verify these cases independently. Check each payload and request
+binding, one handler invocation per read, no send at expiry and successful
+reuse after release. Keep Observe responses separate.
 
 When Continue is lost, a retained ordinary GET with complete reply
 metadata can send its next Q-Block2 set after the same randomized interval.

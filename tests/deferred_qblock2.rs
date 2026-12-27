@@ -9,6 +9,9 @@ use coaptic::{App, Code, Endpoint, Response};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
+#[path = "support/deferred_read.rs"]
+mod deferred_read;
+
 thread_local! {
     static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
     static FAIL_RANDOM: Cell<bool> = const { Cell::new(false) };
@@ -218,6 +221,24 @@ impl Peer {
         etag: Option<&[u8]>,
         body: &[u8],
     ) -> Frame {
+        self.selection(
+            Message::con(code, MessageId::new(mid), Token::new(b"owner").unwrap()),
+            path,
+            blocks,
+            observe,
+            etag,
+            body,
+        )
+    }
+    fn selection(
+        &mut self,
+        request: Message<'_>,
+        path: &str,
+        blocks: &[BlockValue],
+        observe: bool,
+        etag: Option<&[u8]>,
+        body: &[u8],
+    ) -> Frame {
         let mut options = coaptic::message::OptionsBuilder::<16>::new();
         if let Some(tag) = etag {
             options.push(Opt::etag(tag)).unwrap();
@@ -229,7 +250,7 @@ impl Peer {
         }
         options.push(Opt::uri_path(path)).unwrap();
         let cf = ContentFormat::CBOR.encode();
-        if code == Code::FETCH {
+        if request.code() == Code::FETCH {
             options.push(Opt::content_format(&cf)).unwrap();
         }
         let values: [_; 11] = core::array::from_fn(|index| {
@@ -242,11 +263,7 @@ impl Peer {
         for value in &values[..blocks.len()] {
             options.push(Opt::q_block2(value)).unwrap();
         }
-        let message = Message::new(Type::Confirmable, code, MessageId::new(mid))
-            .with_token(Token::new(b"owner").unwrap())
-            .with_options(options.as_slice())
-            .with_payload(body);
-        self.encode(&message)
+        self.encode(&request.with_options(options.as_slice()).with_payload(body))
     }
     fn encode(&mut self, message: &Message<'_>) -> Frame {
         let mut frame = Frame::default();
