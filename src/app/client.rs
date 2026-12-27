@@ -1152,8 +1152,14 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
     }
 
     fn owner(&self, token: K, peer: Endpoint) -> Call<K> {
+        self.continuation(token, peer)
+            .map(|i| self.rows[i].as_ref().expect("matched continuation").call)
+            .unwrap_or(Call::new(token, peer))
+    }
+
+    fn continuation(&self, token: K, peer: Endpoint) -> Option<usize> {
         if self.is_empty() {
-            return Call::new(token, peer);
+            return None;
         }
         for index in 0..CALLS {
             if self.present[index]
@@ -1161,10 +1167,10 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
                 && row.call.peer == peer
                 && row.download.token() == Some(token)
             {
-                return row.call;
+                return Some(index);
             }
         }
-        Call::new(token, peer)
+        None
     }
 
     fn fresh_token<E>(
@@ -1469,26 +1475,6 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
             return Ok(ResponseObservation::Ordinary);
         }
         let live = self.get(call);
-        if live.is_none()
-            && !protected
-            && let Some(row) = self.rows.iter().flatten().find(|row| {
-                row.call.peer == call.peer && row.download == Download::Repair(call.token())
-            })
-        {
-            // A repair can only contribute to the requested body (RFC 9177 §4.5).
-            return Ok(
-                if q_block
-                    && options.observe.is_none()
-                    && inbox
-                        .partial_tag(row.call)
-                        .is_some_and(|tag| tag.as_slice() == options.etag)
-                {
-                    ResponseObservation::Ordinary
-                } else {
-                    ResponseObservation::Stale
-                },
-            );
-        }
         if q_block && let Some(row) = live {
             // A repair has no Observe option (RFC 9177 §4.5). A fresh OSCORE
             // Partial IV orders messages, but does not identify a new body.
@@ -4990,20 +4976,47 @@ impl<'a> MatchedResponse<'a> {
         protected: bool,
     ) -> Self {
         let options = ResponseOptions::read(parsed);
+        // Resolve a continuation once, before the ordinary reply fast path.
+        // Both poll APIs use this same owner for completion and cancellation.
+        let target = if let ResponseTarget::Exchange(mid) = target
+            && let Some(i) = lives.continuation(parsed.token(), peer)
+        {
+            ResponseTarget::Continuation(mid, i)
+        } else {
+            target
+        };
         // A delayed Continue or missing-block report can share the Token
         // of an in-progress reply. It belongs to the completed upload and
         // must not replace the reply or take ownership of its repair timer.
         let feedback = parsed.code() == Code::CONTINUE
             || (parsed.code() == Code::REQUEST_ENTITY_INCOMPLETE
                 && options.format == Some(Ok(ContentFormat::MISSING_BLOCKS)));
-        let observation = if feedback
+        let observation = if let ResponseTarget::Continuation(_, i) = target
+            && let Some(row) = lives.rows[i].as_ref()
+            && matches!(row.download, Download::Repair(_))
+        {
+            // Only matching missing blocks belong to the assembly. A whole
+            // reply or error to the repair cannot end the observation.
+            if parsed.code().is_success()
+                && options.q_block2.is_some()
+                && options.observe.is_none()
+                && inbox
+                    .partial_tag(row.call)
+                    .is_some_and(|tag| tag.as_slice() == options.etag)
+            {
+                Ok(ResponseObservation::Ordinary)
+            } else {
+                Ok(ResponseObservation::Stale)
+            }
+        } else if feedback
             && parsed.ty() == Type::NonConfirmable
             && lives.rows.iter().flatten().any(|live| {
                 live.q1_closed
                     && live.ty == Type::NonConfirmable
                     && live.call.peer == peer
                     && live.download.token().unwrap_or(live.call.token()) == parsed.token()
-            }) {
+            })
+        {
             Ok(ResponseObservation::Stale)
         } else {
             lives.classify_observation(
@@ -5107,7 +5120,7 @@ where
         return outcome;
     };
     let exchange_mid = match *target {
-        ResponseTarget::Exchange(mid) => Some(mid),
+        ResponseTarget::Exchange(mid) | ResponseTarget::Continuation(mid, _) => Some(mid),
         ResponseTarget::Observe | ResponseTarget::Q1Alias(_) => None,
     };
     // A matching ACK still retires the retransmission. The rejected payload
@@ -5128,7 +5141,7 @@ where
         return outcome;
     }
     let exchange_token = target.exchange_token(lives, parsed.token());
-    let call = lives.owner(exchange_token, peer);
+    let call = target.owner(lives, parsed.token(), peer);
     let observation = match *observation {
         Ok(observation) => observation,
         Err(failure) => {
@@ -5732,11 +5745,26 @@ fn store_block_reply<Mem: Storage + BodySlots + DatagramSlots>(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ResponseTarget {
     Exchange(MessageId),
+    Continuation(MessageId, usize),
     Q1Alias(usize),
     Observe,
 }
 
 impl ResponseTarget {
+    fn owner<K: OwnedToken, const C: usize>(
+        self,
+        lives: &ClientLives<C, K>,
+        wire: K,
+        peer: Endpoint,
+    ) -> Call<K> {
+        match self {
+            Self::Continuation(_, i) | Self::Q1Alias(i) => {
+                lives.rows[i].as_ref().expect("matched owner").call
+            }
+            _ => Call::new(wire, peer),
+        }
+    }
+
     fn exchange_token<K: OwnedToken, const C: usize>(
         self,
         lives: &ClientLives<C, K>,

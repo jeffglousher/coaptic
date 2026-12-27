@@ -718,6 +718,50 @@ fn a_delayed_repair_cannot_start_the_reply_to_a_refreshed_observation() {
     }
 }
 
+#[test]
+fn a_repair_token_cannot_deliver_a_whole_or_terminal_observe_reply() {
+    use coaptic::message::{Message, MessageId, Type, encode};
+    use coaptic::storage::ExchangeKey;
+
+    for asynchronous in [false, true] {
+        for code in [Code::CONTENT, Code::NOT_FOUND] {
+            let mut app = peer();
+            without_allocating(|| {
+                let (call, repair) = pending_notification_repair(&mut app, asynchronous, 1);
+                let packet = |token, mid, code| {
+                    let msg = Message::new(Type::NonConfirmable, code, MessageId::new(mid))
+                        .with_token(token)
+                        .with_payload(b"other");
+                    let mut frame = Frame::default();
+                    frame.len = encode(&msg, &mut frame.bytes).unwrap();
+                    Some(frame)
+                };
+                step(&mut app, 4004, packet(repair, 13, code), asynchronous);
+                assert!(app.take_response(call).is_none());
+                assert_eq!(app.storage_usage().rx_body.unwrap().occupied, 1);
+                let key = ExchangeKey::new(repair, PEER);
+                assert!(app.engine().lookup_exchange(key).is_some());
+                step(&mut app, 4005, repair_response(repair, 14, 1), asynchronous);
+                let reply = app.take_response(call).unwrap().unwrap();
+                assert_eq!(reply.observe_seq(), Some(1));
+                assert_eq!(reply.body(), Some(&[1; 48][..]));
+                assert!(app.engine().lookup_exchange(key).is_none());
+                step(
+                    &mut app,
+                    4006,
+                    packet(call.token(), 15, Code::NOT_FOUND),
+                    asynchronous,
+                );
+                assert_eq!(
+                    app.take_response(call).unwrap().unwrap().code(),
+                    Code::NOT_FOUND
+                );
+                assert!(!app.cancel(call));
+            });
+        }
+    }
+}
+
 fn delayed_repair_after_whole_update(asynchronous: bool, expire: bool, collect: bool) {
     use coaptic::message::{Message, MessageId, Opt, Type, encode_uint};
 
