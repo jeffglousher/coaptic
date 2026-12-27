@@ -193,11 +193,142 @@ fn zero_age_and_a_competing_reply_on_the_expiry_poll_reuse_the_slot() {
     }
 }
 
+fn encode_notification(
+    call: coaptic::Call,
+    age_secs: u32,
+    mid: u16,
+    seq: Option<u8>,
+    num: u32,
+    encode: impl FnOnce(&coaptic::message::Message<'_>, &mut [u8]) -> usize,
+) -> Option<Frame> {
+    use coaptic::message::{
+        BlockValue, Message, MessageId, Opt, OptionsBuilder, Type, encode_uint,
+    };
+    let tag = [seq.unwrap_or(1)];
+    let serial = encode_uint(u32::from(tag[0]));
+    let age = encode_uint(age_secs);
+    let size = encode_uint(48);
+    let q = BlockValue::from_size(num, num != 2, 16).unwrap().encode();
+    let mut options = OptionsBuilder::<5>::new();
+    options.push(Opt::etag(&tag)).unwrap();
+    if seq.is_some() {
+        options.push(Opt::observe(&serial)).unwrap();
+    }
+    options.push(Opt::max_age(&age)).unwrap();
+    options.push(Opt::size2(&size)).unwrap();
+    options.push(Opt::q_block2(&q)).unwrap();
+    let payload = [tag[0]; 16];
+    let msg = Message::new(Type::NonConfirmable, Code::CONTENT, MessageId::new(mid))
+        .with_token(call.token())
+        .with_options(options.as_slice())
+        .with_payload(&payload);
+    let mut frame = Frame::default();
+    frame.len = encode(&msg, &mut frame.bytes);
+    Some(frame)
+}
+
+fn notification(
+    call: coaptic::Call,
+    age_secs: u32,
+    mid: u16,
+    seq: Option<u8>,
+    num: u32,
+) -> Option<Frame> {
+    encode_notification(call, age_secs, mid, seq, num, |msg, bytes| {
+        coaptic::message::encode(msg, bytes).unwrap()
+    })
+}
+
+#[test]
+fn a_late_fragment_after_the_observe_ordering_window_cannot_revive_an_expired_body() {
+    for asynchronous in [false, true] {
+        let mut app = peer();
+        without_allocating(|| {
+            let call = app
+                .get("data")
+                .observe()
+                .q_block2()
+                .non()
+                .to(PEER)
+                .send(0)
+                .unwrap();
+            app.transport_mut().take().unwrap();
+            let packet = |mid, seq, num| notification(call, 1, mid, Some(seq), num);
+            step(&mut app, 2, packet(11, 1, 0), asynchronous);
+            step(&mut app, 1002, None, asynchronous);
+            step(&mut app, 130002, packet(12, 1, 1), asynchronous);
+            assert_eq!(app.storage_usage().rx_body.unwrap().occupied, 0);
+            // A different representation can still reset the serial after 128 s.
+            for num in 0..3 {
+                step(
+                    &mut app,
+                    130003,
+                    packet(20 + num as u16, 0, num),
+                    asynchronous,
+                );
+            }
+            assert_eq!(
+                app.take_response(call).unwrap().unwrap().body(),
+                Some(&[0; 48][..])
+            );
+            assert!(app.cancel(call));
+        });
+    }
+}
+
+#[cfg(feature = "oscore")]
+#[test]
+fn protected_expired_body_stays_retired_across_fresh_response_ivs() {
+    for asynchronous in [false, true] {
+        let mut app = peer();
+        app.set_oscore(&mut Some(context(&[1], &[2]))).unwrap();
+        let mut server = context(&[2], &[1]);
+        without_allocating(|| {
+            let call = app
+                .get("data")
+                .observe()
+                .q_block2()
+                .non()
+                .to(PEER)
+                .send(0)
+                .unwrap();
+            let req = app.transport_mut().take().unwrap();
+            let (_, binding) = server
+                .unprotect_request(&decode(&req.bytes[..req.len]).unwrap(), &mut [0; 1280])
+                .unwrap();
+            let mut packet = |mid, seq, num| {
+                encode_notification(call, 1, mid, Some(seq), num, |msg, bytes| {
+                    server
+                        .protect_response_with_piv(msg, binding, bytes)
+                        .unwrap()
+                })
+            };
+            step(&mut app, 2, packet(11, 1, 0), asynchronous);
+            assert_eq!(app.storage_usage().rx_body.unwrap().occupied, 1);
+            step(&mut app, 1002, None, asynchronous);
+            assert_eq!(app.storage_usage().rx_body.unwrap().occupied, 0);
+            step(&mut app, 1003, packet(12, 1, 1), asynchronous);
+            assert_eq!(app.storage_usage().rx_body.unwrap().occupied, 0);
+            assert!(app.take_response(call).is_none());
+            for num in [2, 0, 1] {
+                step(
+                    &mut app,
+                    1004,
+                    packet(20 + num as u16, 2, num),
+                    asynchronous,
+                );
+            }
+            assert_eq!(
+                app.take_response(call).unwrap().unwrap().body(),
+                Some(&[2; 48][..])
+            );
+            assert!(app.cancel(call));
+        });
+    }
+}
+
 #[test]
 fn expired_notification_drops_late_fragments_and_keeps_the_observation() {
-    use coaptic::message::{
-        BlockValue, Message, MessageId, Opt, OptionsBuilder, Type, encode, encode_uint,
-    };
     for (asynchronous, age_secs) in [(false, 1), (true, 1), (false, 180), (true, 180)] {
         let mut app = peer();
         without_allocating(|| {
@@ -210,29 +341,7 @@ fn expired_notification_drops_late_fragments_and_keeps_the_observation() {
                 .send(0)
                 .unwrap();
             app.transport_mut().take().unwrap();
-            let packet = |mid, seq: Option<u8>, num| {
-                let tag = [seq.unwrap_or(1)];
-                let serial = encode_uint(u32::from(tag[0]));
-                let age = encode_uint(age_secs);
-                let size = encode_uint(48);
-                let q = BlockValue::from_size(num, num != 2, 16).unwrap().encode();
-                let mut options = OptionsBuilder::<5>::new();
-                options.push(Opt::etag(&tag)).unwrap();
-                if seq.is_some() {
-                    options.push(Opt::observe(&serial)).unwrap();
-                }
-                options.push(Opt::max_age(&age)).unwrap();
-                options.push(Opt::size2(&size)).unwrap();
-                options.push(Opt::q_block2(&q)).unwrap();
-                let payload = [tag[0]; 16];
-                let msg = Message::new(Type::NonConfirmable, Code::CONTENT, MessageId::new(mid))
-                    .with_token(call.token())
-                    .with_options(options.as_slice())
-                    .with_payload(&payload);
-                let mut frame = Frame::default();
-                frame.len = encode(&msg, &mut frame.bytes).unwrap();
-                Some(frame)
-            };
+            let packet = |mid, seq, num| notification(call, age_secs, mid, seq, num);
             step(&mut app, 2, packet(11, Some(1), 0), asynchronous);
             step(&mut app, 300, packet(12, Some(1), 2), asynchronous);
             let end = if age_secs == 1 {
@@ -271,6 +380,101 @@ fn expired_notification_drops_late_fragments_and_keeps_the_observation() {
                 app.take_response(call).unwrap().unwrap().body(),
                 Some(&[2; 48][..])
             );
+            assert!(app.cancel(call));
+        });
+    }
+}
+
+fn competing_notifications(asynchronous: bool, expired: bool) {
+    let mut app = peer();
+    without_allocating(|| {
+        let call = app
+            .get("data")
+            .observe()
+            .q_block2()
+            .non()
+            .to(PEER)
+            .send(0)
+            .unwrap();
+        app.transport_mut().take().unwrap();
+        let packet = |mid, seq, num| notification(call, 1, mid, seq, num);
+        step(&mut app, 2, packet(11, Some(1), 0), asynchronous);
+        step(&mut app, 3, packet(12, Some(1), 2), asynchronous);
+        if expired {
+            step(&mut app, 1002, None, asynchronous);
+        }
+        let now = if expired { 1003 } else { 900 };
+        step(&mut app, now, packet(13, Some(2), 2), asynchronous);
+        assert_eq!(
+            app.storage_usage().rx_body.unwrap().occupied,
+            1,
+            "new ETag must own the slot"
+        );
+        assert_eq!(app.next_timeout(), Some(now + 1000));
+        // Late notification and repair responses for the previous body.
+        step(&mut app, now + 1, packet(14, Some(1), 1), asynchronous);
+        step(&mut app, now + 2, packet(15, None, 1), asynchronous);
+        assert_eq!(
+            app.storage_usage().rx_body.unwrap().occupied,
+            1,
+            "old repair displaced the new body"
+        );
+        step(&mut app, now + 3, packet(16, Some(2), 0), asynchronous);
+        step(&mut app, now + 4, packet(17, Some(2), 1), asynchronous);
+        let reply = app.take_response(call).unwrap().unwrap();
+        assert_eq!(reply.received_at_ms(), Some(now));
+        assert_eq!(reply.body(), Some(&[2; 48][..]));
+        assert!(app.cancel(call));
+    });
+}
+
+#[test]
+fn newer_notification_replaces_an_incomplete_body_in_one_slot() {
+    for asynchronous in [false, true] {
+        competing_notifications(asynchronous, false);
+    }
+}
+
+#[test]
+fn late_repair_cannot_displace_a_notification_started_after_expiry() {
+    for asynchronous in [false, true] {
+        competing_notifications(asynchronous, true);
+    }
+}
+
+#[test]
+fn late_repairs_cannot_replace_or_reopen_a_completed_notification() {
+    for asynchronous in [false, true] {
+        let mut app = peer();
+        without_allocating(|| {
+            let call = app
+                .get("data")
+                .observe()
+                .q_block2()
+                .non()
+                .to(PEER)
+                .send(0)
+                .unwrap();
+            app.transport_mut().take().unwrap();
+            let packet = |mid, seq, num| notification(call, 1, mid, seq, num);
+            step(&mut app, 2, packet(11, Some(1), 0), asynchronous);
+            step(&mut app, 1002, None, asynchronous);
+            for num in 0..3 {
+                step(
+                    &mut app,
+                    1003,
+                    packet(20 + num as u16, Some(2), num),
+                    asynchronous,
+                );
+            }
+            step(&mut app, 1004, packet(23, None, 1), asynchronous);
+            assert_eq!(
+                app.take_response(call).unwrap().unwrap().body(),
+                Some(&[2; 48][..])
+            );
+            step(&mut app, 1005, packet(24, None, 2), asynchronous);
+            assert_eq!(app.storage_usage().rx_body.unwrap().occupied, 0);
+            assert!(app.take_response(call).is_none());
             assert!(app.cancel(call));
         });
     }
