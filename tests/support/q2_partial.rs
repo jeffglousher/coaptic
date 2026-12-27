@@ -624,28 +624,33 @@ fn late_repairs_cannot_replace_or_reopen_a_completed_notification() {
     }
 }
 
+fn pending_notification_repair(app: &mut Reader, asynchronous: bool) -> coaptic::Call {
+    let call = app
+        .get("data")
+        .observe()
+        .q_block2()
+        .non()
+        .to(PEER)
+        .send(0)
+        .unwrap();
+    app.transport_mut().take().unwrap();
+    step(app, 2, notification(call, 5, 11, Some(1), 0), asynchronous);
+    step(app, 3, notification(call, 5, 12, Some(1), 2), asynchronous);
+    step(app, 4003, None, asynchronous);
+    let request = app.transport_mut().take().unwrap();
+    let repair = decode(&request.bytes[..request.len]).unwrap();
+    assert_eq!(repair.token(), call.token());
+    assert_eq!(repair.q_block2().next().unwrap().unwrap().num(), 1);
+    call
+}
+
 fn delayed_repair_after_whole_update(asynchronous: bool, expire: bool, collect: bool) {
     use coaptic::message::{Message, MessageId, Opt, Type, encode_uint};
 
     let mut app = peer();
     without_allocating(|| {
-        let call = app
-            .get("data")
-            .observe()
-            .q_block2()
-            .non()
-            .to(PEER)
-            .send(0)
-            .unwrap();
-        app.transport_mut().take().unwrap();
+        let call = pending_notification_repair(&mut app, asynchronous);
         let packet = |mid, seq, num| notification(call, 5, mid, seq, num);
-        step(&mut app, 2, packet(11, Some(1), 0), asynchronous);
-        step(&mut app, 3, packet(12, Some(1), 2), asynchronous);
-        step(&mut app, 4003, None, asynchronous);
-        let request = app.transport_mut().take().unwrap();
-        let repair = decode(&request.bytes[..request.len]).unwrap();
-        assert_eq!(repair.token(), call.token());
-        assert_eq!(repair.q_block2().next().unwrap().unwrap().num(), 1);
         let now = if expire {
             step(&mut app, 5002, None, asynchronous);
             assert_eq!(app.storage_usage().rx_body.unwrap().occupied, 0);
@@ -699,5 +704,73 @@ fn a_whole_notification_keeps_late_repairs_from_reopening_the_body() {
                 delayed_repair_after_whole_update(asynchronous, expire, collect);
             }
         }
+    }
+}
+
+fn switch_to_classic(asynchronous: bool, expire: bool) {
+    use coaptic::message::{
+        BlockValue, Message, MessageId, Opt, OptionsBuilder, Type, encode_uint,
+    };
+
+    let mut app = peer();
+    without_allocating(|| {
+        let call = pending_notification_repair(&mut app, asynchronous);
+        let now = if expire { 5002 } else { 4004 };
+        let classic = |token, num| {
+            let mut opts = OptionsBuilder::<4>::new();
+            let serial = encode_uint(2);
+            let size = encode_uint(32);
+            let value = BlockValue::from_size(num, num == 0, 16).unwrap().encode();
+            opts.push(Opt::etag(&[2])).unwrap();
+            if num == 0 {
+                opts.push(Opt::observe(&serial)).unwrap();
+            }
+            opts.push(Opt::block2(&value)).unwrap();
+            opts.push(Opt::size2(&size)).unwrap();
+            let msg = Message::new(
+                Type::NonConfirmable,
+                Code::CONTENT,
+                MessageId::new(20 + num as u16),
+            )
+            .with_token(token)
+            .with_options(opts.as_slice())
+            .with_payload(&[2; 16]);
+            let mut frame = Frame::default();
+            frame.len = coaptic::message::encode(&msg, &mut frame.bytes).unwrap();
+            Some(frame)
+        };
+        step(&mut app, now, classic(call.token(), 0), asynchronous);
+        let request = app.transport_mut().take().expect("classic continuation");
+        let follow = decode(&request.bytes[..request.len]).unwrap();
+        assert_ne!(follow.token(), call.token());
+        assert_eq!(follow.block2().unwrap().unwrap().num(), 1);
+        // The previous repair uses the registration token. It cannot
+        // supersede the separate exchange for the newer notification.
+        step(
+            &mut app,
+            now + 1,
+            notification(call, 5, 14, None, 1),
+            asynchronous,
+        );
+        step(&mut app, now + 2, classic(follow.token(), 1), asynchronous);
+        let reply = app.take_response(call).expect("classic reply").unwrap();
+        assert_eq!(reply.observe_seq(), Some(2));
+        assert_eq!(reply.body(), Some(&[2; 32][..]));
+        assert_eq!(app.storage_usage().rx_body.unwrap().occupied, 0);
+        assert!(app.cancel(call));
+    });
+}
+
+#[test]
+fn classic_notification_replaces_active_q_block2_in_one_slot() {
+    for asynchronous in [false, true] {
+        switch_to_classic(asynchronous, false);
+    }
+}
+
+#[test]
+fn classic_notification_keeps_its_exchange_after_q_block2_expiry() {
+    for asynchronous in [false, true] {
+        switch_to_classic(asynchronous, true);
     }
 }

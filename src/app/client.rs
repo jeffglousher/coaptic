@@ -1446,7 +1446,11 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
             // Partial IV orders messages, but does not identify a new body.
             let same_sequence = options.observe == Some(row.observed_seq);
             match row.download {
-                Download::Expired(_) | Download::Delivered if options.observe.is_none() => {
+                // A classic continuation has its own exchange. A Q-Block2
+                // repair on the registration token cannot replace it.
+                Download::Expired(_) | Download::Delivered | Download::Continuation(_)
+                    if options.observe.is_none() =>
+                {
                     return Ok(ResponseObservation::Stale);
                 }
                 Download::Expired(tag) if tag.as_slice() == options.etag => {
@@ -5180,6 +5184,19 @@ where
 
     if overloaded {
         lives.record_backoff(call, options, now_ms);
+    } else if matches!(observation, ResponseObservation::New { .. })
+        && (options.block2.is_some() || options.q_block2.is_some())
+        && let Some(live) = lives.get(call)
+        && matches!(
+            live.download,
+            Download::Notification(_) | Download::Delivered
+        )
+        && let Some(slot) = inbox.slot_for(call)
+    {
+        // Both block modes need the previous notification's slot. A new
+        // serial owns its own header and deadline even with the same ETag.
+        // Fragments of the same Q-Block2 notification are Ordinary.
+        replace_reply(engine, slot, None);
     }
 
     // Classify from the already-decoded response. A plain 2.05 must not
@@ -5281,19 +5298,6 @@ where
             let which = crate::storage::RxBlockOpt::QBlock2;
             let (key, expected) =
                 which.body_key(call.token(), peer, options.size2, options.etag)?;
-            // A newer Observe serial owns its own header and deadline even
-            // when the ETag is unchanged. Fragments of the same notification
-            // were classified as Ordinary and keep the original deadline.
-            if matches!(observation, ResponseObservation::New { .. })
-                && let Some(live) = lives.get(call)
-                && matches!(
-                    live.download,
-                    Download::Notification(_) | Download::Delivered
-                )
-                && let Some(slot) = inbox.slot_for(call)
-            {
-                replace_reply(engine, slot, None);
-            }
             engine
                 .apply_call_block2(key, block, parsed.payload(), expected, true)
                 .map(|progress| (progress, key.identity()))
