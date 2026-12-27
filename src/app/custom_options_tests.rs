@@ -639,6 +639,12 @@ fn bare_small(_: Request<'_>) -> Response<'static> {
     Response::content(b"fresh")
 }
 fn bare_pair(protected: bool) -> (TestApp, TestApp) {
+    bare_pair_with(protected, bare_download)
+}
+fn bare_pair_with(
+    protected: bool,
+    download: fn(Request<'_>) -> Response<'static>,
+) -> (TestApp, TestApp) {
     let client = App::profile::<Buffers>()
         .block_wise::<true>()
         .deterministic_for_tests()
@@ -649,7 +655,7 @@ fn bare_pair(protected: bool) -> (TestApp, TestApp) {
         .block_wise::<true>()
         .deterministic_for_tests()
         .allow_unprotected()
-        .route("tail", get(bare_download))
+        .route("tail", get(download))
         .route("fresh", get(bare_small))
         .bind(Io::default())
         .unwrap();
@@ -802,7 +808,12 @@ fn no_custom_q2_prefix_deadline_cancel_and_retry_exhaustion_reclaim() {
     for asynchronous in [false, true] {
         for protected in [false, cfg!(feature = "oscore")] {
             for termination in 0..3 {
-                let (mut client, mut server) = bare_pair(protected);
+                // Only the retry-exhaustion case needs to outlive the 60 s default.
+                let (mut client, mut server) = if termination == 2 {
+                    bare_pair_with(protected, |request| bare_download(request).max_age(180))
+                } else {
+                    bare_pair(protected)
+                };
                 let request = client.get("tail").non().q_block2().to(PEER);
                 let request = if termination == 0 {
                     request.deadline(3000)

@@ -63,6 +63,12 @@ set. Exhausting the bounded history retires that Call before another send.
 Verify lost, delayed and repeated Continue and repair reports, protected
 recovery and concurrent proxy-tagged uploads independently.
 
+The client bounds incomplete Q-Block2 replies by the first fragment's
+Max-Age (60 seconds if omitted) and NON_PARTIAL_TIMEOUT. Expiry frees
+the receive slot before another response is admitted. A partial Observe
+notification can expire without ending the registration. Verify expiry,
+late repairs and reuse independently across client profiles.
+
 For tagged NON writes, retain the Q-Block2 result for repair
 without dispatching the write again. An empty request can retrieve the
 result by its ordered options, including all Request-Tags. The prepared

@@ -404,6 +404,12 @@ struct ResponseOptions<'a> {
 }
 
 impl<'a> ResponseOptions<'a> {
+    fn max_age_secs(&self) -> u32 {
+        self.max_age
+            .and_then(Result::ok)
+            .unwrap_or(super::DEFAULT_MAX_AGE_SECS)
+    }
+
     fn read(parsed: &ParsedMessage<'a, impl OwnedToken>) -> Self {
         use crate::message::OptionNumber as N;
         let mut facts = Self::default();
@@ -487,12 +493,8 @@ impl<'a, 'wire, K: OwnedToken> ReplyCapture<'a, 'wire, K> {
             peer,
             received_at_ms,
             header_len: header_len as u16,
-            observe_age: (parsed.code().is_success() && options.observe.is_some()).then(|| {
-                options
-                    .max_age
-                    .and_then(Result::ok)
-                    .unwrap_or(super::DEFAULT_MAX_AGE_SECS)
-            }),
+            observe_age: (parsed.code().is_success() && options.observe.is_some())
+                .then(|| options.max_age_secs()),
         })
     }
 
@@ -933,12 +935,22 @@ struct LiveCall<K: OwnedToken = Token> {
     due_ms: u64,
     deadline_ms: u64,
     has_deadline: bool,
-    /// Next NON Q1 set may start at this instant; zero means disarmed.
-    q_pace_ms: u64,
+    // Upload pacing ends before the first reply fragment is stored.
+    // Share its clock with the partial Q-Block2 lifetime.
+    q_due_ms: u64,
+    q2: Q2State,
     /// Cooldown retains this row's request identity, without a second buffer.
     backoff_until_ms: u64,
     /// Response collected or Call cancelled; only cooldown identity remains live.
     retired: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Q2State {
+    Inactive,
+    Partial,
+    Notification,
+    AwaitNotification,
 }
 
 impl<K: OwnedToken> LiveCall<K> {
@@ -1029,10 +1041,26 @@ impl<K: OwnedToken> LiveCall<K> {
             }
         }
     }
+    fn start_partial(&mut self, received_at: u64, seconds: u32, notification: bool) {
+        self.q2 = if notification {
+            Q2State::Notification
+        } else {
+            Q2State::Partial
+        };
+        // RFC 9177 §§4.4 and 7.2. NON_PARTIAL_TIMEOUT defaults to
+        // EXCHANGE_LIFETIME. Progress only rearms missing-block retries.
+        let limit = seconds
+            .saturating_mul(1000)
+            .min(Transmission::EXCHANGE_LIFETIME_MS);
+        self.q_due_ms = received_at.saturating_add(u64::from(limit));
+    }
+
     fn release_download<const REQUESTS: usize>(
         &mut self,
         oscore: &mut super::oscore::Field<REQUESTS, K>,
     ) {
+        self.q2 = Q2State::Inactive;
+        self.q_due_ms = 0;
         if let Some(token) = self.block2_token.take() {
             super::oscore::cancel(oscore, self.call.peer, token);
         }
@@ -1123,16 +1151,17 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
         for index in 0..CALLS {
             if self.present[index]
                 && let Some(live) = self.rows[index].as_ref()
-                && live.q_pace_ms != 0
-                && live.q_pace_ms <= now_ms
-                && best.is_none_or(|(_, time)| live.q_pace_ms < time)
+                && live.q2 == Q2State::Inactive
+                && live.q_due_ms != 0
+                && live.q_due_ms <= now_ms
+                && best.is_none_or(|(_, time)| live.q_due_ms < time)
             {
-                best = Some((index, live.q_pace_ms));
+                best = Some((index, live.q_due_ms));
             }
         }
         let (index, _) = best?;
         let live = self.rows[index].as_mut().expect("paced live call");
-        live.q_pace_ms = 0;
+        live.q_due_ms = 0;
         Some(BlockKey::new(live.call.token, live.call.peer).with_identity(live.request_tag))
     }
 
@@ -1173,7 +1202,7 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
             };
             for time in [
                 live.backoff_until_ms,
-                if live.retired { 0 } else { live.q_pace_ms },
+                if live.retired { 0 } else { live.q_due_ms },
             ] {
                 if time != 0 && eligible(time) {
                     next = Some(next.map_or(time, |old| old.min(time)));
@@ -1374,16 +1403,29 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
         now_ms: u64,
         protected: bool,
     ) -> Result<ResponseObservation, CallFailure> {
-        if options.reject_options {
+        let q_block = options.q_block2.is_some();
+        if options.reject_options
+            || !code.is_success()
+            || (!q_block && (options.observe.is_none() || options.later_block2))
+        {
             return Ok(ResponseObservation::Ordinary);
         }
-        let Some(sequence) = options
-            .observe
-            .filter(|_| code.is_success() && !options.later_block2)
-        else {
+        let live = self.get(call);
+        let Some(sequence) = options.observe else {
+            // A delayed repair cannot recreate an expired notification.
+            if live.is_some_and(|row| row.q2 == Q2State::AwaitNotification) {
+                return Ok(ResponseObservation::Stale);
+            }
             return Ok(ResponseObservation::Ordinary);
         };
-        let live = self.get(call);
+        // A payload set may arrive out of order, including block zero.
+        // Only its first fragment establishes notification ordering.
+        if q_block
+            && live
+                .is_some_and(|row| row.q2 == Q2State::Notification && row.observed_seq == sequence)
+        {
+            return Ok(ResponseObservation::Ordinary);
+        }
         if !protected && let Some((previous, received)) = live.and_then(LiveCall::observed) {
             let delta = sequence.wrapping_sub(previous) & 0x00ff_ffff;
             if (delta == 0 || delta >= 0x0080_0000) && now_ms.saturating_sub(received) <= 128_000 {
@@ -1465,7 +1507,7 @@ impl<const CALLS: usize, K: OwnedToken> ClientLives<CALLS, K> {
             row.retired = true;
             row.due_ms = 0;
             row.set_deadline(None);
-            row.q_pace_ms = 0;
+            row.q_due_ms = 0;
             row.observe = OutgoingObserve::Off;
         }
     }
@@ -2207,6 +2249,10 @@ where
 
     /// Ask for the entire Q-Block2 body (NUM 0, M=1, SZX 1024).
     /// The peer may still use classic Block2.
+    /// An incomplete Q-Block2 reply expires at the first fragment's
+    /// Max-Age (default 60 seconds), capped at NON_PARTIAL_TIMEOUT.
+    /// Expiry reports [`CallFailure::TimedOut`] for ordinary replies.
+    /// An observation stays registered for subsequent notifications.
     #[must_use]
     pub const fn q_block2(mut self) -> Self {
         self.q_block2 = true;
@@ -2721,7 +2767,8 @@ where
             observed_format,
             deadline_ms: deadline_ms.unwrap_or(0),
             has_deadline: deadline_ms.is_some(),
-            q_pace_ms: 0,
+            q_due_ms: 0,
+            q2: Q2State::Inactive,
             backoff_until_ms: 0,
             retired: false,
             due_ms: 0, // Armed from transport acceptance in PreparedCall::commit.
@@ -5234,18 +5281,40 @@ where
                 } else {
                     exchange_token
                 };
-                if store_block_reply(
+                let Some(timing) = store_block_reply(
                     engine,
                     inbox.slot_for(call),
                     call,
                     progress.id(),
                     metadata,
                     false,
-                )
-                .is_none()
-                {
+                ) else {
                     let _ = engine.release_rx(rx);
                     return Err(Error::Saturated);
+                };
+                if timing.first {
+                    if timing.observe_age.is_some() {
+                        accept_client_observe(
+                            engine,
+                            lives,
+                            call,
+                            timing.observe_age,
+                            timing.received_at,
+                        );
+                    }
+                    if let Some(live) = lives.get_mut(call) {
+                        let seconds = timing.observe_age.unwrap_or_else(|| options.max_age_secs());
+                        live.start_partial(
+                            timing.received_at,
+                            seconds,
+                            timing.observe_age.is_some(),
+                        );
+                        if live.q_due_ms <= now_ms {
+                            expire_q2_partial(engine, inbox, oscore, live);
+                            let _ = engine.release_rx(rx);
+                            return Ok(());
+                        }
+                    }
                 }
                 let _ = engine.note_q2_receive(progress.id(), now_ms, parsed.ty());
                 // CON payloads advance through their individual ACKs (RFC 9177
@@ -5389,14 +5458,13 @@ fn finish_assembled<Mem, const CALLS: usize, const REQUESTS: usize>(
         let _ = engine.release_rx(rx);
         return;
     }
-    let incoming = (metadata.observe_age, metadata.received_at_ms);
-    let (age, received_at_ms) =
-        store_block_reply(engine, inbox.slot_for(call), call, body, metadata, true)
-            .unwrap_or(incoming);
+    let incoming = BlockTiming::first(&metadata);
+    let timing = store_block_reply(engine, inbox.slot_for(call), call, body, metadata, true)
+        .unwrap_or(incoming);
     if let Some(live) = lives.get_mut(call) {
         live.release_download(oscore);
     }
-    accept_client_observe(engine, lives, call, age, received_at_ms);
+    accept_client_observe(engine, lives, call, timing.observe_age, timing.received_at);
     take_exchange(engine, exchange_token, call.peer);
     let _ = engine.release_rx(rx);
 }
@@ -5431,6 +5499,22 @@ fn replace_reply<Mem: Storage + BodySlots + DatagramSlots>(
     }
 }
 
+struct BlockTiming {
+    first: bool,
+    observe_age: Option<u32>,
+    received_at: u64,
+}
+
+impl BlockTiming {
+    fn first(meta: &ReplyCapture<'_, '_, impl OwnedToken>) -> Self {
+        Self {
+            first: true,
+            observe_age: meta.observe_age,
+            received_at: meta.received_at_ms,
+        }
+    }
+}
+
 fn store_block_reply<Mem: Storage + BodySlots + DatagramSlots>(
     engine: &mut Engine<Mem>,
     slot: Option<InboxSlot<'_, Mem::Token>>,
@@ -5438,7 +5522,7 @@ fn store_block_reply<Mem: Storage + BodySlots + DatagramSlots>(
     body: SlotId,
     meta: ReplyCapture<'_, '_, Mem::Token>,
     complete: bool,
-) -> Option<(Option<u32>, u64)> {
+) -> Option<BlockTiming> {
     let Some(slot) = slot else {
         let _ = engine.release_rx_body(body);
         return None;
@@ -5453,17 +5537,19 @@ fn store_block_reply<Mem: Storage + BodySlots + DatagramSlots>(
         if complete {
             row.storage = ReplyStorage::Assembled(body);
         }
-        return Some((
+        return Some(BlockTiming {
+            first: false,
             observe_age,
-            slot.reply
+            received_at: slot
+                .reply
                 .as_ref()
                 .expect("partial reply metadata")
                 .header
                 .received_at_ms,
-        ));
+        });
     }
+    let timing = BlockTiming::first(&meta);
     let observe_age = meta.observe_age;
-    let received_at_ms = meta.received_at_ms;
     let storage = if complete {
         ReplyStorage::Assembled(body)
     } else {
@@ -5474,7 +5560,7 @@ fn store_block_reply<Mem: Storage + BodySlots + DatagramSlots>(
         slot,
         Some((InboxRow { call, storage }, Ok(meta.retain(call.token())))),
     );
-    Some((observe_age, received_at_ms))
+    Some(timing)
 }
 
 /// Protocol owner matched by the wire routing fields before applying a response.
@@ -6088,7 +6174,7 @@ fn arm_q_pacing<Mem: Storage + BodySlots>(
     body: Option<SlotId>,
     now_ms: u64,
 ) {
-    live.q_pace_ms = body
+    live.q_due_ms = body
         .and_then(|id| engine.with_tx_body_transfer(id, |t| t.q1_pacing_interval()))
         .flatten()
         .and_then(|interval| now_ms.checked_add(u64::from(interval)))
@@ -6900,7 +6986,7 @@ fn retain_upload_for_continuation<Mem: Storage + BodySlots, const CALLS: usize>(
         return Some(body);
     }
     if let Some(live) = upload {
-        live.q_pace_ms = 0;
+        live.q_due_ms = 0;
         live.q1_closed = transfer.role == BlockRole::OutgoingQBlock1;
     }
     let _ = engine.release_tx_body(body);
@@ -6994,7 +7080,11 @@ pub(crate) fn fail_qblock_download<Mem, const CALLS: usize, const REQUESTS: usiz
 {
     let call = Call::new(key.token(), key.endpoint());
     if let Some(live) = lives.get_mut(call) {
-        fail_call_row(engine, inbox, oscore, call, Some(live), failure, true);
+        if failure == CallFailure::TimedOut {
+            expire_q2_partial(engine, inbox, oscore, live);
+        } else {
+            fail_call_row(engine, inbox, oscore, call, Some(live), failure, true);
+        }
     }
 }
 
@@ -7095,7 +7185,8 @@ fn fail_call_row<Mem, const CALLS: usize, const REQUESTS: usize>(
     if let Some(live) = live {
         live.due_ms = 0;
         live.set_deadline(None);
-        live.q_pace_ms = 0;
+        live.q_due_ms = 0;
+        live.q2 = Q2State::Inactive;
     }
 }
 
@@ -7178,7 +7269,7 @@ mod reservation_tests {
             if row.call == third {
                 row.retired = true;
                 row.backoff_until_ms = 15;
-                row.q_pace_ms = 2;
+                row.q_due_ms = 2;
             }
         }
         // The second Call still owns its deadline after its exchange is detached.
@@ -7210,7 +7301,7 @@ mod reservation_tests {
             .flatten()
             .find(|row| row.call == second)
             .unwrap();
-        second_live.q_pace_ms = 9;
+        second_live.q_due_ms = 9;
         second_live.set_deadline(Some(0));
         let next = |floor| app.lives.next_timeout_after(&app.engine, &app.inbox, floor);
         assert_eq!(next(None), Some(0));
@@ -7431,6 +7522,37 @@ mod reservation_tests {
     }
 }
 
+fn expire_q2_partial<Mem, const CALLS: usize, const REQUESTS: usize>(
+    engine: &mut Engine<Mem>,
+    inbox: &mut ClientInbox<CALLS, Mem::Token>,
+    oscore: &mut super::oscore::Field<REQUESTS, Mem::Token>,
+    live: &mut LiveCall<Mem::Token>,
+) where
+    Mem: Storage + DatagramSlots + PendingCons + Exchanges + BodySlots + ObserveSlots,
+{
+    let call = live.call;
+    if live.q2 == Q2State::Notification && client_observe_live(engine, call) {
+        // Retire only this representation. The registration token, ordering
+        // and authenticated observation must survive for the next update.
+        if let Some(slot) = inbox.slot_for(call) {
+            replace_reply(engine, slot, None);
+        }
+        take_exchange(engine, call.token(), call.peer);
+        live.release_download(oscore);
+        live.q2 = Q2State::AwaitNotification;
+    } else {
+        fail_call_row(
+            engine,
+            inbox,
+            oscore,
+            call,
+            Some(live),
+            CallFailure::TimedOut,
+            true,
+        );
+    }
+}
+
 pub(crate) fn expire_client_exchanges<Mem, const CALLS: usize, const REQUESTS: usize>(
     engine: &mut Engine<Mem>,
     inbox: &mut ClientInbox<CALLS, Mem::Token>,
@@ -7456,10 +7578,17 @@ pub(crate) fn expire_client_exchanges<Mem, const CALLS: usize, const REQUESTS: u
         let Some(live) = slot.as_mut() else {
             continue;
         };
-        // Most polls precede both timers. Inspect only this row's metadata until
+        // Most polls precede all timers. Inspect only this row's metadata until
         // expiry is possible; completed replies and Observe still decide whether
         // a due timer may terminate the Call.
         let deadline_reached = live.deadline().is_some_and(|deadline| now_ms >= deadline);
+        if !deadline_reached
+            && matches!(live.q2, Q2State::Partial | Q2State::Notification)
+            && now_ms >= live.q_due_ms
+        {
+            expire_q2_partial(engine, inbox, oscore, live);
+            continue;
+        }
         let lifetime_reached = live.due_ms != 0 && now_ms >= live.due_ms;
         if live.retired || (!deadline_reached && !lifetime_reached) {
             continue;

@@ -7,6 +7,9 @@ use coaptic::{App, Code, Endpoint, Request, Response, put};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
+#[path = "support/q2_partial.rs"]
+mod q2_partial;
+
 thread_local! {
     static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
     static LENGTH: Cell<usize> = const { Cell::new(32768) };

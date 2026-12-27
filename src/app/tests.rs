@@ -12217,10 +12217,17 @@ fn qblock2_give_up_retires_call_and_preserves_other_calls_and_reused_body() {
             .unwrap();
         let call = app.get("value").q_block2().non().to(peer).send(0).unwrap();
         let other = app.get("other").q_block2().non().to(peer).send(0).unwrap();
+        // Keep the partial reply fresh past retry exhaustion at 124 s.
+        let age = encode_uint(180);
         for num in [0, 2] {
             let q = BlockValue::from_size(num, num == 0, 16).unwrap().encode();
             let size = encode_uint(48);
-            let opts = [Opt::etag(b"v1"), Opt::size2(&size), Opt::q_block2(&q)];
+            let opts = [
+                Opt::etag(b"v1"),
+                Opt::max_age(&age),
+                Opt::size2(&size),
+                Opt::q_block2(&q),
+            ];
             let message = Message::new(
                 Type::NonConfirmable,
                 Code::CONTENT,
@@ -12262,7 +12269,12 @@ fn qblock2_give_up_retires_call_and_preserves_other_calls_and_reused_body() {
         if arrival {
             let q = BlockValue::from_size(1, true, 16).unwrap().encode();
             let size = encode_uint(48);
-            let opts = [Opt::etag(b"v1"), Opt::size2(&size), Opt::q_block2(&q)];
+            let opts = [
+                Opt::etag(b"v1"),
+                Opt::max_age(&age),
+                Opt::size2(&size),
+                Opt::q_block2(&q),
+            ];
             let message = Message::new(Type::NonConfirmable, Code::CONTENT, MessageId::new(101))
                 .with_token(call.token())
                 .with_options(&opts)
