@@ -4445,6 +4445,7 @@ where
                 target,
                 &parsed,
                 lives,
+                inbox,
                 peer,
                 now_ms,
                 oscore::is_active(oscore),

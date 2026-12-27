@@ -63,6 +63,21 @@ set. Exhausting the bounded history retires that Call before another send.
 Verify lost, delayed and repeated Continue and repair reports, protected
 recovery and concurrent proxy-tagged uploads independently.
 
+The client bounds incomplete Q-Block2 replies by the first fragment's
+Max-Age (60 seconds if omitted) and NON_PARTIAL_TIMEOUT. Expiry frees
+the receive slot before another response is admitted. A partial Observe
+notification can expire without ending the registration. Continue and
+repair requests follow the notification's lifetime and the Call deadline.
+A NON notification uses NON Continue even after a CON registration.
+A newer unprotected Observe serial starts a new lifetime even if the ETag stays
+the same. Duplicate fragments preserve the original deadline. A late
+repair cannot reopen an old body after a newer notification fits in
+one datagram or replace a newer classic Block2 exchange. Unprotected
+notification repairs use a separate token so a delayed block cannot
+start a reply to a renewed registration. Continue uses the observation
+token. OSCORE retains its request binding. Verify expiry, renewal, late
+repairs and reuse independently across client profiles.
+
 For tagged NON writes, retain the Q-Block2 result for repair
 without dispatching the write again. An empty request can retrieve the
 result by its ordered options, including all Request-Tags. The prepared
@@ -151,14 +166,17 @@ poll sends one set, and a failed send resumes at the first unsent block.
 If Continue arrives during that retry interval, resume at the block
 containing the first unsent byte in the requested block size. Explicit
 repairs leave the stream cursor in place.
-On 30ec6f9a (#888), a deferred whole-body GET or FETCH can serve repairs
-and Continue after an interrupted first set while the caller retains
-the completion handle. Local sync and async checks cover an outstanding
-three-set repair, a competing request, cancellation, expiry at the next
-send deadline and reuse, both unprotected and with OSCORE.
-Next, verify these cases independently. Check each payload and request
-binding, one handler invocation per read, no send at expiry and successful
-reuse after release. Keep Observe responses separate.
+On the #888 tree, independent unprotected NON GET and FETCH checks
+confirmed that a deferred read can serve a repair after an interrupted
+first set without invoking the handler again. A competing repair received
+5.03, completion retry returned the full body, and expiry at the next
+repair deadline suppressed the queued block.
+
+Local sync and async checks also cover CON, a competing Continue,
+cancellation and reuse, both unprotected and with OSCORE. An empty ACK
+can still be replayed after the body expires. Verify these cases and
+the original and repair request bindings independently. Keep Observe
+responses separate.
 
 When Continue is lost, a retained ordinary GET with complete reply
 metadata can send its next Q-Block2 set after the same randomized interval.

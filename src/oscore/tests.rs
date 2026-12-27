@@ -4335,10 +4335,17 @@ fn app_oscore_qblock2_exhaustion_retires_binding_or_accepts_deadline_completion(
             let mut opened = [0; WIRE];
             let (_, mut request_ref) = server.unprotect_request(&request, &mut opened).unwrap();
             let mut replies = std::vec::Vec::new();
+            // Exercise the final repair binding at 124 s before Max-Age expires.
+            let age = encode_uint(180);
             for num in 0..3 {
                 let block = BlockValue::from_size(num, num != 2, 16).unwrap().encode();
                 let size = encode_uint(48);
-                let opts = [Opt::etag(b"v1"), Opt::size2(&size), Opt::q_block2(&block)];
+                let opts = [
+                    Opt::etag(b"v1"),
+                    Opt::max_age(&age),
+                    Opt::size2(&size),
+                    Opt::q_block2(&block),
+                ];
                 let message = Message::new(
                     Type::NonConfirmable,
                     Code::CONTENT,
@@ -4424,7 +4431,12 @@ fn app_oscore_qblock2_exhaustion_retires_binding_or_accepts_deadline_completion(
             if arrival {
                 let block = BlockValue::from_size(1, true, 16).unwrap().encode();
                 let size = encode_uint(48);
-                let opts = [Opt::etag(b"v1"), Opt::size2(&size), Opt::q_block2(&block)];
+                let opts = [
+                    Opt::etag(b"v1"),
+                    Opt::max_age(&age),
+                    Opt::size2(&size),
+                    Opt::q_block2(&block),
+                ];
                 let response =
                     Message::new(Type::NonConfirmable, Code::CONTENT, MessageId::new(200))
                         .with_token(call.token())
