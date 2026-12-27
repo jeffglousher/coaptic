@@ -319,11 +319,16 @@ pub(crate) fn inbound<'a, const REQUESTS: usize, K: OwnedToken>(
     let Some(ctx) = selected_mut(ctx, peer.association())? else {
         return Ok(None);
     };
-    if let Some(oscore_value) = parsed.oscore() {
+    let mut oscore_options = parsed.get_options(crate::message::OptionNumber::OSCORE);
+    if let Some(oscore_opt) = oscore_options.next() {
+        // RFC 8613 §2 Table 1: OSCORE option is not repeatable.
+        if oscore_options.next().is_some() {
+            return Err(OscoreError::Header);
+        }
         if parsed.payload().is_empty() {
             return Err(OscoreError::MessageLength);
         }
-        let header = crate::oscore::OscoreHeader::parse(oscore_value)?;
+        let header = crate::oscore::OscoreHeader::parse(oscore_opt.value())?;
         // Keep the opened wire in the caller's local owner, but initialize it
         // only after context selection and the OSCORE-option check.
         let scratch = scratch();

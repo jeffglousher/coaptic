@@ -30,8 +30,9 @@
 //! requests borrow those values from their retained request encoding for later
 //! blocks. Other requests keep the query values and their lengths in the same
 //! inline storage. Assembled bodies use a separate pool.
-//! Unknown critical options reject the response. Unsupported reserved Location
-//! options also reject responses carrying Location-Path or Location-Query.
+//! Unknown, request-only, repeated, mixed or malformed critical options reject
+//! the response. Unsupported reserved Location options also reject responses
+//! carrying Location-Path or Location-Query.
 //! Rejected CON responses receive an Empty Reset. Other unknown elective
 //! options are retained in `Response::received_options`.
 //! New Observe representations retain their initial Content-Format, including
@@ -437,26 +438,48 @@ impl<'a> ResponseOptions<'a> {
                 N::MAX_AGE => facts.repeated_age = true,
                 N::ETAG if first => facts.etag = Some(option.value()),
                 N::SIZE2 if first => facts.size2 = Some(option.as_uint()),
-                N::BLOCK1 if first => facts.block1 = Some(option.as_block()),
-                N::Q_BLOCK1 if first => facts.q_block1 = Some(option.as_block()),
-                N::BLOCK2 if first => {
+                N::BLOCK1 => {
                     let block = option.as_block();
-                    facts.later_block2 |= block.is_ok_and(|value| value.num() != 0);
-                    facts.block2 = Some(block);
+                    facts.reject_options |= !first || !block.is_ok_and(|value| !value.is_bert());
+                    if first {
+                        facts.block1 = Some(block);
+                    }
+                }
+                N::Q_BLOCK1 => {
+                    let block = option.as_block();
+                    facts.reject_options |= !first || !block.is_ok_and(|value| !value.is_bert());
+                    if first {
+                        facts.q_block1 = Some(block);
+                    }
+                }
+                N::BLOCK2 => {
+                    let block = option.as_block();
+                    facts.reject_options |= !first || !block.is_ok_and(|value| !value.is_bert());
+                    if first {
+                        facts.later_block2 |= block.is_ok_and(|value| value.num() != 0);
+                        facts.block2 = Some(block);
+                    }
                 }
                 N::Q_BLOCK2 => {
                     let block = option.as_block();
-                    facts.later_block2 |= block.is_ok_and(|value| value.num() != 0);
+                    facts.reject_options |= !first || !block.is_ok_and(|value| !value.is_bert());
                     if first {
+                        facts.later_block2 |= block.is_ok_and(|value| value.num() != 0);
                         facts.q_block2 = Some(block);
                     }
                 }
                 number if matches!(number.get(), 128 | 132 | 136 | 140) => {
                     unsupported_location |= !number.is_known();
                 }
-                _ => facts.reject_options |= number.is_critical() && !number.is_known(),
+                // RFC 7252 §§5.4.1–5.4.2, RFC 8613 §8.3: only Block1/2 and
+                // Q-Block1/2 are valid critical options in a decoded response.
+                _ => facts.reject_options |= number.is_critical(),
             }
         }
+        // RFC 9177 §4.1: a message MUST NOT mix any Block1/Block2 option with
+        // any Q-Block1/Q-Block2 option.
+        facts.reject_options |= (facts.block1.is_some() || facts.block2.is_some())
+            && (facts.q_block1.is_some() || facts.q_block2.is_some());
         // RFC 7252 §5.10.7, verified erratum 4949. Reserved extensions are
         // significant when the response contains Location-Path or Location-Query.
         facts.reject_options |= unsupported_location && locations != [0; 2];

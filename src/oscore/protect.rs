@@ -578,7 +578,12 @@ fn unprotect_response_staged<'a, const REQUESTS: usize, T: OwnedToken>(
 fn parse_protected<'a, T: OwnedToken>(
     protected: &ParsedMessage<'a, T>,
 ) -> Result<OscoreHeader<'a>, Error> {
-    let value = protected.oscore().ok_or(Error::Header)?;
+    let mut options = protected.get_options(OptionNumber::OSCORE);
+    let value = options.next().ok_or(Error::Header)?.value();
+    // RFC 8613 §2 Table 1: OSCORE option is not repeatable.
+    if options.next().is_some() {
+        return Err(Error::Header);
+    }
     if protected.payload().is_empty() {
         return Err(Error::MessageLength);
     }

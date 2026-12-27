@@ -20144,3 +20144,353 @@ fn critical_option_length_and_repeatability_enforced_for_con_and_non() {
         }
     }
 }
+
+#[test]
+fn response_rejects_request_only_repeated_malformed_and_mixed_critical_options() {
+    let peer = Endpoint::v4([192, 0, 2, 2], 5683);
+    let b0 = BlockValue::from_size(0, false, 16).unwrap().encode();
+    let b1 = BlockValue::from_size(1, false, 16).unwrap().encode();
+
+    let if_match = [Opt::new(OptionNumber::IF_MATCH, &[1])];
+    let uri_host = [Opt::new(OptionNumber::URI_HOST, b"example.com")];
+    let if_none_match = [Opt::if_none_match()];
+    let uri_port = [Opt::new(OptionNumber::URI_PORT, &[0x16, 0x33])];
+    let oscore_opt = [Opt::new(OptionNumber::OSCORE, &[0])];
+    let uri_path = [Opt::uri_path("value")];
+    let uri_query = [Opt::new(OptionNumber::URI_QUERY, b"k=v")];
+    let accept = [Opt::new(OptionNumber::ACCEPT, &[0])];
+    let proxy_uri = [Opt::new(OptionNumber::PROXY_URI, b"coap://example.com/")];
+    let proxy_scheme = [Opt::new(OptionNumber::PROXY_SCHEME, b"coap")];
+    let dup_block1 = [Opt::block1(&b0), Opt::block1(&b1)];
+    let dup_q_block1 = [Opt::q_block1(&b0), Opt::q_block1(&b1)];
+    let dup_block2 = [Opt::block2(&b0), Opt::block2(&b1)];
+    let dup_q_block2 = [Opt::q_block2(&b0), Opt::q_block2(&b1)];
+    let bad_len_block1 = [Opt::new(OptionNumber::BLOCK1, &[0, 0, 0, 0])];
+    let bad_szx_block1 = [Opt::new(OptionNumber::BLOCK1, &[0x07])];
+    let bad_len_q_block1 = [Opt::new(OptionNumber::Q_BLOCK1, &[0, 0, 0, 0])];
+    let bad_szx_q_block1 = [Opt::new(OptionNumber::Q_BLOCK1, &[0x07])];
+    let bad_len_block2 = [Opt::new(OptionNumber::BLOCK2, &[0, 0, 0, 0])];
+    let bad_szx_block2 = [Opt::new(OptionNumber::BLOCK2, &[0x07])];
+    let bad_len_q_block2 = [Opt::new(OptionNumber::Q_BLOCK2, &[0, 0, 0, 0])];
+    let bad_szx_q_block2 = [Opt::new(OptionNumber::Q_BLOCK2, &[0x07])];
+    let mix_block1_q1 = [Opt::q_block1(&b0), Opt::block1(&b0)];
+    let mix_block2_q2 = [Opt::block2(&b0), Opt::q_block2(&b0)];
+    let mix_block1_q2 = [Opt::block1(&b0), Opt::q_block2(&b0)];
+    let mix_q1_block2 = [Opt::q_block1(&b0), Opt::block2(&b0)];
+
+    let cases: &[(&str, &[Opt<'_>])] = &[
+        ("if-match", &if_match),
+        ("uri-host", &uri_host),
+        ("if-none-match", &if_none_match),
+        ("uri-port", &uri_port),
+        ("oscore", &oscore_opt),
+        ("uri-path", &uri_path),
+        ("uri-query", &uri_query),
+        ("accept", &accept),
+        ("proxy-uri", &proxy_uri),
+        ("proxy-scheme", &proxy_scheme),
+        ("repeated block1", &dup_block1),
+        ("repeated q-block1", &dup_q_block1),
+        ("repeated block2", &dup_block2),
+        ("repeated q-block2", &dup_q_block2),
+        ("block1 > 3", &bad_len_block1),
+        ("block1 szx 7", &bad_szx_block1),
+        ("q-block1 > 3", &bad_len_q_block1),
+        ("q-block1 szx 7", &bad_szx_q_block1),
+        ("block2 > 3", &bad_len_block2),
+        ("block2 szx 7", &bad_szx_block2),
+        ("q-block2 > 3", &bad_len_q_block2),
+        ("q-block2 szx 7", &bad_szx_q_block2),
+        ("mixed block1 + q-block1", &mix_block1_q1),
+        ("mixed block2 + q-block2", &mix_block2_q2),
+        ("mixed block1 + q-block2", &mix_block1_q2),
+        ("mixed q-block1 + block2", &mix_q1_block2),
+    ];
+
+    for ty in [
+        Type::Confirmable,
+        Type::NonConfirmable,
+        Type::Acknowledgement,
+    ] {
+        for &(name, opts) in cases {
+            let mut app = App::profile::<profiles::Default>()
+                .deterministic_for_tests()
+                .block_wise::<true>()
+                .allow_unprotected()
+                .bind(RecordIo::default())
+                .unwrap();
+            let call = app.get("value").to(peer).send(0).unwrap();
+            let (_, req, rn) = app.transport().sent[0].unwrap();
+            let request_mid = decode(&req[..rn]).unwrap().message_id();
+            let mid = if ty == Type::Acknowledgement {
+                request_mid
+            } else {
+                MessageId::new(410)
+            };
+            let msg = Message::new(ty, Code::CONTENT, mid)
+                .with_token(call.token())
+                .with_options(opts)
+                .with_payload(b"answer");
+            let mut wire = [0u8; 256];
+            let n = encode(&msg, &mut wire).unwrap();
+            app.transport_mut().inbox = Some((peer, wire, n));
+            app.poll(1).unwrap();
+            assert!(
+                app.take_response(call).is_none(),
+                "{name} ({ty:?}) must be rejected"
+            );
+            assert_eq!(app.engine_mut().rx_occupied(), 0, "{name} rx leak");
+            assert_eq!(
+                app.engine.rx_body_occupied_hint(),
+                Some(0),
+                "{name} rx body leak"
+            );
+            if ty == Type::Confirmable {
+                let (_, reply, rn) = app.transport().sent[1].unwrap();
+                let rst = decode(&reply[..rn]).unwrap();
+                assert!(rst.is_empty_rst(), "{name} CON must receive Empty Reset");
+                assert_eq!(rst.message_id(), mid, "{name} Reset MID");
+            } else {
+                assert_eq!(app.transport().sent_n, 1, "{name} ({ty:?}) no ACK/RST");
+            }
+            if ty == Type::Acknowledgement {
+                assert_eq!(
+                    app.engine_mut().tx_occupied(),
+                    0,
+                    "{name} matching ACK stops RTO"
+                );
+                app.poll(u64::from(Transmission::ACK_TIMEOUT_MS) * 2)
+                    .unwrap();
+                assert_eq!(app.transport().sent_n, 1, "{name} rejected ACK no retry");
+                assert!(app.take_response(call).is_none());
+            } else {
+                // Recovery: a subsequent valid reply still completes the live Call.
+                let ok = Message::new(Type::NonConfirmable, Code::CONTENT, MessageId::new(411))
+                    .with_token(call.token())
+                    .with_payload(b"valid");
+                let n = encode(&ok, &mut wire).unwrap();
+                app.transport_mut().inbox = Some((peer, wire, n));
+                app.poll(2).unwrap();
+                let resp = app.take_response(call).unwrap().unwrap();
+                assert_eq!(resp.code(), Code::CONTENT);
+                assert_eq!(resp.payload(), b"valid");
+            }
+        }
+    }
+
+    // Positive controls: Block1 + Block2 and Q-Block1 + Q-Block2 (same family) are allowed.
+    let pair_classic = [Opt::block2(&b0), Opt::block1(&b0)];
+    let pair_q = [
+        Opt::etag(b"e1"),
+        Opt::q_block1(&b0),
+        Opt::new(OptionNumber::SIZE2, &[4]),
+        Opt::q_block2(&b0),
+    ];
+    let legal_pairs: &[(&str, &[Opt<'_>])] = &[
+        ("block1 + block2", &pair_classic),
+        ("q-block1 + q-block2", &pair_q),
+    ];
+    for &(name, opts) in legal_pairs {
+        let mut app = App::profile::<profiles::Default>()
+            .deterministic_for_tests()
+            .block_wise::<true>()
+            .allow_unprotected()
+            .bind(RecordIo::default())
+            .unwrap();
+        let call = app.post("value").to(peer).payload(b"hi").send(0).unwrap();
+        let msg = Message::new(Type::NonConfirmable, Code::CONTENT, MessageId::new(420))
+            .with_token(call.token())
+            .with_options(opts)
+            .with_payload(b"done");
+        let mut wire = [0u8; 256];
+        let n = encode(&msg, &mut wire).unwrap();
+        app.transport_mut().inbox = Some((peer, wire, n));
+        app.poll(1).unwrap();
+        let resp = app.take_response(call).unwrap().unwrap();
+        assert_eq!(resp.code(), Code::CONTENT, "{name} should succeed");
+        assert_eq!(resp.body().unwrap(), b"done", "{name} body");
+    }
+
+    // Observe preservation: rejected critical options on a notification must
+    // not deliver or terminate the live observation.
+    let mut app = App::profile::<profiles::Default>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .allow_unprotected()
+        .bind(RecordIo::default())
+        .unwrap();
+    let call = app.get("stream").observe().to(peer).send(0).unwrap();
+    let (_, req, rn) = app.transport().sent[0].unwrap();
+    let req_mid = decode(&req[..rn]).unwrap().message_id();
+    let obs0 = [Opt::new(OptionNumber::OBSERVE, &[])];
+    let init = Message::new(Type::Acknowledgement, Code::CONTENT, req_mid)
+        .with_token(call.token())
+        .with_options(&obs0)
+        .with_payload(b"v0");
+    let mut wire = [0u8; 256];
+    let n = encode(&init, &mut wire).unwrap();
+    app.transport_mut().inbox = Some((peer, wire, n));
+    app.poll(1).unwrap();
+    assert_eq!(app.take_response(call).unwrap().unwrap().payload(), b"v0");
+
+    let bad_notify_opts = [
+        Opt::new(OptionNumber::OBSERVE, &[1]),
+        Opt::uri_path("stream"),
+    ];
+    let bad_notify = Message::new(Type::Confirmable, Code::CONTENT, MessageId::new(430))
+        .with_token(call.token())
+        .with_options(&bad_notify_opts)
+        .with_payload(b"poison");
+    let n = encode(&bad_notify, &mut wire).unwrap();
+    app.transport_mut().inbox = Some((peer, wire, n));
+    app.poll(2).unwrap();
+    assert!(app.take_response(call).is_none());
+    let (_, rst_wire, rst_len) = app.transport().sent[1].unwrap();
+    let rst = decode(&rst_wire[..rst_len]).unwrap();
+    assert!(rst.is_empty_rst());
+    assert_eq!(rst.message_id(), MessageId::new(430));
+
+    let obs2 = [Opt::new(OptionNumber::OBSERVE, &[2])];
+    let next_notify = Message::new(Type::NonConfirmable, Code::CONTENT, MessageId::new(431))
+        .with_token(call.token())
+        .with_options(&obs2)
+        .with_payload(b"v2");
+    let n = encode(&next_notify, &mut wire).unwrap();
+    app.transport_mut().inbox = Some((peer, wire, n));
+    app.poll(3).unwrap();
+    assert_eq!(app.take_response(call).unwrap().unwrap().payload(), b"v2");
+}
+
+#[cfg(feature = "oscore")]
+#[test]
+fn protected_response_rejects_inner_and_outer_critical_options_and_repeated_oscore() {
+    use crate::oscore::{DeriveParams, OscoreHeader, SecurityContext};
+
+    // RFC 8613 §2 Table 1: OSCORE option value length is 0..=255 bytes.
+    let mut max_valid = [0u8; 255];
+    max_valid[0] = 0x08; // k=1, remaining 254 bytes are KID
+    assert!(OscoreHeader::parse(&max_valid).is_ok());
+    let mut oversized = [0u8; 256];
+    oversized[0] = 0x08; // k=1, remaining bytes are KID
+    assert!(OscoreHeader::parse(&oversized).is_err());
+
+    let derive = |sender, recipient| {
+        SecurityContext::derive(DeriveParams {
+            master_secret: &[0x55; 16],
+            master_salt: &[],
+            sender_id: sender,
+            recipient_id: recipient,
+            id_context: &[],
+        })
+        .unwrap()
+    };
+    let peer = Endpoint::v4([192, 0, 2, 2], 5683);
+    let mut app = App::profile::<profiles::Default>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .oscore(derive(&[1], &[2]))
+        .bind(RecordIo::default())
+        .unwrap();
+    let mut server = derive(&[2], &[1]);
+
+    let call = app.get("secret").to(peer).send(0).unwrap();
+    let (_, req_wire, req_len) = app.transport().sent[0].unwrap();
+    let mut plain = [0u8; 256];
+    let outer_req = decode(&req_wire[..req_len]).unwrap();
+    // 0. Repeated outer OSCORE option on a request must be rejected without consuming replay.
+    let req_oscore = outer_req.oscore().unwrap();
+    let dup_req_opts = [
+        Opt::new(OptionNumber::OSCORE, req_oscore),
+        Opt::new(OptionNumber::OSCORE, &[]),
+    ];
+    let dup_req = Message::new(outer_req.ty(), outer_req.code(), outer_req.message_id())
+        .with_token(outer_req.token())
+        .with_options(&dup_req_opts)
+        .with_payload(outer_req.payload());
+    let mut dup_req_wire = [0u8; 256];
+    let dup_req_n = encode(&dup_req, &mut dup_req_wire).unwrap();
+    let dup_req_parsed = decode(&dup_req_wire[..dup_req_n]).unwrap();
+    assert!(
+        server
+            .unprotect_request(&dup_req_parsed, &mut plain)
+            .is_err()
+    );
+    let (_, req_ref) = server.unprotect_request(&outer_req, &mut plain).unwrap();
+
+    // 1. Protected CON response with inner request-only critical option (Accept) -> Empty Reset.
+    let bad_inner_opts = [Opt::new(OptionNumber::ACCEPT, &[0])];
+    let bad_inner = Message::new(Type::Confirmable, Code::CONTENT, MessageId::new(500))
+        .with_token(call.token())
+        .with_options(&bad_inner_opts)
+        .with_payload(b"bad");
+    let mut wire = [0u8; 256];
+    let n = server
+        .protect_response(&bad_inner, req_ref, &mut wire)
+        .unwrap();
+    app.transport_mut().inbox = Some((peer, wire, n));
+    app.poll(1).unwrap();
+    assert!(app.take_response(call).is_none());
+    let (_, rst_wire, rst_len) = app.transport().sent[1].unwrap();
+    let rst = decode(&rst_wire[..rst_len]).unwrap();
+    assert!(rst.is_empty_rst());
+    assert_eq!(rst.message_id(), MessageId::new(500));
+
+    // 2. Protected CON response with stitched outer Class U request-only Uri-Host -> Empty Reset.
+    let host_inner = Message::new(Type::Confirmable, Code::CONTENT, MessageId::new(502))
+        .with_token(call.token())
+        .with_payload(b"host-bad");
+    let host_n = server
+        .protect_response(&host_inner, req_ref, &mut wire)
+        .unwrap();
+    let host_outer = decode(&wire[..host_n]).unwrap();
+    let host_outer_opts = [
+        Opt::new(OptionNumber::URI_HOST, b"example.com"),
+        Opt::new(OptionNumber::OSCORE, host_outer.oscore().unwrap()),
+    ];
+    let host_outer_msg = Message::new(host_outer.ty(), host_outer.code(), host_outer.message_id())
+        .with_token(host_outer.token())
+        .with_options(&host_outer_opts)
+        .with_payload(host_outer.payload());
+    let mut host_wire = [0u8; 256];
+    let host_wire_n = encode(&host_outer_msg, &mut host_wire).unwrap();
+    app.transport_mut().inbox = Some((peer, host_wire, host_wire_n));
+    app.poll(2).unwrap();
+    assert!(app.take_response(call).is_none());
+    let (_, host_rst_wire, host_rst_len) = app.transport().sent[2].unwrap();
+    let host_rst = decode(&host_rst_wire[..host_rst_len]).unwrap();
+    assert!(host_rst.is_empty_rst());
+    assert_eq!(host_rst.message_id(), MessageId::new(502));
+
+    // 3. Protected NON response with outer repeated OSCORE option -> rejected silently.
+    let good_inner = Message::new(Type::NonConfirmable, Code::CONTENT, MessageId::new(501))
+        .with_token(call.token())
+        .with_payload(b"ok");
+    let n = server
+        .protect_response(&good_inner, req_ref, &mut wire)
+        .unwrap();
+    let good_outer = decode(&wire[..n]).unwrap();
+    let oscore_bytes = good_outer.oscore().unwrap();
+    let dup_outer_opts = [
+        Opt::new(OptionNumber::OSCORE, oscore_bytes),
+        Opt::new(OptionNumber::OSCORE, &[]),
+    ];
+    let dup_outer = Message::new(good_outer.ty(), good_outer.code(), good_outer.message_id())
+        .with_token(good_outer.token())
+        .with_options(&dup_outer_opts)
+        .with_payload(good_outer.payload());
+    let mut dup_wire = [0u8; 256];
+    let dup_n = encode(&dup_outer, &mut dup_wire).unwrap();
+    app.transport_mut().inbox = Some((peer, dup_wire, dup_n));
+    app.poll(3).unwrap();
+    assert!(
+        app.take_response(call).is_none(),
+        "repeated outer OSCORE option must be rejected"
+    );
+
+    // 4. Genuine protected response still completes the Call cleanly.
+    app.transport_mut().inbox = Some((peer, wire, n));
+    app.poll(4).unwrap();
+    let resp = app.take_response(call).unwrap().unwrap();
+    assert_eq!(resp.code(), Code::CONTENT);
+    assert_eq!(resp.payload(), b"ok");
+}
