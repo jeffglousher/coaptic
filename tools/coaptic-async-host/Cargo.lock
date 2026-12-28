@@ -116,6 +116,7 @@ dependencies = [
  "async-io",
  "coaptic",
  "getrandom",
+ "rustix",
 ]
 
 [[package]]
