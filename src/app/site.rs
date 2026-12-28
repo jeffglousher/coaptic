@@ -1,7 +1,7 @@
 //! Bounded table of [`MethodRouter`](super::MethodRouter) routes.
 
 use crate::link_format::Metadata;
-use crate::message::{Code, ContentFormat, OwnedToken, Token};
+use crate::message::{Code, ContentFormat, OptionNumber, OwnedToken, Token};
 use crate::storage::ObserveResource;
 
 use super::request::{IntoPath, MAX_PATH_SEGMENTS, Path, PathError, Request, path_from_into};
@@ -344,6 +344,14 @@ impl<const N: usize, T: OwnedToken> Site<N, T> {
     /// (`name=value` exact match, `name=prefix*` prefix match and `name=*`
     /// existence match across `href`, `rt`, `if`, `ct`, `sz`, `obs`, `rel` and
     /// extension attributes). Invalid UTF-8 query options return 4.00.
+    /// An `Accept` option other than `application/link-format` (40) returns
+    /// 4.06 before formatting; malformed or repeated `Accept` returns 4.02.
+    /// A request `ETag` matching the formatted catalog's ETag returns 2.03
+    /// Valid echoing that ETag without payload on initial discovery (not on
+    /// `Block2` `NUM > 0` or `Q-Block2` follow-up/repair requests).
+    /// General RFC 7252 critical-option admission runs in [`App`](super::App)
+    /// before `Site::dispatch`; standalone callers enforce other critical
+    /// option bounds themselves.
     #[must_use]
     pub fn dispatch<'a>(&self, request: Request<'_, T>, catalog: &'a mut [u8]) -> Response<'a, T> {
         self.dispatch_with_catalog(request, || catalog)
@@ -367,10 +375,42 @@ impl<const N: usize, T: OwnedToken> Site<N, T> {
         if self.well_known && path_is_well_known(request.path()) {
             return match request.method() {
                 Some(Method::Get) => {
-                    if request.uri_query().any(|query| query.is_err()) {
+                    let mut accepted = None;
+                    let mut bad_query = false;
+                    let mut has_etag = false;
+                    let mut is_block_followup = false;
+                    for option in request.options() {
+                        match option.number() {
+                            OptionNumber::ETAG => has_etag = true,
+                            OptionNumber::URI_QUERY => bad_query |= option.as_str().is_err(),
+                            OptionNumber::ACCEPT => {
+                                if accepted.is_some() || option.value().len() > 2 {
+                                    return Response::bad_option(None);
+                                }
+                                let Ok(format) = option.as_uint16() else {
+                                    return Response::bad_option(None);
+                                };
+                                accepted = Some(ContentFormat::new(format));
+                            }
+                            OptionNumber::BLOCK2 => {
+                                is_block_followup |=
+                                    option.as_block().is_ok_and(|value| value.num() != 0);
+                            }
+                            OptionNumber::Q_BLOCK2 => {
+                                is_block_followup |= option
+                                    .as_block()
+                                    .is_ok_and(|value| value.num() != 0 || !value.more());
+                            }
+                            _ => {}
+                        }
+                    }
+                    if bad_query {
                         return Response::titled_problem(Code::BAD_REQUEST, "Bad Request");
                     }
-                    link_format(self, request.uri_query(), catalog())
+                    if accepted.is_some_and(|format| format != ContentFormat::LINK_FORMAT) {
+                        return Response::new(Code::NOT_ACCEPTABLE);
+                    }
+                    link_format(self, request, catalog(), has_etag && !is_block_followup)
                 }
                 _ => Response::titled_problem(Code::METHOD_NOT_ALLOWED, "Method Not Allowed"),
             };
@@ -420,9 +460,11 @@ fn path_is_well_known(path: &[&str]) -> bool {
 
 fn link_format<'a, const N: usize, T: OwnedToken>(
     site: &Site<N, T>,
-    queries: crate::message::StringOptions<'_>,
+    request: Request<'_, T>,
     storage: &'a mut [u8],
+    validate_etag: bool,
 ) -> Response<'a, T> {
+    let queries = request.uri_query();
     let cap = RESPONSE_BODY.min(storage.len());
     let buf = &mut storage[..cap];
     let mut n = 0usize;
@@ -452,10 +494,14 @@ fn link_format<'a, const N: usize, T: OwnedToken>(
             }
         }
     }
+    let etag = catalog_etag(&buf[..n]);
+    if validate_etag && request.etag().any(|tag| tag == etag) {
+        return Response::new(Code::VALID).etag(&etag);
+    }
     Response::new(Code::CONTENT)
         .payload_copy_full(&buf[..n])
         .content_format(ContentFormat::LINK_FORMAT)
-        .etag(&catalog_etag(&buf[..n]))
+        .etag(&etag)
 }
 
 fn matches_query_filter<T: OwnedToken>(entry: &Entry<T>, query: &str) -> bool {

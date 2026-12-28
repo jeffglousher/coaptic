@@ -584,7 +584,7 @@ fn protected_unknown_critical_option_replays_the_authenticated_refusal() {
 }
 
 #[test]
-fn repeated_block2_validates_and_uses_only_the_first_value() {
+fn repeated_block2_is_bad_option_in_either_order() {
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     CALLS.store(0, Ordering::SeqCst);
     let peer = Endpoint::v4([192, 0, 2, 1], 5683);
@@ -613,15 +613,8 @@ fn repeated_block2_validates_and_uses_only_the_first_value() {
             })
             .unwrap();
         app.poll(0).unwrap();
-        assert_eq!(
-            last_wide(&app).code(),
-            if malformed_first {
-                Code::BAD_OPTION
-            } else {
-                Code::CONTENT
-            }
-        );
-        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(last_wide(&app).code(), Code::BAD_OPTION);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 0);
         assert_eq!(app.engine_mut().rx_occupied(), 0);
     }
 }
@@ -17241,7 +17234,7 @@ fn ordinary_requests_update_terminal_q_selection_after_send_and_while_pinned() {
 
     let peer = Endpoint::v4([192, 0, 2, 1], 5683);
     let token = Token::new(b"terminal").unwrap();
-    let oversized = [b'x'; 600];
+    let oversized = [b'x'; 200];
     let mut option_overflow = [Opt::uri_query("x"); 25];
     option_overflow[0] = Opt::uri_path("changed");
     let cases: &[&[Opt<'_>]] = &[
@@ -17251,7 +17244,7 @@ fn ordinary_requests_update_terminal_q_selection_after_send_and_while_pinned() {
             Opt::uri_query("b=2"),
             Opt::uri_query("a=1"),
         ],
-        &[Opt::new(OptionNumber::URI_PATH, &oversized)],
+        &[Opt::new(OptionNumber::URI_PATH, &oversized); 3],
         &[Opt::uri_path(".")],
         &[Opt::new(OptionNumber::URI_PATH, &[0xff])],
         &[Opt::uri_path("")],
@@ -19805,4 +19798,349 @@ fn one_slot_q_observe_repair_reuses_notification_body_without_observe() {
     assert!(parsed.observe().is_none());
     assert_eq!(parsed.etag().next(), Some(&b"v1"[..]));
     assert_eq!(parsed.payload(), &BODY1[256..512]);
+}
+
+#[test]
+fn discovery_accept_and_etag_validation_through_app() {
+    let peer = Endpoint::v4([192, 0, 2, 1], 5683);
+    let mut app = App::profile::<profiles::Default>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .route("sensors/temp", get(|_| Response::content(b"21.5")))
+        .route("sensors/humidity", get(|_| Response::content(b"50%")))
+        .well_known_core()
+        .allow_unprotected()
+        .bind(WideLoopback::default())
+        .unwrap();
+
+    // Baseline GET /.well-known/core yields 2.05 Content with ETag.
+    let (wire, n) = encode_wide(Code::GET, &[".well-known", "core"], &[], 0x9100);
+    app.transport_mut().inbox = Some((peer, wire, n));
+    app.poll(0).unwrap();
+    let initial = last_wide(&app);
+    assert_eq!(initial.code(), Code::CONTENT);
+    assert_eq!(
+        initial.content_format(),
+        Some(Ok(ContentFormat::LINK_FORMAT))
+    );
+    let etag: [u8; 4] = initial.etag().next().unwrap().try_into().unwrap();
+    assert_eq!(app.engine.tx_body_occupied_hint(), Some(0));
+
+    // Mismatched Accept -> 4.06 Not Acceptable.
+    let (wire, n) = encode_wide(
+        Code::GET,
+        &[".well-known", "core"],
+        &[Opt::new(OptionNumber::ACCEPT, &[0])],
+        0x9101,
+    );
+    app.transport_mut().send_n = 0;
+    app.transport_mut().inbox = Some((peer, wire, n));
+    app.poll(1).unwrap();
+    let refused = last_wide(&app);
+    assert_eq!(refused.code(), Code::NOT_ACCEPTABLE);
+    assert!(refused.payload().is_empty());
+    assert_eq!(refused.content_format(), None);
+
+    // Matching ETag with Block2(0, 0, 16) -> 2.03 Valid directly, no TX body slot occupied.
+    let b2 = BlockValue::from_size(0, false, 16).unwrap().encode();
+    let (wire, n) = encode_wide(
+        Code::GET,
+        &[".well-known", "core"],
+        &[Opt::etag(&etag), Opt::block2(&b2)],
+        0x9102,
+    );
+    app.transport_mut().send_n = 0;
+    app.transport_mut().inbox = Some((peer, wire, n));
+    app.poll(2).unwrap();
+    let valid = last_wide(&app);
+    assert_eq!(valid.code(), Code::VALID);
+    assert!(valid.payload().is_empty());
+    assert_eq!(valid.etag().next(), Some(etag.as_slice()));
+    assert_eq!(valid.block2(), None);
+    assert_eq!(app.engine.tx_body_occupied_hint(), Some(0));
+
+    // Matching ETag with Block2(1, 0, 16) -> follow-up block slice (2.05), NOT 2.03 Valid.
+    let b2_num1 = BlockValue::from_size(1, false, 16).unwrap().encode();
+    let (wire, n) = encode_wide(
+        Code::GET,
+        &[".well-known", "core"],
+        &[Opt::etag(&etag), Opt::block2(&b2_num1)],
+        0x9103,
+    );
+    app.transport_mut().send_n = 0;
+    app.transport_mut().inbox = Some((peer, wire, n));
+    app.poll(3).unwrap();
+    let block1 = last_wide(&app);
+    assert_eq!(block1.code(), Code::CONTENT);
+    assert_eq!(block1.block2().unwrap().unwrap().num(), 1);
+    assert!(!block1.payload().is_empty());
+
+    // Matching ETag with Q-Block2(0, M=1, 16) -> initial validation returns 2.03 Valid.
+    let qb2_init = BlockValue::from_size(0, true, 16).unwrap().encode();
+    let (wire, n) = encode_wide(
+        Code::GET,
+        &[".well-known", "core"],
+        &[Opt::etag(&etag), Opt::q_block2(&qb2_init)],
+        0x9104,
+    );
+    app.transport_mut().send_n = 0;
+    app.transport_mut().inbox = Some((peer, wire, n));
+    app.poll(4).unwrap();
+    let q_valid = last_wide(&app);
+    assert_eq!(q_valid.code(), Code::VALID);
+    assert!(q_valid.payload().is_empty());
+    assert_eq!(q_valid.etag().next(), Some(etag.as_slice()));
+
+    // Matching ETag with Q-Block2(1, M=0, 16) or Q-Block2(0, M=0, 16) -> repair returns 2.05 block.
+    for (i, num) in [0u32, 1u32].into_iter().enumerate() {
+        let qb2_repair = BlockValue::from_size(num, false, 16).unwrap().encode();
+        let (wire, n) = encode_wide(
+            Code::GET,
+            &[".well-known", "core"],
+            &[Opt::etag(&etag), Opt::q_block2(&qb2_repair)],
+            0x9105 + i as u16,
+        );
+        app.transport_mut().send_n = 0;
+        app.transport_mut().inbox = Some((peer, wire, n));
+        app.poll(5 + i as u64).unwrap();
+        let repaired = last_wide(&app);
+        assert_eq!(repaired.code(), Code::CONTENT);
+        assert_eq!(repaired.q_block2().next().unwrap().unwrap().num(), num);
+        assert!(!repaired.payload().is_empty());
+    }
+    assert_eq!(app.engine_mut().rx_occupied(), 0);
+}
+
+#[cfg(feature = "oscore")]
+#[test]
+fn protected_discovery_enforces_accept_and_validates_etag() {
+    use crate::oscore::{DeriveParams, SecurityContext};
+
+    let derive = |sender, recipient| {
+        SecurityContext::derive(DeriveParams {
+            master_secret: &[0x44; 16],
+            master_salt: &[],
+            sender_id: sender,
+            recipient_id: recipient,
+            id_context: &[],
+        })
+        .unwrap()
+    };
+    let mut client = derive(&[1], &[2]);
+    let peer = Endpoint::v4([192, 0, 2, 1], 5683);
+    let mut app = App::profile::<profiles::Default>()
+        .deterministic_for_tests()
+        .block_wise::<true>()
+        .route("sensors/temp", get(|_| Response::content(b"21.5")))
+        .well_known_core()
+        .oscore(derive(&[2], &[1]))
+        .bind(WideLoopback::default())
+        .unwrap();
+
+    fn send_protected(
+        app: &mut App<profiles::Default, WideLoopback, DEFAULT_ROUTES, true>,
+        peer: Endpoint,
+        client: &mut SecurityContext,
+        mid: u16,
+        tok: u8,
+        extra: &[Opt<'_>],
+    ) -> (Code, Option<[u8; 4]>, bool) {
+        let token = Token::from_checked(&[tok]);
+        let mut opts = OptionsBuilder::<6>::new();
+        for opt in extra {
+            if opt.number() < OptionNumber::URI_PATH {
+                opts.push(*opt).unwrap();
+            }
+        }
+        opts.push(Opt::uri_path(".well-known")).unwrap();
+        opts.push(Opt::uri_path("core")).unwrap();
+        for opt in extra {
+            if opt.number() >= OptionNumber::URI_PATH {
+                opts.push(*opt).unwrap();
+            }
+        }
+        let inner = Message::new(Type::Confirmable, Code::GET, MessageId::new(mid))
+            .with_token(token)
+            .with_options(opts.as_slice());
+        let mut wire = [0u8; 1472];
+        let n = client.protect_request(&inner, &mut wire).unwrap();
+        app.transport_mut().send_n = 0;
+        app.transport_mut().inbox = Some((peer, wire, n));
+        app.poll(u64::from(mid)).unwrap();
+        let outer = last_wide(app);
+        let mut plain = [0u8; 1472];
+        let reply = client
+            .unprotect_response(&outer, client.lookup(token).unwrap(), &mut plain)
+            .unwrap();
+        let etag = reply.etag().next().and_then(|e| e.try_into().ok());
+        (reply.code(), etag, reply.payload().is_empty())
+    }
+
+    let (code, etag, empty) = send_protected(&mut app, peer, &mut client, 1, 1, &[]);
+    assert_eq!(code, Code::CONTENT);
+    assert!(!empty);
+    let etag = etag.unwrap();
+
+    let (code, _, empty) = send_protected(
+        &mut app,
+        peer,
+        &mut client,
+        2,
+        2,
+        &[Opt::new(OptionNumber::ACCEPT, &[0])],
+    );
+    assert_eq!(code, Code::NOT_ACCEPTABLE);
+    assert!(empty);
+
+    let (code, echoed, empty) =
+        send_protected(&mut app, peer, &mut client, 3, 3, &[Opt::etag(&etag)]);
+    assert_eq!(code, Code::VALID);
+    assert_eq!(echoed, Some(etag));
+    assert!(empty);
+}
+
+#[test]
+fn critical_option_length_and_repeatability_enforced_for_con_and_non() {
+    static HITS: AtomicUsize = AtomicUsize::new(0);
+    fn counting(_: Request<'_>) -> Response<'static> {
+        HITS.fetch_add(1, Ordering::SeqCst);
+        Response::content(b"ok")
+    }
+
+    let peer = Endpoint::v4([192, 0, 2, 1], 5683);
+    let long_256 = [b'a'; 256];
+    let bad_if_match = [Opt::new(OptionNumber::IF_MATCH, &[1; 9])];
+    let empty_uri_host = [Opt::new(OptionNumber::URI_HOST, &[])];
+    let long_uri_host = [Opt::new(OptionNumber::URI_HOST, &long_256)];
+    let bad_utf8_uri_host = [Opt::new(OptionNumber::URI_HOST, &[0xFF])];
+    let repeat_uri_host = [
+        Opt::new(OptionNumber::URI_HOST, b"a"),
+        Opt::new(OptionNumber::URI_HOST, b"b"),
+    ];
+    let non_empty_if_none_match = [Opt::new(OptionNumber::IF_NONE_MATCH, &[1])];
+    let repeat_if_none_match = [
+        Opt::new(OptionNumber::IF_NONE_MATCH, &[]),
+        Opt::new(OptionNumber::IF_NONE_MATCH, &[]),
+    ];
+    let long_uri_port = [Opt::new(OptionNumber::URI_PORT, &[1, 2, 3])];
+    let repeat_uri_port = [
+        Opt::new(OptionNumber::URI_PORT, &[0x16, 0x33]),
+        Opt::new(OptionNumber::URI_PORT, &[0x16, 0x33]),
+    ];
+    let long_uri_path = [Opt::new(OptionNumber::URI_PATH, &long_256)];
+    let long_uri_query = [Opt::new(OptionNumber::URI_QUERY, &long_256)];
+    let long_accept = [Opt::new(OptionNumber::ACCEPT, &[0, 0, 40])];
+    let repeat_accept = [
+        Opt::new(OptionNumber::ACCEPT, &[0]),
+        Opt::new(OptionNumber::ACCEPT, &[0]),
+    ];
+    let repeat_block2 = [
+        Opt::new(OptionNumber::BLOCK2, &[]),
+        Opt::new(OptionNumber::BLOCK2, &[]),
+    ];
+    let repeat_block1 = [
+        Opt::new(OptionNumber::BLOCK1, &[]),
+        Opt::new(OptionNumber::BLOCK1, &[]),
+    ];
+    let bad_q_block1 = [Opt::new(OptionNumber::Q_BLOCK1, &[1, 2, 3, 4])];
+    let oscore_without_ctx = [Opt::new(OptionNumber::OSCORE, &[0x09])];
+    let empty_proxy_uri = [Opt::new(OptionNumber::PROXY_URI, &[])];
+    let repeat_proxy_uri = [Opt::proxy_uri("coap://a"), Opt::proxy_uri("coap://b")];
+    let empty_proxy_scheme = [Opt::new(OptionNumber::PROXY_SCHEME, &[])];
+    let long_proxy_scheme = [Opt::new(OptionNumber::PROXY_SCHEME, &long_256)];
+    let repeat_proxy_scheme = [Opt::proxy_scheme("coap"), Opt::proxy_scheme("coaps")];
+    let proxy_with_bad_accept = [
+        Opt::new(OptionNumber::ACCEPT, &[0, 0, 40]),
+        Opt::proxy_uri("coap://example.com/x"),
+    ];
+
+    let cases: [(&str, &[Opt<'_>]); 23] = [
+        ("if-match > 8", &bad_if_match),
+        ("uri-host empty", &empty_uri_host),
+        ("uri-host > 255", &long_uri_host),
+        ("uri-host invalid utf8", &bad_utf8_uri_host),
+        ("uri-host repeated", &repeat_uri_host),
+        ("if-none-match non-empty", &non_empty_if_none_match),
+        ("if-none-match repeated", &repeat_if_none_match),
+        ("uri-port > 2", &long_uri_port),
+        ("uri-port repeated", &repeat_uri_port),
+        ("uri-path > 255", &long_uri_path),
+        ("uri-query > 255", &long_uri_query),
+        ("accept > 2", &long_accept),
+        ("accept repeated", &repeat_accept),
+        ("block2 repeated", &repeat_block2),
+        ("block1 repeated", &repeat_block1),
+        ("q-block1 > 3", &bad_q_block1),
+        ("oscore without context", &oscore_without_ctx),
+        ("proxy-uri empty", &empty_proxy_uri),
+        ("proxy-uri repeated", &repeat_proxy_uri),
+        ("proxy-scheme empty", &empty_proxy_scheme),
+        ("proxy-scheme > 255", &long_proxy_scheme),
+        ("proxy-scheme repeated", &repeat_proxy_scheme),
+        ("proxy-uri with bad accept", &proxy_with_bad_accept),
+    ];
+
+    let mut mid = 0x9200u16;
+    for (label, extra) in cases {
+        for ty in [Type::Confirmable, Type::NonConfirmable] {
+            HITS.store(0, Ordering::SeqCst);
+            let mut app = App::profile::<profiles::Default>()
+                .deterministic_for_tests()
+                .block_wise::<true>()
+                .route("probe", get(counting).put(counting))
+                .allow_unprotected()
+                .bind(WideLoopback::default())
+                .unwrap();
+
+            let mut opts = OptionsBuilder::<8>::new();
+            for opt in extra {
+                if opt.number() < OptionNumber::URI_PATH {
+                    opts.push(*opt).unwrap();
+                }
+            }
+            opts.push(Opt::uri_path("probe")).unwrap();
+            for opt in extra {
+                if opt.number() >= OptionNumber::URI_PATH {
+                    opts.push(*opt).unwrap();
+                }
+            }
+            let message = Message::new(ty, Code::GET, MessageId::new(mid))
+                .with_token(Token::from_checked(&[0x51]))
+                .with_options(opts.as_slice());
+            let mut wire = [0u8; 1472];
+            let n = encode(&message, &mut wire).unwrap();
+            app.transport_mut().inbox = Some((peer, wire, n));
+            app.poll(0).unwrap();
+
+            assert_eq!(
+                HITS.load(Ordering::SeqCst),
+                0,
+                "{label} ({ty:?}) dispatched"
+            );
+            let reply = last_wide(&app);
+            if ty == Type::Confirmable {
+                assert_eq!(reply.ty(), Type::Acknowledgement, "{label} CON");
+                assert_eq!(reply.code(), Code::BAD_OPTION, "{label} CON");
+            } else {
+                assert_eq!(reply.ty(), Type::Reset, "{label} NON must Reset");
+                assert_eq!(reply.code(), Code::EMPTY, "{label} NON Reset empty");
+                assert_eq!(reply.message_id(), MessageId::new(mid), "{label} NON MID");
+            }
+            assert_eq!(app.engine_mut().rx_occupied(), 0, "{label} rx leaked");
+            assert_eq!(app.engine_mut().tx_occupied(), 0, "{label} tx leaked");
+
+            // Immediate recovery: valid request with padded 2-byte Accept succeeds.
+            let (ok_wire, ok_n) = encode_wide(
+                Code::GET,
+                &["probe"],
+                &[Opt::new(OptionNumber::ACCEPT, &[0, 0])],
+                mid.wrapping_add(1),
+            );
+            app.transport_mut().inbox = Some((peer, ok_wire, ok_n));
+            app.poll(1).unwrap();
+            assert_eq!(last_wide(&app).code(), Code::CONTENT, "{label} recovery");
+            assert_eq!(HITS.load(Ordering::SeqCst), 1, "{label} recovery hit");
+            mid = mid.wrapping_add(2);
+        }
+    }
 }

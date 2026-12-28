@@ -1723,3 +1723,133 @@ fn cancelled_client_con_ack_through_progress_retires_call_and_rejects_replay() {
         Some(Err(CallFailure::Cancelled))
     ));
 }
+
+#[test]
+fn async_discovery_accept_etag_and_critical_non_reset() {
+    struct Rec<'a> {
+        inner: Io<'a>,
+        last: &'a Cell<([u8; 256], usize)>,
+    }
+    impl DatagramTransport for Rec<'_> {
+        type Error = ();
+        fn fill_random(&mut self, bytes: &mut [u8]) -> bool {
+            self.inner.fill_random(bytes)
+        }
+    }
+    impl AsyncDatagramIo for Rec<'_> {
+        async fn recv(&mut self, buf: &mut [u8]) -> Result<(usize, Endpoint), ()> {
+            self.inner.recv(buf).await
+        }
+        async fn send(&mut self, dest: Endpoint, bytes: &[u8]) -> Result<usize, ()> {
+            let mut copy = [0u8; 256];
+            copy[..bytes.len()].copy_from_slice(bytes);
+            self.last.set((copy, bytes.len()));
+            self.inner.send(dest, bytes).await
+        }
+    }
+
+    let ready = Cell::new(true);
+    let accepted = Cell::new(0);
+    let last = Cell::new(([0u8; 256], 0usize));
+    let mut app = App::with_resources(crate::resources::SmallDevice::new())
+        .deterministic_for_tests()
+        .allow_unprotected()
+        .route("sensors/temp", get(handler))
+        .well_known_core()
+        .bind(Rec {
+            inner: Io {
+                ready: &ready,
+                accepted: &accepted,
+            },
+            last: &last,
+        })
+        .unwrap();
+    let mut clock = || Ok::<_, ()>(10);
+    let mut timer = Timer;
+
+    let mut run_one = |wire: &[u8]| {
+        let rx = app.engine.acquire_rx().unwrap();
+        app.engine.write_rx(rx, wire, PEER).unwrap();
+        let mut progress = pin!(app.progress_async(10, &mut clock, &mut timer, 100));
+        assert!(matches!(
+            progress
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Ok(()))
+        ));
+    };
+
+    // 1. Initial GET /.well-known/core -> 2.05 Content with ETag.
+    let mut wire = [0u8; 128];
+    let opts = [Opt::uri_path(".well-known"), Opt::uri_path("core")];
+    let n = encode(
+        &Message::new(Type::Confirmable, Code::GET, MessageId::new(1))
+            .with_token(Token::from_checked(&[1]))
+            .with_options(&opts),
+        &mut wire,
+    )
+    .unwrap();
+    run_one(&wire[..n]);
+    let (buf, len) = last.get();
+    let resp = crate::message::decode(&buf[..len]).unwrap();
+    assert_eq!(resp.code(), Code::CONTENT);
+    let etag: [u8; 4] = resp.etag().next().unwrap().try_into().unwrap();
+
+    // 2. Mismatched Accept -> 4.06 Not Acceptable.
+    let opts = [
+        Opt::uri_path(".well-known"),
+        Opt::uri_path("core"),
+        Opt::new(crate::message::OptionNumber::ACCEPT, &[0]),
+    ];
+    let n = encode(
+        &Message::new(Type::Confirmable, Code::GET, MessageId::new(2))
+            .with_token(Token::from_checked(&[2]))
+            .with_options(&opts),
+        &mut wire,
+    )
+    .unwrap();
+    run_one(&wire[..n]);
+    let (buf, len) = last.get();
+    let resp = crate::message::decode(&buf[..len]).unwrap();
+    assert_eq!(resp.code(), Code::NOT_ACCEPTABLE);
+
+    // 3. Matching ETag -> 2.03 Valid.
+    let opts = [
+        Opt::etag(&etag),
+        Opt::uri_path(".well-known"),
+        Opt::uri_path("core"),
+    ];
+    let n = encode(
+        &Message::new(Type::Confirmable, Code::GET, MessageId::new(3))
+            .with_token(Token::from_checked(&[3]))
+            .with_options(&opts),
+        &mut wire,
+    )
+    .unwrap();
+    run_one(&wire[..n]);
+    let (buf, len) = last.get();
+    let resp = crate::message::decode(&buf[..len]).unwrap();
+    assert_eq!(resp.code(), Code::VALID);
+    assert_eq!(resp.etag().next(), Some(etag.as_slice()));
+
+    // 4. NON request with malformed Accept (> 2 bytes) -> Empty Reset.
+    let opts = [
+        Opt::uri_path(".well-known"),
+        Opt::uri_path("core"),
+        Opt::new(crate::message::OptionNumber::ACCEPT, &[0, 0, 40]),
+    ];
+    let n = encode(
+        &Message::new(Type::NonConfirmable, Code::GET, MessageId::new(4))
+            .with_token(Token::from_checked(&[4]))
+            .with_options(&opts),
+        &mut wire,
+    )
+    .unwrap();
+    run_one(&wire[..n]);
+    let (buf, len) = last.get();
+    let resp = crate::message::decode(&buf[..len]).unwrap();
+    assert!(resp.is_empty_rst());
+    assert_eq!(resp.message_id(), MessageId::new(4));
+    assert_eq!(app.engine.rx_occupied(), 0);
+    assert_eq!(app.engine.tx_occupied(), 0);
+}

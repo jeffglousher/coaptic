@@ -411,3 +411,146 @@ fn discovery_filtered_subset_changes_etag_and_fits_tight_scratch() {
     assert!(empty.payload().is_empty());
     assert_ne!(empty.etag_bytes(), Some(s_etag.as_slice()));
 }
+
+fn dispatch_well_known_opts<'a, const N: usize>(
+    site: &Site<N>,
+    extra: &[crate::message::Opt<'_>],
+    scratch: &'a mut [u8],
+) -> Response<'a> {
+    use crate::message::{Message, MessageId, Opt, OptionsBuilder, Type, encode};
+    let mut opts = OptionsBuilder::<12>::new();
+    opts.push(Opt::uri_path(".well-known")).unwrap();
+    opts.push(Opt::uri_path("core")).unwrap();
+    for option in extra {
+        opts.push(*option).unwrap();
+    }
+    let message =
+        Message::new(Type::Confirmable, Code::GET, MessageId::new(1)).with_options(opts.as_slice());
+    let mut wire = [0u8; 256];
+    let len = encode(&message, &mut wire).unwrap();
+    let request = crate::app::request::DecodedTestRequest::new(
+        decode(&wire[..len]).unwrap(),
+        Endpoint::v4([192, 0, 2, 1], 5683),
+    )
+    .unwrap();
+    site.dispatch(request.view(), scratch)
+}
+
+#[test]
+fn discovery_enforces_accept_and_validates_etag() {
+    use crate::message::{Opt, OptionNumber};
+
+    let mut site = Site::<2>::new();
+    site.route("t", super::super::get(handler))
+        .route("s", super::super::get(handler))
+        .well_known_core();
+    site.set_discovery_metadata("t", Some(&SENSOR)).unwrap();
+
+    let mut scratch = [0u8; 256];
+    let full = dispatch(&site, &mut scratch);
+    assert_eq!(full.code(), Code::CONTENT);
+    let full_etag: [u8; 4] = full.etag_bytes().unwrap().try_into().unwrap();
+    let full_body = full.payload().to_vec();
+
+    // Accept: 40 (1-byte and padded 2-byte) succeeds.
+    for accept_bytes in [&[40u8][..], &[0, 40][..]] {
+        let resp = dispatch_well_known_opts(
+            &site,
+            &[Opt::new(OptionNumber::ACCEPT, accept_bytes)],
+            &mut scratch,
+        );
+        assert_eq!(resp.code(), Code::CONTENT);
+        assert_eq!(resp.format(), Some(ContentFormat::LINK_FORMAT));
+        assert_eq!(resp.payload(), full_body.as_slice());
+        assert_eq!(resp.etag_bytes(), Some(full_etag.as_slice()));
+    }
+
+    // Mismatched Accept refuses with 4.06 before touching scratch, even when catalog overflows.
+    for accept_bytes in [&[][..], &[0][..], &[0, 0][..], &[50][..]] {
+        let mut untouched = [0xAA; 4];
+        let resp = dispatch_well_known_opts(
+            &site,
+            &[Opt::new(OptionNumber::ACCEPT, accept_bytes)],
+            &mut untouched,
+        );
+        assert_eq!(resp.code(), Code::NOT_ACCEPTABLE);
+        assert!(resp.payload().is_empty());
+        assert_eq!(resp.format(), None);
+        assert_eq!(untouched, [0xAA; 4]);
+    }
+
+    // Malformed or repeated Accept refuses with 4.02 before touching scratch.
+    for extra in [
+        &[Opt::new(OptionNumber::ACCEPT, &[0, 0, 40])][..],
+        &[
+            Opt::new(OptionNumber::ACCEPT, &[40]),
+            Opt::new(OptionNumber::ACCEPT, &[40]),
+        ][..],
+    ] {
+        let mut untouched = [0xBB; 4];
+        let resp = dispatch_well_known_opts(&site, extra, &mut untouched);
+        assert_eq!(resp.code(), Code::BAD_OPTION);
+        assert_eq!(untouched, [0xBB; 4]);
+    }
+
+    // Matching ETag returns 2.03 Valid with echoed ETag and empty payload.
+    let valid = dispatch_well_known_opts(&site, &[Opt::etag(&full_etag)], &mut scratch);
+    assert_eq!(valid.code(), Code::VALID);
+    assert!(valid.payload().is_empty());
+    assert_eq!(valid.format(), None);
+    assert_eq!(valid.etag_bytes(), Some(full_etag.as_slice()));
+
+    // Multiple ETags match when any entry equals the current catalog ETag.
+    let multi_valid = dispatch_well_known_opts(
+        &site,
+        &[Opt::etag(b"old1"), Opt::etag(&full_etag)],
+        &mut scratch,
+    );
+    assert_eq!(multi_valid.code(), Code::VALID);
+    assert_eq!(multi_valid.etag_bytes(), Some(full_etag.as_slice()));
+
+    // Accept mismatch precedes ETag validation.
+    let mismatch_with_etag = dispatch_well_known_opts(
+        &site,
+        &[Opt::etag(&full_etag), Opt::new(OptionNumber::ACCEPT, &[0])],
+        &mut scratch,
+    );
+    assert_eq!(mismatch_with_etag.code(), Code::NOT_ACCEPTABLE);
+
+    // Filtered catalog has its own ETag; unfiltered ETag does not validate it.
+    let filtered_miss = dispatch_well_known_opts(
+        &site,
+        &[Opt::etag(&full_etag), Opt::uri_query("href=/s")],
+        &mut scratch,
+    );
+    assert_eq!(filtered_miss.code(), Code::CONTENT);
+    assert_eq!(filtered_miss.payload(), b"</s>");
+    let s_etag: [u8; 4] = filtered_miss.etag_bytes().unwrap().try_into().unwrap();
+    assert_ne!(s_etag, full_etag);
+
+    let filtered_hit = dispatch_well_known_opts(
+        &site,
+        &[Opt::etag(&s_etag), Opt::uri_query("href=/s")],
+        &mut scratch,
+    );
+    assert_eq!(filtered_hit.code(), Code::VALID);
+    assert!(filtered_hit.payload().is_empty());
+    assert_eq!(filtered_hit.etag_bytes(), Some(s_etag.as_slice()));
+
+    // Empty filtered catalog also validates cleanly.
+    let empty = dispatch_well_known_opts(&site, &[Opt::uri_query("rt=none")], &mut scratch);
+    let empty_etag: [u8; 4] = empty.etag_bytes().unwrap().try_into().unwrap();
+    let empty_hit = dispatch_well_known_opts(
+        &site,
+        &[Opt::etag(&empty_etag), Opt::uri_query("rt=none")],
+        &mut scratch,
+    );
+    assert_eq!(empty_hit.code(), Code::VALID);
+    assert_eq!(empty_hit.etag_bytes(), Some(empty_etag.as_slice()));
+
+    // Metadata change invalidates the prior ETag.
+    site.set_discovery_metadata("t", None).unwrap();
+    let after_change = dispatch_well_known_opts(&site, &[Opt::etag(&full_etag)], &mut scratch);
+    assert_eq!(after_change.code(), Code::CONTENT);
+    assert_ne!(after_change.etag_bytes(), Some(full_etag.as_slice()));
+}
