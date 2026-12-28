@@ -88,6 +88,10 @@ pub struct OscoreHeader<'a> {
 impl<'a> OscoreHeader<'a> {
     /// Parse the OSCORE option value. An empty value is flags = 0.
     pub fn parse(value: &'a [u8]) -> Result<Self, Error> {
+        // RFC 8613 §2 Table 1: OSCORE option length is 0..=255 bytes.
+        if value.len() > 255 {
+            return Err(Error::Header);
+        }
         if value.is_empty() {
             return Ok(Self {
                 piv: None,

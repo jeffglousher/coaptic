@@ -1853,3 +1853,193 @@ fn async_discovery_accept_etag_and_critical_non_reset() {
     assert_eq!(app.engine.rx_occupied(), 0);
     assert_eq!(app.engine.tx_occupied(), 0);
 }
+
+#[test]
+fn async_client_rejects_request_only_and_repeated_block_critical_options() {
+    struct Rec<'a> {
+        inner: Io<'a>,
+        last: &'a Cell<([u8; 256], usize)>,
+    }
+    impl DatagramTransport for Rec<'_> {
+        type Error = ();
+        fn fill_random(&mut self, bytes: &mut [u8]) -> bool {
+            self.inner.fill_random(bytes)
+        }
+    }
+    impl AsyncDatagramIo for Rec<'_> {
+        async fn recv(&mut self, buf: &mut [u8]) -> Result<(usize, Endpoint), ()> {
+            self.inner.recv(buf).await
+        }
+        async fn send(&mut self, dest: Endpoint, bytes: &[u8]) -> Result<usize, ()> {
+            let mut copy = [0u8; 256];
+            copy[..bytes.len()].copy_from_slice(bytes);
+            self.last.set((copy, bytes.len()));
+            self.inner.send(dest, bytes).await
+        }
+    }
+
+    let ready = Cell::new(true);
+    let accepted = Cell::new(0);
+    let last = Cell::new(([0u8; 256], 0usize));
+    let mut app = App::with_resources(crate::resources::SmallDevice::new())
+        .deterministic_for_tests()
+        .allow_unprotected()
+        .bind(Rec {
+            inner: Io {
+                ready: &ready,
+                accepted: &accepted,
+            },
+            last: &last,
+        })
+        .unwrap();
+    let mut clock = || Ok::<_, ()>(10);
+    let mut timer = Timer;
+
+    let call = {
+        let mut req = pin!(
+            app.get("value")
+                .to(PEER)
+                .send_async(10, &mut clock, &mut timer)
+        );
+        match req.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(Ok(call)) => call,
+            _ => panic!("expected immediate async send"),
+        }
+    };
+
+    // 1. CON response with request-only Uri-Path -> Empty Reset, Call remains active.
+    let (req_buf, req_len) = last.get();
+    let req_mid = crate::message::decode(&req_buf[..req_len])
+        .unwrap()
+        .message_id();
+    let bad_opts = [Opt::uri_path("value")];
+    let mut wire = [0u8; 128];
+    let n = encode(
+        &Message::new(Type::Confirmable, Code::CONTENT, MessageId::new(901))
+            .with_token(call.token())
+            .with_options(&bad_opts)
+            .with_payload(b"bad"),
+        &mut wire,
+    )
+    .unwrap();
+    let rx = app.engine.acquire_rx().unwrap();
+    app.engine.write_rx(rx, &wire[..n], PEER).unwrap();
+    {
+        let mut progress = pin!(app.progress_async(10, &mut clock, &mut timer, 100));
+        assert!(matches!(
+            progress
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Ok(()))
+        ));
+    }
+    let (sent, len) = last.get();
+    let rst = crate::message::decode(&sent[..len]).unwrap();
+    assert!(rst.is_empty_rst());
+    assert_eq!(rst.message_id(), MessageId::new(901));
+    assert!(app.take_response(call).is_none());
+
+    // 2. CON response with repeated Block2 -> Empty Reset, Call remains active.
+    let b0 = crate::message::BlockValue::from_size(0, false, 16)
+        .unwrap()
+        .encode();
+    let b1 = crate::message::BlockValue::from_size(1, false, 16)
+        .unwrap()
+        .encode();
+    let dup_b2 = [Opt::block2(&b0), Opt::block2(&b1)];
+    let n = encode(
+        &Message::new(Type::Confirmable, Code::CONTENT, MessageId::new(902))
+            .with_token(call.token())
+            .with_options(&dup_b2)
+            .with_payload(b"bad"),
+        &mut wire,
+    )
+    .unwrap();
+    let rx = app.engine.acquire_rx().unwrap();
+    app.engine.write_rx(rx, &wire[..n], PEER).unwrap();
+    {
+        let mut progress = pin!(app.progress_async(10, &mut clock, &mut timer, 100));
+        assert!(matches!(
+            progress
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Ok(()))
+        ));
+    }
+    let (sent, len) = last.get();
+    let rst = crate::message::decode(&sent[..len]).unwrap();
+    assert!(rst.is_empty_rst());
+    assert_eq!(rst.message_id(), MessageId::new(902));
+    assert!(app.take_response(call).is_none());
+
+    // 3. NON response with mixed Block1 + Q-Block2 -> dropped silently.
+    let before_sends = accepted.get();
+    let mixed = [Opt::block1(&b0), Opt::q_block2(&b0)];
+    let n = encode(
+        &Message::new(Type::NonConfirmable, Code::CONTENT, MessageId::new(903))
+            .with_token(call.token())
+            .with_options(&mixed)
+            .with_payload(b"bad"),
+        &mut wire,
+    )
+    .unwrap();
+    let rx = app.engine.acquire_rx().unwrap();
+    app.engine.write_rx(rx, &wire[..n], PEER).unwrap();
+    {
+        let mut progress = pin!(app.progress_async(10, &mut clock, &mut timer, 100));
+        assert!(matches!(
+            progress
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Ok(()))
+        ));
+    }
+    assert_eq!(accepted.get(), before_sends);
+    assert!(app.take_response(call).is_none());
+
+    // 4. Piggybacked ACK with request-only Uri-Path -> retires pending CON retry without delivery.
+    let n = encode(
+        &Message::new(Type::Acknowledgement, Code::CONTENT, req_mid)
+            .with_token(call.token())
+            .with_options(&bad_opts)
+            .with_payload(b"bad"),
+        &mut wire,
+    )
+    .unwrap();
+    let rx = app.engine.acquire_rx().unwrap();
+    app.engine.write_rx(rx, &wire[..n], PEER).unwrap();
+    {
+        let mut progress = pin!(app.progress_async(10, &mut clock, &mut timer, 100));
+        assert!(matches!(
+            progress
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Ok(()))
+        ));
+    }
+    assert_eq!(app.engine.tx_occupied(), 0, "matching ACK stops RTO");
+    assert!(app.take_response(call).is_none());
+
+    // 5. Valid NON response still completes the Call cleanly.
+    let n = encode(
+        &Message::new(Type::NonConfirmable, Code::CONTENT, MessageId::new(904))
+            .with_token(call.token())
+            .with_payload(b"ok"),
+        &mut wire,
+    )
+    .unwrap();
+    let rx = app.engine.acquire_rx().unwrap();
+    app.engine.write_rx(rx, &wire[..n], PEER).unwrap();
+    {
+        let mut progress = pin!(app.progress_async(10, &mut clock, &mut timer, 100));
+        assert!(matches!(
+            progress
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Ok(()))
+        ));
+    }
+    let resp = app.take_response(call).unwrap().unwrap();
+    assert_eq!(resp.code(), Code::CONTENT);
+    assert_eq!(resp.payload(), b"ok");
+}
