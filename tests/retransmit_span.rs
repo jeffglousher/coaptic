@@ -520,12 +520,21 @@ fn retransmit_metadata_layout_receipt() {
     let mut sample = || Ok::<_, ()>(clock.get());
     let mut timer = Timer(&clock);
     let progress = app.progress_async(START, &mut sample, &mut timer, LAST + 100);
+    let progress_bytes = core::mem::size_of_val(&progress);
     println!(
         "PendingRto={} PendingCon={} default_fixed_app={} engine={} progress_async_future={}",
         core::mem::size_of::<PendingRto>(),
         core::mem::size_of::<PendingCon>(),
         app_bytes,
         engine_bytes,
-        core::mem::size_of_val(&progress)
+        progress_bytes
+    );
+    #[cfg(feature = "oscore")]
+    const LIMIT: usize = 9_216;
+    #[cfg(not(feature = "oscore"))]
+    const LIMIT: usize = 8_704;
+    assert!(
+        progress_bytes <= LIMIT,
+        "progress_async future regressed to {progress_bytes} bytes (limit {LIMIT})"
     );
 }

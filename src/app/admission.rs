@@ -136,26 +136,23 @@ where
     send_control_packet(engine, io, now_ms, meta, response, oscore, dedup_closed)
 }
 
-// The caller has selected the wire MID. A timed missing-block report has
-// no incoming message to reply to and needs that exact MID for Reset.
-#[coaptic_io::dual_io(send_control_packet_async, bound(crate::app::async_server::ProtocolIo), calls(finish_send => finish_send_async))]
-pub(super) fn send_control_packet<S, T, const REQUESTS: usize>(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stage_control_packet<S, T, const REQUESTS: usize>(
     engine: &mut Engine<S>,
-    io: &mut T,
     now_ms: u64,
     meta: SendResponse<'_, S::Token>,
     response: &Response<'_, S::Token>,
     oscore: &mut oscore::Field<REQUESTS, S::Token>,
     dedup_closed: &mut Option<DedupClosed>,
-) -> Result<(), Error<T::Error>>
+) -> Result<Option<SlotId>, Error<T::Error>>
 where
     S: Storage + DatagramSlots + PendingCons + DedupSlots,
-    T: DatagramIo,
+    T: crate::storage::DatagramTransport,
 {
     let ty = match meta.ty {
         Type::Confirmable => Type::Acknowledgement,
         Type::NonConfirmable => Type::NonConfirmable,
-        _ => return Ok(()),
+        _ => return Ok(None),
     };
     let mid = meta.mid;
     let tx = control_tx(engine).ok_or(Error::Saturated)?;
@@ -199,11 +196,41 @@ where
             );
         }
     }
+    Ok(Some(tx))
+}
+
+// The caller has selected the wire MID. A timed missing-block report has
+// no incoming message to reply to and needs that exact MID for Reset.
+#[coaptic_io::dual_io(send_control_packet_async, bound(crate::app::async_server::ProtocolIo), calls(finish_send => finish_send_async))]
+pub(super) fn send_control_packet<S, T, const REQUESTS: usize>(
+    engine: &mut Engine<S>,
+    io: &mut T,
+    now_ms: u64,
+    meta: SendResponse<'_, S::Token>,
+    response: &Response<'_, S::Token>,
+    oscore: &mut oscore::Field<REQUESTS, S::Token>,
+    dedup_closed: &mut Option<DedupClosed>,
+) -> Result<(), Error<T::Error>>
+where
+    S: Storage + DatagramSlots + PendingCons + DedupSlots,
+    T: DatagramIo,
+{
+    let Some(tx) = stage_control_packet::<S, T, REQUESTS>(
+        engine,
+        now_ms,
+        meta,
+        response,
+        oscore,
+        dedup_closed,
+    )?
+    else {
+        return Ok(());
+    };
     finish_send(engine, io, tx, meta.dest, None)
 }
 
 #[allow(clippy::too_many_arguments)]
-#[coaptic_io::dual_io(send_refusal_async, bound(crate::app::async_server::ProtocolIo), calls(send_control_response => send_control_response_async, send_empty_ack => send_empty_ack_async))]
+#[coaptic_io::dual_io(send_refusal_async, bound(crate::app::async_server::ProtocolIo), calls(finish_send => finish_send_async, send_empty_ack => send_empty_ack_async))]
 pub(super) fn send_refusal<S, T, const REQUESTS: usize>(
     engine: &mut Engine<S>,
     io: &mut T,
@@ -226,16 +253,37 @@ where
     }
     // Count a pending attempt as unsent so dropping an async send is visible.
     Metrics::inc(&mut engine.metrics_mut().admission_refusal_unsent);
-    let outcome = send_control_response(
-        engine,
-        io,
-        ids,
-        now_ms,
-        meta,
-        &Response::new(Code::SERVICE_UNAVAILABLE).max_age(1),
-        oscore,
-        dedup_closed,
-    );
+    let mut meta = meta;
+    let staged = if meta.ty == Type::NonConfirmable {
+        match ids.next_for(engine, io, now_ms) {
+            Ok(mid) => {
+                meta.mid = mid;
+                stage_control_packet::<S, T, REQUESTS>(
+                    engine,
+                    now_ms,
+                    meta,
+                    &Response::new(Code::SERVICE_UNAVAILABLE).max_age(1),
+                    oscore,
+                    dedup_closed,
+                )
+            }
+            Err(error) => Err(error),
+        }
+    } else {
+        stage_control_packet::<S, T, REQUESTS>(
+            engine,
+            now_ms,
+            meta,
+            &Response::new(Code::SERVICE_UNAVAILABLE).max_age(1),
+            oscore,
+            dedup_closed,
+        )
+    };
+    let outcome = match staged {
+        Ok(Some(tx)) => finish_send(engine, io, tx, meta.dest, None),
+        Ok(None) => Ok(()),
+        Err(error) => Err(error),
+    };
     if outcome.is_ok() {
         let metrics = engine.metrics_mut();
         metrics.admission_refusal_unsent = metrics.admission_refusal_unsent.wrapping_sub(1);

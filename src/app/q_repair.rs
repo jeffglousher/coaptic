@@ -179,7 +179,7 @@ fn issue_set<S, T, const REQUESTS: usize>(
     meta: &SendResponse<'_, S::Token>,
     response: &Response<'_, S::Token>,
     id: SlotId,
-    mut transfer: BlockTransfer<S::Token>,
+    transfer: &mut BlockTransfer<S::Token>,
     mut set: Set,
     oscore: &mut oscore::Field<REQUESTS, S::Token>,
 ) -> Result<(), Error<T::Error>>
@@ -239,7 +239,7 @@ where
     transfer.arm_q2_repair(completion_time(io, now_ms), ids.jitter());
     engine
         .storage_mut()
-        .set_tx_body_transfer(id, transfer)
+        .set_tx_body_transfer(id, *transfer)
         .map_err(|_| Error::CommitAfterSend)
 }
 
@@ -255,7 +255,6 @@ pub(super) fn start<S, T, const REQUESTS: usize>(
     first_ty: Type,
     temporary: bool,
     id: SlotId,
-    mut transfer: BlockTransfer<S::Token>,
     oscore: &mut oscore::Field<REQUESTS, S::Token>,
     closed: &mut Option<DedupClosed>,
 ) -> Result<(), Error<T::Error>>
@@ -263,45 +262,52 @@ where
     S: Storage + DatagramSlots + BodySlots + PendingCons + DedupSlots,
     T: DatagramIo,
 {
-    let request = meta.q_request.expect("repeated Q2");
-    for value in request.values() {
-        transfer
-            .reissue_q_outgoing(value.num())
-            .map_err(Error::Block)?;
-    }
-    let first = if transfer.q2_repair().is_some() {
-        None
-    } else if transfer.notification_metadata().is_some() {
-        prepare(&mut transfer, &meta, request).or_else(|| {
-            move_key(engine, id, &mut transfer)?;
-            prepare(&mut transfer, &meta, request)
-        })
-    } else {
-        // A one-off selection has no persistent App key. Keep only the
-        // response options and repair binding until the last selected set.
-        let mut header = DeferredSelection {
-            bytes: [0; client::RESPONSE_OPTION_BYTES],
-            len: 0,
-        };
-        header
-            .retain_header(response, engine.storage_mut(), id)
-            .and_then(|len| {
-                let deadline = now_ms.saturating_add(u64::from(Transmission::EXCHANGE_LIFETIME_MS));
-                transfer.begin_q2_selection(len, temporary, deadline, request.exclusion)?;
-                transfer.retain_observe_selection(Some(header.stored()));
-                transfer.remember_notification(
-                    response.code(),
-                    response.format(),
-                    response.max_age_secs(),
-                );
-                #[cfg(feature = "oscore")]
-                {
-                    transfer.oscore_request = meta.oscore.map(|r| (meta.token, r));
-                }
+    let prepared = {
+        let mut transfer = engine
+            .tx_body_transfer(id)
+            .ok_or(Error::Block(BlockTransferError::NoTransfer))?;
+        let request = meta.q_request.expect("repeated Q2");
+        for value in request.values() {
+            transfer
+                .reissue_q_outgoing(value.num())
+                .map_err(Error::Block)?;
+        }
+        let first = if transfer.q2_repair().is_some() {
+            None
+        } else if transfer.notification_metadata().is_some() {
+            prepare(&mut transfer, &meta, request).or_else(|| {
+                move_key(engine, id, &mut transfer)?;
                 prepare(&mut transfer, &meta, request)
             })
+        } else {
+            // A one-off selection has no persistent App key. Keep only the
+            // response options and repair binding until the last selected set.
+            let mut header = DeferredSelection {
+                bytes: [0; client::RESPONSE_OPTION_BYTES],
+                len: 0,
+            };
+            header
+                .retain_header(response, engine.storage_mut(), id)
+                .and_then(|len| {
+                    let deadline =
+                        now_ms.saturating_add(u64::from(Transmission::EXCHANGE_LIFETIME_MS));
+                    transfer.begin_q2_selection(len, temporary, deadline, request.exclusion)?;
+                    transfer.retain_observe_selection(Some(header.stored()));
+                    transfer.remember_notification(
+                        response.code(),
+                        response.format(),
+                        response.max_age_secs(),
+                    );
+                    #[cfg(feature = "oscore")]
+                    {
+                        transfer.oscore_request = meta.oscore.map(|r| (meta.token, r));
+                    }
+                    prepare(&mut transfer, &meta, request)
+                })
+        };
+        first.map(|first| (first, transfer))
     };
-    let Some(first) = first else {
+    let Some((first, mut transfer)) = prepared else {
         return admission::send_refusal(
             engine,
             io,
@@ -326,7 +332,16 @@ where
     let mid = q_response_mid(engine, io, ids, now_ms, &meta, first_ty, closed)?;
     let meta = SendResponse { mid, ..meta };
     issue_set(
-        engine, io, ids, now_ms, &meta, response, id, transfer, first, oscore,
+        engine,
+        io,
+        ids,
+        now_ms,
+        &meta,
+        response,
+        id,
+        &mut transfer,
+        first,
+        oscore,
     )
 }
 
@@ -344,7 +359,6 @@ pub(super) fn resume_deferred<
     ids: &mut AppIds,
     now_ms: u64,
     id: SlotId,
-    mut transfer: BlockTransfer<S::Token>,
     deferred: &DeferredTable<DEFERRED, S::Token, Snap>,
     oscore: &mut oscore::Field<REQUESTS, S::Token>,
 ) -> Result<(), Error<T::Error>>
@@ -352,43 +366,51 @@ where
     S: Storage + DatagramSlots + BodySlots + PendingCons + DedupSlots,
     T: DatagramIo,
 {
-    let Some(row) = deferred.rows.iter().flatten().find(|row| {
-        row.can_serve_followup()
-            && now_ms < row.deadline_ms
-            && row.meta.dest == transfer.endpoint()
-            && row.meta.token == transfer.token()
-            && row.snapshot.as_ref().is_some_and(|snap| snap.0 == id)
+    let Some((row, plan, token, q, upload_reply, request)) = ({
+        let Some(mut transfer) = engine.tx_body_transfer(id) else {
+            return Ok(());
+        };
+        let Some(row) = deferred.rows.iter().flatten().find(|row| {
+            row.can_serve_followup()
+                && now_ms < row.deadline_ms
+                && row.meta.dest == transfer.endpoint()
+                && row.meta.token == transfer.token()
+                && row.snapshot.as_ref().is_some_and(|snap| snap.0 == id)
+        }) else {
+            return Ok(());
+        };
+        let mut plan = DeferredQPlan::default();
+        let (token, q, upload_reply, request) = if transfer.deferred_q2_repair() {
+            let (token, szx, upload_reply, used) = transfer
+                .take_deferred_q2(&mut plan.selected)
+                .ok_or(Error::Block(BlockTransferError::IdentityMismatch))?;
+            plan.used = used;
+            #[cfg(feature = "oscore")]
+            let request = transfer.oscore_request.take().map(|(_, request)| request);
+            #[cfg(not(feature = "oscore"))]
+            let request = oscore::no_request();
+            let q = BlockValue::new(plan.selected[0], false, szx).expect("validated repair");
+            (token, q, upload_reply, request)
+        } else {
+            let q = transfer.deferred_q2_window().expect("deferred stream");
+            let length = engine
+                .tx_body_payload(id)
+                .ok_or(Error::Block(BlockTransferError::NoTransfer))?
+                .len();
+            plan = plan_deferred_q(core::iter::once(q), length).map_err(Error::Block)?;
+            plan.stream = true;
+            (row.meta.token, q, true, row.meta.oscore)
+        };
+        // Claim the repair before I/O. A dropped send leaves the original
+        // stream retryable on the same interval, under the row's fixed expiry.
+        if transfer.deferred_q2_window().is_some() {
+            transfer.arm_deferred_q2(now_ms, ids.jitter());
+        }
+        engine.storage_mut().set_tx_body_transfer(id, transfer)?;
+        Some((row, plan, token, q, upload_reply, request))
     }) else {
         return Ok(());
     };
-    let mut plan = DeferredQPlan::default();
-    let (token, q, upload_reply, request) = if transfer.deferred_q2_repair() {
-        let (token, szx, upload_reply, used) = transfer
-            .take_deferred_q2(&mut plan.selected)
-            .ok_or(Error::Block(BlockTransferError::IdentityMismatch))?;
-        plan.used = used;
-        #[cfg(feature = "oscore")]
-        let request = transfer.oscore_request.take().map(|(_, request)| request);
-        #[cfg(not(feature = "oscore"))]
-        let request = oscore::no_request();
-        let q = BlockValue::new(plan.selected[0], false, szx).expect("validated repair");
-        (token, q, upload_reply, request)
-    } else {
-        let q = transfer.deferred_q2_window().expect("deferred stream");
-        let length = engine
-            .tx_body_payload(id)
-            .ok_or(Error::Block(BlockTransferError::NoTransfer))?
-            .len();
-        plan = plan_deferred_q(core::iter::once(q), length).map_err(Error::Block)?;
-        plan.stream = true;
-        (row.meta.token, q, true, row.meta.oscore)
-    };
-    // Claim the repair before I/O. A dropped send leaves the original
-    // stream retryable on the same interval, under the row's fixed expiry.
-    if transfer.deferred_q2_window().is_some() {
-        transfer.arm_deferred_q2(now_ms, ids.jitter());
-    }
-    engine.storage_mut().set_tx_body_transfer(id, transfer)?;
     let retained = &row.snapshot.as_ref().expect("matched snapshot").1;
     let meta = SendResponse {
         ty: Type::NonConfirmable,
@@ -421,13 +443,15 @@ pub(super) fn resume<S, T, const REQUESTS: usize>(
     ids: &mut AppIds,
     now_ms: u64,
     id: SlotId,
-    mut transfer: BlockTransfer<S::Token>,
     oscore: &mut oscore::Field<REQUESTS, S::Token>,
 ) -> Result<(), Error<T::Error>>
 where
     S: Storage + DatagramSlots + BodySlots + PendingCons + DedupSlots + ObserveSlots,
     T: DatagramIo,
 {
+    let Some(mut transfer) = engine.tx_body_transfer(id) else {
+        return Ok(());
+    };
     // Claim the timer before any send can suspend. A failed or dropped send
     // leaves the immutable snapshot available to a fresh repair request.
     let repair = transfer.q2_repair().is_some();
@@ -502,7 +526,7 @@ where
                 &meta,
                 &response,
                 id,
-                transfer,
+                &mut transfer,
                 set,
                 oscore,
             )?;

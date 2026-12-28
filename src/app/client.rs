@@ -4770,86 +4770,6 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-#[coaptic_io::dual_io(send_client_block1_async, bound(crate::app::async_server::ProtocolIo), calls(send_staged_client => send_staged_client_async))]
-fn send_client_block1<Mem, T, const REQUESTS: usize>(
-    engine: &mut Engine<Mem>,
-    io: &mut T,
-    ids: &mut AppIds,
-    oscore: &mut super::oscore::Field<REQUESTS, Mem::Token>,
-    now_ms: u64,
-    dest: Endpoint,
-    ty: Type,
-    code: Code,
-    token: Mem::Token,
-    uri: RequestUri<'_>,
-    accept: Option<ContentFormat>,
-    payload: &[u8],
-    request_tag: BodyTag,
-    content_format: Option<ContentFormat>,
-    echo: Option<&[u8]>,
-    no_response: Option<crate::message::NoResponse>,
-    if_match: Option<&[u8]>,
-    etag: Option<&[u8]>,
-    if_none_match: bool,
-    q_block1: bool,
-    tx: SlotId,
-    mid: MessageId,
-    controls: &[Opt<'_>],
-) -> Result<Call<Mem::Token>, Error<T::Error>>
-where
-    Mem: Storage + DatagramSlots + PendingCons + Exchanges + BodySlots,
-    T: DatagramIo,
-{
-    let staged = stage_client_block1(
-        engine,
-        io,
-        ids,
-        oscore,
-        now_ms,
-        dest,
-        ty,
-        code,
-        token,
-        uri,
-        accept,
-        payload,
-        request_tag,
-        content_format,
-        echo,
-        no_response,
-        if_match,
-        etag,
-        if_none_match,
-        q_block1,
-        tx,
-        mid,
-        controls,
-    )?;
-    let spec = ClientSend {
-        dest,
-        ty,
-        code,
-        token,
-        uri,
-        payload,
-        custom_options: &[],
-        content_format,
-        echo,
-        no_response,
-        accept,
-        request_tag,
-        etag,
-        if_match,
-        if_none_match,
-        q_block1,
-        q_block2: false,
-        block2: None,
-        observe: OutgoingObserve::Off,
-    };
-    send_staged_client(engine, io, ids, oscore, now_ms, staged, &spec)
-}
-
-#[allow(clippy::too_many_arguments)]
 fn stage_client_block1<Mem, T, const REQUESTS: usize>(
     engine: &mut Engine<Mem>,
     _io: &mut T,
@@ -5917,10 +5837,9 @@ where
     Mem: Storage + DatagramSlots + PendingCons + Exchanges + BodySlots,
     T: DatagramIo,
 {
-    let Some(transfer) = engine.rx_body_transfer(body) else {
-        return Ok(());
-    };
-    let Ok(block) = BlockValue::new(transfer.next_num(), false, transfer.szx()) else {
+    let Some(Ok(block)) = engine.with_rx_body_transfer(body, |transfer| {
+        BlockValue::new(transfer.next_num(), false, transfer.szx())
+    }) else {
         return Ok(());
     };
     let token = if lives.get(call).is_some_and(|row| row.observed().is_some()) {
@@ -5972,10 +5891,9 @@ where
     Mem: Storage + DatagramSlots + PendingCons + Exchanges + BodySlots,
     T: DatagramIo,
 {
-    let Some(transfer) = engine.rx_body_transfer(body) else {
-        return Ok(());
-    };
-    let Ok(block) = BlockValue::new(transfer.window_base(), true, transfer.szx()) else {
+    let Some(Ok(block)) = engine.with_rx_body_transfer(body, |transfer| {
+        BlockValue::new(transfer.window_base(), true, transfer.szx())
+    }) else {
         return Ok(());
     };
     send_followup(
@@ -6078,27 +5996,33 @@ where
     outcome.map(|()| true)
 }
 
+enum StagedFollowup {
+    Single {
+        tx: SlotId,
+        pending: Option<(u64, MessageId, u32)>,
+    },
+    Block1(StagedClient),
+}
+
 #[allow(clippy::too_many_arguments)]
-#[coaptic_io::dual_io(send_followup_async, bound(crate::app::async_server::ProtocolIo), calls(send_client_block1 => send_client_block1_async, super::finish_send => super::finish_send_async))]
-fn send_followup<Mem, T, const REQUESTS: usize>(
+fn stage_followup<Mem, T, const REQUESTS: usize>(
     engine: &mut Engine<Mem>,
     io: &mut T,
     live: Option<&LiveCall<Mem::Token>>,
     ids: &mut AppIds,
     oscore: &mut super::oscore::Field<REQUESTS, Mem::Token>,
     now_ms: u64,
+    ty: Type,
+    code: Code,
     token: Mem::Token,
     peer: Endpoint,
     block2: Option<BlockValue>,
     q_block2: &[BlockValue],
-    recovery_ty: Option<Type>,
-) -> Result<(), Error<T::Error>>
+) -> Result<StagedFollowup, Error<T::Error>>
 where
     Mem: Storage + DatagramSlots + PendingCons + Exchanges + BodySlots,
-    T: DatagramIo,
+    T: crate::storage::DatagramTransport,
 {
-    let ty = recovery_ty.unwrap_or_else(|| live.map(|live| live.ty).unwrap_or(Type::Confirmable));
-    let code = live.map(|live| live.code).unwrap_or(Code::GET);
     let mut opts = OptionsBuilder::<
         { CLIENT_OPTION_SLOTS + crate::storage::BlockTransfer::MAX_PAYLOADS as usize - 1 },
     >::new();
@@ -6223,7 +6147,7 @@ where
                 let _ = engine.release_tx(tx);
                 return Err(Error::Block(BlockTransferError::MissingIdentity));
             }
-            return send_client_block1(
+            let staged = stage_client_block1(
                 engine,
                 io,
                 ids,
@@ -6251,8 +6175,8 @@ where
                 tx,
                 mid,
                 opts.as_slice(),
-            )
-            .map(|_| ());
+            )?;
+            return Ok(StagedFollowup::Block1(staged));
         }
         Err(error) => {
             let _ = engine.release_tx(tx);
@@ -6276,8 +6200,68 @@ where
         }
     }
     let pending = (ty == Type::Confirmable).then_some((now_ms, mid, ids.jitter()));
-    super::finish_send(engine, io, tx, peer, pending)?;
-    Ok(())
+    Ok(StagedFollowup::Single { tx, pending })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[coaptic_io::dual_io(send_followup_async, bound(crate::app::async_server::ProtocolIo), calls(send_staged_client => send_staged_client_async, super::finish_send => super::finish_send_async))]
+fn send_followup<Mem, T, const REQUESTS: usize>(
+    engine: &mut Engine<Mem>,
+    io: &mut T,
+    live: Option<&LiveCall<Mem::Token>>,
+    ids: &mut AppIds,
+    oscore: &mut super::oscore::Field<REQUESTS, Mem::Token>,
+    now_ms: u64,
+    token: Mem::Token,
+    peer: Endpoint,
+    block2: Option<BlockValue>,
+    q_block2: &[BlockValue],
+    recovery_ty: Option<Type>,
+) -> Result<(), Error<T::Error>>
+where
+    Mem: Storage + DatagramSlots + PendingCons + Exchanges + BodySlots,
+    T: DatagramIo,
+{
+    let ty = recovery_ty.unwrap_or_else(|| live.map(|live| live.ty).unwrap_or(Type::Confirmable));
+    let code = live.map(|live| live.code).unwrap_or(Code::GET);
+    match stage_followup(
+        engine, io, live, ids, oscore, now_ms, ty, code, token, peer, block2, q_block2,
+    )? {
+        StagedFollowup::Single { tx, pending } => {
+            super::finish_send(engine, io, tx, peer, pending)?;
+            Ok(())
+        }
+        StagedFollowup::Block1(staged) => {
+            let live = live.expect("staged block1");
+            let retained_request = live.request.identity().expect("retained FETCH identity");
+            let spec = ClientSend {
+                dest: peer,
+                ty,
+                code,
+                token,
+                uri: live.request.uri(),
+                payload: retained_request.payload(),
+                custom_options: &[],
+                content_format: live.content_format,
+                echo: live.request.echo(),
+                no_response: live.no_response,
+                accept: live.accept,
+                request_tag: live.request_tag,
+                etag: if q_block2.is_empty() && code != Code::GET {
+                    live.etag.as_slice()
+                } else {
+                    None
+                },
+                if_match: live.if_match.as_slice(),
+                if_none_match: live.if_none_match,
+                q_block1: !q_block2.is_empty(),
+                q_block2: false,
+                block2: None,
+                observe: OutgoingObserve::Off,
+            };
+            send_staged_client(engine, io, ids, oscore, now_ms, staged, &spec).map(|_| ())
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
