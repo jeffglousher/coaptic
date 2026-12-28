@@ -842,7 +842,7 @@ pub(super) async fn send_notification_async<S, T, const REQUESTS: usize>(
     ids: &mut AppIds,
     oscore: &mut oscore::Field<REQUESTS, S::Token>,
     now_ms: u64,
-    interest: ObserveInterest<S::Token>,
+    interest: &ObserveInterest<S::Token>,
     response: &Response<'_, S::Token>,
     seq: u32,
 ) -> Result<bool, Error<T::Error>>
