@@ -386,3 +386,117 @@ fn native_protected_app_blockwise_observe_and_checkpoint_over_real_udp() {
         assert!(checkpoints.get() >= 3);
     });
 }
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn direct_udp_completes_protected_and_unprotected_blockwise_app_exchanges() {
+    use coaptic::oscore::{DeriveParams, SecurityContext};
+    let context = |sender, recipient| {
+        SecurityContext::derive(DeriveParams {
+            master_secret: &[7; 16],
+            master_salt: &[],
+            sender_id: sender,
+            recipient_id: recipient,
+            id_context: &[],
+        })
+        .unwrap()
+    };
+    for secured in [false, true] {
+        async_io::block_on(async {
+            let clock = Clock::default();
+            let transport = Udp::direct(UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+            let endpoint = transport.local_endpoint().unwrap();
+            let server = App::with_resources(SmallDevice::new().block_wise::<true>())
+                .deterministic_for_tests()
+                .route("body", get(content).post(upload));
+            let mut server = if secured {
+                server.oscore(context(&[2], &[1]))
+            } else {
+                server.allow_unprotected()
+            }
+            .bind(transport)
+            .unwrap();
+            let client = App::with_resources(SmallDevice::new().block_wise::<true>())
+                .deterministic_for_tests();
+            let mut client = if secured {
+                client.oscore(context(&[1], &[2]))
+            } else {
+                client.allow_unprotected()
+            }
+            .bind(Udp::direct(UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap())
+            .unwrap();
+            let mut server_timer = clock;
+            let mut client_timer = clock;
+            // Oversized ingress must fail with InvalidData and release the RX slot
+            // without exposing a truncated prefix before normal App traffic proceeds.
+            let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
+            probe
+                .send_to(&[0x41; RX_BYTES + 16], std::net::SocketAddr::from(endpoint))
+                .unwrap();
+            let oversized = server
+                .wait_async(clock.now_ms().unwrap(), &mut server_timer, pending())
+                .await;
+            assert!(
+                matches!(
+                    &oversized,
+                    Err(coaptic::Error::Io(coaptic::storage::DatagramIoError::Io(error)))
+                        if error.kind() == std::io::ErrorKind::InvalidData
+                ),
+                "{oversized:?}"
+            );
+            assert_eq!(server.metrics().rx_error, 1);
+            assert_eq!(server.metrics().rx_accepted, 0);
+            assert_eq!(server.engine_mut().rx_occupied(), 0);
+            serve_until(
+                async {
+                    loop {
+                        wait!(server, clock, &mut server_timer);
+                        progress!(server, clock, &mut server_timer);
+                    }
+                },
+                async {
+                    let call = client
+                        .get("body")
+                        .to(endpoint)
+                        .send_async(
+                            clock.now_ms().unwrap(),
+                            || clock.now_ms(),
+                            &mut client_timer,
+                        )
+                        .await
+                        .unwrap();
+                    loop {
+                        wait!(client, clock, &mut client_timer);
+                        progress!(client, clock, &mut client_timer);
+                        if let Some(response) = client.take_response(call) {
+                            let response = response.unwrap();
+                            assert_eq!(response.code(), Code::CONTENT);
+                            assert_eq!(response.body().unwrap(), BODY);
+                            break;
+                        }
+                    }
+                    let call = client
+                        .post("body")
+                        .to(endpoint)
+                        .payload(&BODY)
+                        .send_async(
+                            clock.now_ms().unwrap(),
+                            || clock.now_ms(),
+                            &mut client_timer,
+                        )
+                        .await
+                        .unwrap();
+                    loop {
+                        wait!(client, clock, &mut client_timer);
+                        progress!(client, clock, &mut client_timer);
+                        if let Some(response) = client.take_response(call) {
+                            assert_eq!(response.unwrap().code(), Code::CHANGED);
+                            break;
+                        }
+                    }
+                },
+            )
+            .await;
+        });
+    }
+}

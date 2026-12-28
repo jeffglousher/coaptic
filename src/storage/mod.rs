@@ -66,6 +66,8 @@ pub use capacities::Capacities;
 pub use endpoint::Endpoint;
 pub use engine::Engine;
 pub use exchange::{ExchangeEntry, ExchangeKey, ExchangeTable, Exchanges};
+#[cfg(all(feature = "std", windows))]
+pub use io::DirectUdp;
 #[cfg(feature = "std")]
 pub use io::UdpSocketIo;
 pub use io::{DatagramIo, DatagramIoError, DatagramTransport};

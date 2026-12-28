@@ -35,12 +35,19 @@ assert_eq!(transport.socket().ttl()?, 32);
 ```
 
 The 1153-byte scratch here matches SmallDevice's 1152-byte RX datagrams; choose
-the matching capacity for another profile. The constructor consumes the socket
-even on error. Do not receive through a cloned handle or change its blocking
-mode while this adapter is active. `socket()` permits option inspection and
-configuration without rebinding. A standalone adapter's `into_parts()`
-deregisters readiness and returns its socket and scratch; the socket remains
-nonblocking. A deregistration failure returns an error and drops both owners.
+the matching capacity for another profile. On Linux and Windows,
+`Udp::direct(socket)` receives directly into the App's RX slot with no separate
+receive buffer (using `MSG_TRUNC` on Linux and `WSAEMSGSIZE` on Windows). An
+oversized datagram is consumed and returns `InvalidData`; its prefix can occupy
+the supplied buffer, so direct callers must discard that buffer on error (which
+`Engine` and `App` already do). `Udp::new` provides portable guarded receives
+and leaves the destination untouched on an oversized datagram. Both constructors
+consume the socket even on error. Do not receive through a cloned handle or change
+its blocking mode while this adapter is active. `socket()` permits option
+inspection and configuration without rebinding. A standalone adapter's
+`into_parts()` deregisters readiness and returns its socket and scratch; the
+socket remains nonblocking. A deregistration failure returns an error and drops
+both owners.
 
 This host adapter works on Windows, Linux and macOS. `async_io::block_on` in the
 example is the executor, and `async-io` supplies OS readiness and timers. It does

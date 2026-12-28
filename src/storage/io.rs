@@ -243,15 +243,21 @@ impl DatagramIo for std::net::UdpSocket {
     }
 }
 
-/// Standard UDP transport with reusable caller-supplied receive scratch.
+/// Standard UDP transport and its receive strategy.
 ///
-/// Scratch must contain at least one byte more than each destination buffer.
-/// It can be an array, a borrowed slice or storage allocated once by the caller.
-/// This adapter neither grows nor allocates scratch during receive. Custom
-/// `AsMut` implementations and the OS network stack control their own memory.
-/// Oversized datagrams are consumed with [`std::io::ErrorKind::InvalidData`]
-/// before any prefix reaches the destination.
-/// Accepted packets are still copied into the destination; this is not zero-copy.
+/// With caller-supplied scratch ([`UdpSocketIo::new`]), scratch must contain
+/// at least one byte more than each destination buffer. It can be an array, a
+/// borrowed slice or storage allocated once by the caller. This adapter neither
+/// grows nor allocates scratch during receive. Custom `AsMut` implementations
+/// and the OS network stack control their own memory. Oversized datagrams are
+/// consumed with [`std::io::ErrorKind::InvalidData`] before any prefix reaches
+/// the destination; accepted packets are copied once into the destination.
+///
+/// On Windows, `UdpSocketIo::direct` receives directly into the destination
+/// buffer using Winsock truncation detection (`WSAEMSGSIZE`) with no scratch
+/// buffer; on `InvalidData`, the destination may contain a prefix that the
+/// caller must discard.
+///
 /// Socket blocking, timeout and nonblocking settings are retained.
 /// Configure and bind the socket before passing it in; this adapter never binds
 /// another socket or changes its address. For [`crate::App::poll`], set
@@ -274,20 +280,10 @@ pub struct UdpSocketIo<S> {
 }
 
 #[cfg(feature = "std")]
-impl<S: AsMut<[u8]>> UdpSocketIo<S> {
-    /// Take ownership of an existing socket and scratch without rebinding.
-    ///
-    /// Empty scratch is refused. On error both arguments are dropped, including
-    /// the socket. Socket options are preserved; in particular this constructor
-    /// does not enable nonblocking mode. Use [`Self::socket`] for inspection and
-    /// [`Self::into_parts`] to recover ownership after the adapter is no longer
-    /// needed. Do not concurrently receive through a cloned socket handle: that
-    /// would consume datagrams intended for this App.
-    pub fn new(socket: std::net::UdpSocket, mut scratch: S) -> std::io::Result<Self> {
-        if scratch.as_mut().is_empty() {
-            return Err(std::io::ErrorKind::InvalidInput.into());
-        }
-        Ok(Self { socket, scratch })
+impl<S> UdpSocketIo<S> {
+    /// Bound local endpoint, including a port selected by the OS.
+    pub fn local_endpoint(&self) -> std::io::Result<Endpoint> {
+        self.socket.local_addr().map(Endpoint::from)
     }
 
     /// Access the socket for endpoint inspection or configuration.
@@ -304,7 +300,25 @@ impl<S: AsMut<[u8]>> UdpSocketIo<S> {
 }
 
 #[cfg(feature = "std")]
-impl<S: AsMut<[u8]>> crate::storage::DatagramTransport for UdpSocketIo<S> {
+impl<S: AsMut<[u8]>> UdpSocketIo<S> {
+    /// Take ownership of an existing socket and scratch without rebinding.
+    ///
+    /// Empty scratch is refused. On error both arguments are dropped, including
+    /// the socket. Socket options are preserved; in particular this constructor
+    /// does not enable nonblocking mode. Use [`Self::socket`] for inspection and
+    /// [`Self::into_parts`] to recover ownership after the adapter is no longer
+    /// needed. Do not concurrently receive through a cloned socket handle: that
+    /// would consume datagrams intended for this App.
+    pub fn new(socket: std::net::UdpSocket, mut scratch: S) -> std::io::Result<Self> {
+        if scratch.as_mut().is_empty() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        Ok(Self { socket, scratch })
+    }
+}
+
+#[cfg(feature = "std")]
+impl<S> crate::storage::DatagramTransport for UdpSocketIo<S> {
     type Error = std::io::Error;
 }
 
@@ -317,6 +331,56 @@ impl<S: AsMut<[u8]>> DatagramIo for UdpSocketIo<S> {
     fn send(&mut self, dest: Endpoint, bytes: &[u8]) -> std::io::Result<usize> {
         self.socket.send_to(bytes, std::net::SocketAddr::from(dest))
     }
+}
+
+/// Receive directly into the caller's datagram slot using kernel truncation detection.
+#[cfg(all(feature = "std", windows))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DirectUdp;
+
+#[cfg(all(feature = "std", windows))]
+impl UdpSocketIo<DirectUdp> {
+    /// Take ownership of an existing socket without receive scratch.
+    ///
+    /// Socket options, address, blocking and timeout settings are preserved;
+    /// for [`crate::App::poll`], set nonblocking mode before polling.
+    /// Oversized datagrams are consumed by Winsock (`WSAEMSGSIZE`) and return
+    /// [`std::io::ErrorKind::InvalidData`]. On that error the destination may
+    /// contain a prefix and the caller must discard it (`Engine::recv_from`
+    /// releases the reserved RX slot). Accepted bytes are received directly
+    /// into the caller's buffer without an extra scratch copy.
+    #[must_use]
+    pub const fn direct(socket: std::net::UdpSocket) -> Self {
+        Self {
+            socket,
+            scratch: DirectUdp,
+        }
+    }
+}
+
+#[cfg(all(feature = "std", windows))]
+impl DatagramIo for UdpSocketIo<DirectUdp> {
+    fn recv(&mut self, buf: &mut [u8]) -> std::io::Result<Option<(usize, Endpoint)>> {
+        match self.socket.recv_from(buf) {
+            Ok((n, from)) => Ok(Some((n, Endpoint::from(from)))),
+            Err(e) if is_idle_io(&e) => Ok(None),
+            Err(e) => Err(datagram_error(e)),
+        }
+    }
+
+    fn send(&mut self, dest: Endpoint, bytes: &[u8]) -> std::io::Result<usize> {
+        self.socket.send_to(bytes, std::net::SocketAddr::from(dest))
+    }
+}
+
+#[cfg(all(feature = "std", windows))]
+fn datagram_error(e: std::io::Error) -> std::io::Error {
+    // Winsock consumes UDP datagrams larger than the receive buffer.
+    const WSAEMSGSIZE: i32 = 10040;
+    if e.raw_os_error() == Some(WSAEMSGSIZE) {
+        return std::io::ErrorKind::InvalidData.into();
+    }
+    e
 }
 
 #[cfg(feature = "std")]
@@ -342,13 +406,12 @@ fn recv_udp(
         Err(e) => {
             #[cfg(windows)]
             {
-                // Winsock consumes UDP datagrams larger than the scratch buffer.
-                const WSAEMSGSIZE: i32 = 10040;
-                if e.raw_os_error() == Some(WSAEMSGSIZE) {
-                    return Err(std::io::ErrorKind::InvalidData.into());
-                }
+                Err(datagram_error(e))
             }
-            Err(e)
+            #[cfg(not(windows))]
+            {
+                Err(e)
+            }
         }
     }
 }
@@ -782,5 +845,125 @@ mod udp_tests {
         assert_eq!(engine.access_rx(rx).unwrap().as_bytes(), packet);
         engine.release_rx(rx).unwrap();
         assert_eq!(engine.rx_occupied(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct_udp_exact_capacity_truncation_and_recovery_ipv4_ipv6() {
+        assert_eq!(core::mem::size_of::<DirectUdp>(), 0);
+        for address in ["127.0.0.1:0", "[::1]:0"] {
+            let sender = UdpSocket::bind(address).unwrap();
+            let socket = UdpSocket::bind(address).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let dest = socket.local_addr().unwrap();
+            let mut receiver = UdpSocketIo::direct(socket);
+            assert_eq!(receiver.local_endpoint().unwrap(), Endpoint::from(dest));
+            for capacity in [0, 64, 1472, 2048] {
+                let mut output = std::vec![0xA5; capacity];
+                for extra in [0, 1, 100] {
+                    let payload = std::vec![0x39; capacity + extra];
+                    sender.send_to(&payload, dest).unwrap();
+                    let got = receiver.recv(&mut output);
+                    if extra == 0 {
+                        assert_eq!(
+                            got.unwrap(),
+                            Some((capacity, sender.local_addr().unwrap().into()))
+                        );
+                        assert_eq!(output, payload);
+                    } else {
+                        assert_eq!(
+                            got.unwrap_err().kind(),
+                            std::io::ErrorKind::InvalidData,
+                            "{address} capacity={capacity} extra={extra}"
+                        );
+                    }
+                    sender.send_to(b"", dest).unwrap();
+                    assert_eq!(receiver.recv(&mut output).unwrap().unwrap().0, 0);
+                }
+            }
+            receiver.socket().set_nonblocking(true).unwrap();
+            assert_eq!(receiver.recv(&mut [0; 2048]).unwrap(), None);
+            let peer_ep = Endpoint::from(sender.local_addr().unwrap());
+            assert_eq!(receiver.send(peer_ep, b"reply").unwrap(), 5);
+            let mut reply = [0; 8];
+            let (n, from) = sender.recv_from(&mut reply).unwrap();
+            assert_eq!(&reply[..n], b"reply");
+            assert_eq!(from, dest);
+            let (socket, DirectUdp) = receiver.into_parts();
+            assert_eq!(socket.local_addr().unwrap(), dest);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct_udp_delivers_a_complete_app_block2_body_after_oversized_receive() {
+        use crate::message::{BlockValue, Message, MessageId, Opt, Token, Type, decode};
+        use crate::{App, Code, Response, get};
+        static BODY: [u8; 2000] = [0x5A; 2000];
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let destination = socket.local_addr().unwrap();
+        let mut app = App::builder()
+            .routes::<1>()
+            .block_wise::<true>()
+            .randomness(|bytes| {
+                bytes.fill(0x39);
+                true
+            })
+            .route("large", get(|_| Response::content(&BODY).etag(b"body")))
+            .allow_unprotected()
+            .bind(UdpSocketIo::direct(socket))
+            .unwrap();
+        peer.send_to(&[0x41; 1480], destination).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let error = loop {
+            if let Err(error) = app.poll(0) {
+                break error;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        };
+        assert!(matches!(
+            error,
+            crate::app::Error::Io(DatagramIoError::Io(error))
+                if error.kind() == std::io::ErrorKind::InvalidData
+        ));
+        assert_eq!(app.metrics().rx_error, 1);
+        assert_eq!(app.metrics().rx_accepted, 0);
+        assert_eq!(app.engine_mut().rx_occupied(), 0);
+
+        let token = Token::new(b"body").unwrap();
+        let mut complete = std::vec::Vec::new();
+        for number in 0..2 {
+            let selected = BlockValue::new(number, false, 6).unwrap().encode();
+            let options = [Opt::uri_path("large"), Opt::block2(&selected)];
+            let mid = MessageId::new(number as u16 + 1);
+            let request = Message::con(Code::GET, mid, token).with_options(&options);
+            let mut bytes = [0; 1472];
+            let n = request.encode(&mut bytes).unwrap();
+            peer.send_to(&bytes[..n], destination).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while app.metrics().rx_accepted <= number {
+                assert!(std::time::Instant::now() < deadline);
+                app.poll(u64::from(number)).unwrap();
+            }
+            let (n, from) = peer.recv_from(&mut bytes).unwrap();
+            assert_eq!(from, destination);
+            let response = decode(&bytes[..n]).unwrap();
+            assert_eq!(response.ty(), Type::Acknowledgement);
+            assert_eq!(response.code(), Code::CONTENT);
+            assert_eq!(response.message_id(), mid);
+            assert_eq!(response.token(), token);
+            assert_eq!(response.etag().next(), Some(&b"body"[..]));
+            let block = response.block2().unwrap().unwrap();
+            assert_eq!(block.num(), number);
+            assert_eq!(block.more(), number == 0);
+            complete.extend_from_slice(response.payload());
+        }
+        assert_eq!(complete, BODY);
     }
 }

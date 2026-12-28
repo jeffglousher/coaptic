@@ -38,35 +38,20 @@ impl coaptic::platform::AsyncTimer for Clock {
     }
 }
 
-/// Readiness-driven UDP with reusable caller-owned truncation-detection scratch.
+/// Readiness-driven UDP and its receive strategy.
 ///
-/// Scratch needs one byte more than the largest Engine RX slot. Received bytes
-/// are copied once into that slot; there is no packet queue or growing buffer.
-/// Oversized datagrams are consumed with [`io::ErrorKind::InvalidData`] before
-/// copying any prefix.
+/// With caller-supplied scratch ([`Udp::new`]), scratch needs one byte more
+/// than the largest Engine RX slot. Received bytes are copied once into that
+/// slot; there is no packet queue or growing buffer. Oversized datagrams are
+/// consumed with [`io::ErrorKind::InvalidData`] before copying any prefix.
+/// On Windows and Linux, `Udp::direct` receives directly into the Engine RX
+/// slot using kernel truncation detection without separate scratch.
 pub struct Udp<S> {
     socket: Async<UdpSocket>,
     scratch: S,
 }
 
-impl<S: AsMut<[u8]>> Udp<S> {
-    /// Take ownership of an existing socket and register it with the host reactor.
-    ///
-    /// This sets nonblocking mode but never rebinds the socket; its local address
-    /// and other socket options are retained. Empty scratch is refused. On error
-    /// both arguments are dropped, including the socket. A clone of the socket
-    /// shares its OS state: do not change it back to blocking mode or receive
-    /// through that clone while this adapter is active.
-    pub fn new(socket: UdpSocket, mut scratch: S) -> io::Result<Self> {
-        if scratch.as_mut().is_empty() {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        Ok(Self {
-            socket: Async::new(socket)?,
-            scratch,
-        })
-    }
-
+impl<S> Udp<S> {
     /// Bound local endpoint, including a port selected by the OS.
     pub fn local_endpoint(&self) -> io::Result<Endpoint> {
         self.socket.get_ref().local_addr().map(Endpoint::from)
@@ -91,7 +76,26 @@ impl<S: AsMut<[u8]>> Udp<S> {
     }
 }
 
-impl<S: AsMut<[u8]>> coaptic::storage::DatagramTransport for Udp<S> {
+impl<S: AsMut<[u8]>> Udp<S> {
+    /// Take ownership of an existing socket and register it with the host reactor.
+    ///
+    /// This sets nonblocking mode but never rebinds the socket; its local address
+    /// and other socket options are retained. Empty scratch is refused. On error
+    /// both arguments are dropped, including the socket. A clone of the socket
+    /// shares its OS state: do not change it back to blocking mode or receive
+    /// through that clone while this adapter is active.
+    pub fn new(socket: UdpSocket, mut scratch: S) -> io::Result<Self> {
+        if scratch.as_mut().is_empty() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(Self {
+            socket: Async::new(socket)?,
+            scratch,
+        })
+    }
+}
+
+impl<S> coaptic::storage::DatagramTransport for Udp<S> {
     type Error = io::Error;
 }
 
@@ -111,20 +115,83 @@ impl<S: AsMut<[u8]>> AsyncDatagramIo for Udp<S> {
             .read_with(|socket| socket.recv_from(scratch))
             .await;
         #[cfg(windows)]
-        let received = received.map_err(|error| {
-            const WSAEMSGSIZE: i32 = 10040;
-            // Winsock consumes datagrams larger than the guard buffer.
-            if error.raw_os_error() == Some(WSAEMSGSIZE) {
-                return io::ErrorKind::InvalidData.into();
-            }
-            error
-        });
+        let received = received.map_err(datagram_error);
         let (len, peer) = received?;
         if len > buf.len() {
             return Err(io::ErrorKind::InvalidData.into());
         }
         buf[..len].copy_from_slice(&scratch[..len]);
         Ok((len, Endpoint::from(peer)))
+    }
+
+    async fn send(&mut self, dest: Endpoint, bytes: &[u8]) -> io::Result<usize> {
+        self.socket
+            .write_with(|socket| socket.send_to(bytes, std::net::SocketAddr::from(dest)))
+            .await
+    }
+}
+
+#[cfg(windows)]
+fn datagram_error(error: io::Error) -> io::Error {
+    const WSAEMSGSIZE: i32 = 10040;
+    // Winsock consumes datagrams larger than the receive buffer.
+    if error.raw_os_error() == Some(WSAEMSGSIZE) {
+        return io::ErrorKind::InvalidData.into();
+    }
+    error
+}
+
+/// Receive directly into the caller's datagram slot using kernel truncation detection.
+#[cfg(any(windows, target_os = "linux"))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Direct;
+
+#[cfg(any(windows, target_os = "linux"))]
+impl Udp<Direct> {
+    /// Take ownership of an existing socket and register it without receive scratch.
+    ///
+    /// This sets nonblocking mode without rebinding the socket, retaining its
+    /// local address and socket options. Oversized datagrams are consumed and
+    /// return [`io::ErrorKind::InvalidData`]. On that error the destination may
+    /// contain a prefix and the caller must discard it. A cancelled pending
+    /// receive consumes nothing. On error the socket is dropped.
+    pub fn direct(socket: UdpSocket) -> io::Result<Self> {
+        Ok(Self {
+            socket: Async::new(socket)?,
+            scratch: Direct,
+        })
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+impl AsyncDatagramIo for Udp<Direct> {
+    async fn recv(&mut self, buf: &mut [u8]) -> io::Result<(usize, Endpoint)> {
+        #[cfg(windows)]
+        {
+            let (len, peer) = self
+                .socket
+                .read_with(|socket| socket.recv_from(buf))
+                .await
+                .map_err(datagram_error)?;
+            Ok((len, Endpoint::from(peer)))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::net::{RecvFlags, recvfrom};
+            let capacity = buf.len();
+            self.socket
+                .read_with(|socket| {
+                    let (_, len, address) =
+                        recvfrom(socket, &mut *buf, RecvFlags::TRUNC | RecvFlags::DONTWAIT)?;
+                    if len > capacity {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    let address = address.ok_or(io::ErrorKind::InvalidData)?;
+                    let peer = std::net::SocketAddr::try_from(address).map_err(io::Error::from)?;
+                    Ok((len, Endpoint::from(peer)))
+                })
+                .await
+        }
     }
 
     async fn send(&mut self, dest: Endpoint, bytes: &[u8]) -> io::Result<usize> {
@@ -300,6 +367,119 @@ mod tests {
             assert_eq!(engine.access_rx(rx).unwrap().as_bytes(), &[42; RX_BYTES]);
             engine.release_rx(rx).unwrap();
             assert_eq!(engine.rx_occupied(), 0);
+        }));
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn direct_receive_discards_truncation_and_recovers_after_cancellation() {
+        assert_eq!(core::mem::size_of::<Direct>(), 0);
+        async_io::block_on(deadline(async {
+            for host in ["127.0.0.1:0", "[::1]:0"] {
+                let raw = UdpSocket::bind(host).unwrap();
+                let address = raw.local_addr().unwrap();
+                let mut receiver = Udp::direct(raw).unwrap();
+                assert_eq!(receiver.local_endpoint().unwrap(), Endpoint::from(address));
+                let sender = UdpSocket::bind(host).unwrap();
+                let peer = Endpoint::from(sender.local_addr().unwrap());
+                let mut bytes = [0; 4];
+                {
+                    let mut receive = pin!(receiver.recv(&mut bytes));
+                    core::future::poll_fn(|cx| {
+                        assert!(receive.as_mut().poll(cx).is_pending());
+                        Poll::Ready(())
+                    })
+                    .await;
+                    // Queue a datagram while the receive future is pending, then
+                    // cancel before polling again. Dropping must not consume it.
+                    sender.send_to(b"kept", address).unwrap();
+                }
+                assert_eq!(receiver.recv(&mut bytes).await.unwrap(), (4, peer));
+                assert_eq!(&bytes, b"kept");
+                for payload in [&[0x40, 1, 0, 1, 0xff][..], b"full", b"x", b""] {
+                    sender.send_to(payload, address).unwrap();
+                }
+                assert_eq!(
+                    receiver.recv(&mut bytes).await.unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+                assert_eq!(receiver.recv(&mut bytes).await.unwrap(), (4, peer));
+                assert_eq!(&bytes, b"full");
+                assert_eq!(
+                    receiver.recv(&mut []).await.unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+                assert_eq!(receiver.recv(&mut []).await.unwrap(), (0, peer));
+                receiver.send(peer, b"reply").await.unwrap();
+                sender
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut received = [0; 5];
+                assert_eq!(sender.recv_from(&mut received).unwrap(), (5, address));
+                assert_eq!(&received, b"reply");
+                let (recovered, Direct) = receiver.into_parts().unwrap();
+                assert_eq!(recovered.local_addr().unwrap(), address);
+            }
+        }));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_connected_receive_reports_socket_error_and_recovers() {
+        async_io::block_on(deadline(async {
+            let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let address = peer.local_addr().unwrap();
+            let mut receiver = Udp::direct(UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+            receiver.socket().connect(address).unwrap();
+            let local = receiver.socket().local_addr().unwrap();
+            drop(peer);
+
+            let mut bytes = [0; 8];
+            receiver.socket().send(b"first").unwrap();
+            assert_eq!(
+                receiver.recv(&mut bytes).await.unwrap_err().kind(),
+                io::ErrorKind::ConnectionRefused
+            );
+            let peer = UdpSocket::bind(address).unwrap();
+            peer.send_to(b"next", local).unwrap();
+            assert_eq!(
+                receiver.recv(&mut bytes).await.unwrap(),
+                (4, address.into())
+            );
+            assert_eq!(&bytes[..4], b"next");
+        }));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_receive_preserves_both_a_queued_packet_and_a_pending_error() {
+        async_io::block_on(deadline(async {
+            let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let address = peer.local_addr().unwrap();
+            let mut receiver = Udp::direct(UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+            receiver.socket().connect(address).unwrap();
+            let local = receiver.socket().local_addr().unwrap();
+            drop(peer);
+
+            receiver.socket().send(b"first").unwrap();
+            receiver.socket.readable().await.unwrap();
+            let peer = UdpSocket::bind(address).unwrap();
+            peer.send_to(b"queued", local).unwrap();
+            receiver.socket.readable().await.unwrap();
+
+            let mut bytes = [0; 8];
+            let mut packets = 0;
+            for _ in 0..2 {
+                match receiver.recv(&mut bytes).await {
+                    Ok((len, source)) => {
+                        assert_eq!(source, Endpoint::from(address));
+                        assert_eq!(&bytes[..len], b"queued");
+                        packets += 1;
+                    }
+                    Err(error) => assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused),
+                }
+            }
+            assert_eq!(packets, 1);
         }));
     }
 }

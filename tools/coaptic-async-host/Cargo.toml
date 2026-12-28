@@ -12,5 +12,8 @@ license = "MIT OR Apache-2.0"
 coaptic = { path = "../..", default-features = false, features = ["std", "oscore"] }
 async-io = "2.6"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.5", features = ["net"] }
+
 [dev-dependencies]
 getrandom = "=0.4.4"
