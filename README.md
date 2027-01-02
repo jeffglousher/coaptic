@@ -60,7 +60,7 @@ Start with `SmallDevice` (or `Device`, `Gateway`, `Service`) and size capacities
 
 | Mode | Adapter | Receive strategy | Notes |
 |---|---|---|---|
-| **Sync host** | `coaptic::storage::UdpSocketIo` (`std`) | `UdpSocketIo::new(socket, scratch)` (portable) or `UdpSocketIo::direct(socket)` (Windows, zero scratch) | Set nonblocking; wait on OS readiness (`examples/support/udp_wait.rs`) until socket activity or `App::next_poll_at(now_ms)` |
+| **Sync host** | [tools/coaptic-sync-host](tools/coaptic-sync-host/README.md) or `coaptic::storage::UdpSocketIo` (`std`) | `Udp::new(socket, scratch)` (portable) or `Udp::direct(socket)` (Linux & Windows, zero scratch) | Zero-thread sync `App::poll` + safe OS `wait_readable` (`WSAPoll` / `poll(2)`) until socket activity or `App::next_poll_at(now_ms)` |
 | **Tokio** | [tools/coaptic-tokio](tools/coaptic-tokio/README.md) | `Udp::new(socket, scratch)`, `Udp::from_std`, or `Udp::direct(socket)` (Linux & Windows) | Uses the caller's I/O + time runtime; preferred for Tokio apps |
 | **Standalone async** | [tools/coaptic-async-host](tools/coaptic-async-host/README.md) | `Udp::new(socket, scratch)` or `Udp::direct(socket)` (Linux & Windows) | Uses `async-io`; drive `wait_async` + `progress_async` with its `Clock` |
 | **Embedded / custom** | [tools/coaptic-embassy](tools/coaptic-embassy/README.md) or custom `DatagramIo` / `AsyncDatagramIo` | Platform-owned | Physical board/radio integration stays in firmware |
