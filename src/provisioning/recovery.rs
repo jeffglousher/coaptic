@@ -13,6 +13,61 @@ use super::{
 use crate::message::{Code, Message as CoapMessage, MessageId, Type, decode};
 use crate::storage::{DatagramIo, Endpoint};
 
+/// Read-only local admission snapshot for [`CoapRecovery`].
+///
+/// Summarizes bounded completion-cache occupancy, active candidate/handoff state
+/// and earliest known expiry at a caller-supplied monotonic timestamp. Sampling
+/// performs no I/O, mutation, allocation or wire disclosure. Deadlines are local
+/// estimates, never a promise that a fresh session will be admitted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecoveryAdmission {
+    /// Configured fixed completion-history cache slot capacity (`CACHES`).
+    pub cache_capacity: usize,
+    /// Number of unexpired completion or retired caches at the sampled timestamp.
+    pub occupied_caches: usize,
+    /// Earliest known expiry among live completion caches, if any.
+    pub earliest_cache_expiry_ms: Option<u64>,
+    /// Whether a candidate handshake is currently active.
+    pub candidate_active: bool,
+    /// Expiry of the active candidate handshake, if unexpired at the sampled timestamp.
+    pub candidate_expiry_ms: Option<u64>,
+    /// Whether a completed session awaits `confirm_handoff` or `abandon_handoff`.
+    pub handoff_pending: bool,
+    /// Whether an identifier-only refusal control datagram awaits flush.
+    pub control_pending: bool,
+}
+
+impl RecoveryAdmission {
+    /// Empty admission snapshot for an idle recovery controller with `cache_capacity` slots.
+    #[must_use]
+    pub const fn empty(cache_capacity: usize) -> Self {
+        Self {
+            cache_capacity,
+            occupied_caches: 0,
+            earliest_cache_expiry_ms: None,
+            candidate_active: false,
+            candidate_expiry_ms: None,
+            handoff_pending: false,
+            control_pending: false,
+        }
+    }
+
+    /// Whether at least one completion-history cache slot is free at the sampled timestamp.
+    #[must_use]
+    pub const fn has_free_cache(self) -> bool {
+        self.occupied_caches < self.cache_capacity
+    }
+
+    /// Whether local recovery state can currently admit a fresh candidate handshake.
+    ///
+    /// Does not check transport, Message-ID reservations, application pending
+    /// Confirmable traffic, authorization policy or remote peer acceptance.
+    #[must_use]
+    pub const fn can_admit_candidate(self) -> bool {
+        !self.candidate_active && !self.handoff_pending && self.has_free_cache()
+    }
+}
+
 /// Failure of a bounded replacement handshake; the caller's live App is untouched.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RecoveryError<E = Infallible> {
@@ -703,6 +758,36 @@ impl<'a, const CACHES: usize> CoapRecovery<'a, CACHES> {
     pub fn abandon_handoff(&mut self, now_ms: u64) -> Result<bool, RecoveryError> {
         self.check_time(now_ms)?;
         Ok(self.handoff.take().is_some())
+    }
+
+    /// Inspect local recovery admission capacity and earliest known expiry at `now_ms`.
+    ///
+    /// Sampling performs no I/O, allocation, clock advancement, cache eviction or
+    /// wire disclosure. Deadlines are local estimates, never a promise of admission.
+    #[must_use]
+    pub fn admission_status(&self, now_ms: u64) -> RecoveryAdmission {
+        let mut occupied_caches = 0usize;
+        let mut earliest_cache_expiry_ms: Option<u64> = None;
+        for cache in self.caches.iter().flatten() {
+            if now_ms < cache.expires {
+                occupied_caches += 1;
+                earliest_cache_expiry_ms = Some(
+                    earliest_cache_expiry_ms.map_or(cache.expires, |due| due.min(cache.expires)),
+                );
+            }
+        }
+        RecoveryAdmission {
+            cache_capacity: CACHES,
+            occupied_caches,
+            earliest_cache_expiry_ms,
+            candidate_active: self.candidate.is_some(),
+            candidate_expiry_ms: self.candidate_expires.filter(|&due| now_ms < due),
+            handoff_pending: self.handoff.is_some(),
+            control_pending: self
+                .control
+                .as_ref()
+                .is_some_and(|control| control.pending && now_ms < control.expires),
+        }
     }
 
     /// Cancels a candidate without changing the live App or evicting any cache.

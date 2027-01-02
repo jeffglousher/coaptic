@@ -15,8 +15,8 @@ use crate::storage::{
 use crate::{App, profiles};
 
 use super::{
-    CoapRecovery, Identity, PeerTrust, PinnedPeer, Principal, RecoveryError, TrustAnchor,
-    TrustCommitError, TrustError, TrustGrant, TrustRecord,
+    CoapRecovery, Identity, PeerTrust, PinnedPeer, Principal, RecoveryAdmission, RecoveryError,
+    TrustAnchor, TrustCommitError, TrustError, TrustGrant, TrustRecord,
 };
 
 #[path = "managed_async.rs"]
@@ -173,6 +173,142 @@ impl<K: crate::message::OwnedToken> ManagedCall<K> {
     #[must_use]
     pub const fn peer(self) -> Endpoint {
         self.call.peer()
+    }
+}
+
+/// Primary local reason [`ManagedConnection`] cannot currently admit a fresh session.
+///
+/// Local diagnostics only: sampling performs no I/O, eviction or wire disclosure.
+/// Distinguishes occupied completion-history slots from pending Confirmable work
+/// and coupled Message-ID or policy gates so callers can choose between cancelling
+/// dead Confirmable work, reusing an existing session or scheduling a later retry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ManagedAdmissionBlocker {
+    /// Authority refresh or ambiguous persistence blocks authorization.
+    PolicyBlocked,
+    /// Online authority lease has expired; fresh verified policy is required.
+    PolicyExpired,
+    /// A shared listener owns bootstrap for this externally admitted session.
+    ExternalBootstrap,
+    /// A recovery candidate handshake or unconfirmed handoff is already active.
+    CandidateActive,
+    /// One or more established-session Confirmable exchanges are still pending.
+    ///
+    /// Local callers may retire a dead outgoing Call via [`ManagedConnection::cancel`]
+    /// to clear this blocker without waiting for Confirmable retransmission expiry.
+    PendingConfirmable,
+    /// All bounded completion-history cache slots hold unexpired session records.
+    CompletionCachesFull,
+    /// All bounded bootstrap Message-ID reservations are occupied by unexpired entries.
+    BootstrapMidReservationsFull,
+    /// All bounded retired/active session Message-ID ranges are occupied by unexpired entries.
+    SessionMidRangesFull,
+}
+
+/// Read-only local admission diagnostics for [`ManagedConnection`].
+///
+/// Returned by [`ManagedConnection::admission_status`]. Sampling performs no I/O,
+/// allocation, clock advancement, cache eviction or wire disclosure, and does not
+/// change duplicate retention or on-wire refusal behavior.
+///
+/// Any reported deadline is a local estimate of when the earliest tracked local
+/// condition expires, never a promise that a subsequent handshake will succeed
+/// (the remote peer's own history, transport loss, or new local work may still
+/// delay or refuse admission). Prefer keeping a long-lived owner alive and
+/// reusing its authenticated session ([`ManagedConnection::is_connected`],
+/// [`ManagedConnection::session_generation`]) over repeated fresh handshakes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ManagedAdmission {
+    /// Whether authority refresh or ambiguous persistence currently blocks authorization.
+    pub policy_blocked: bool,
+    /// Whether an `OnlineUntil` lease has expired at the sampled timestamp.
+    pub policy_expired: bool,
+    /// Whether a shared listener owns bootstrap for this session.
+    pub external_bootstrap: bool,
+    /// Count of active pending Confirmable TX slots in the established App.
+    pub pending_confirmable_count: usize,
+    /// Earliest retransmission/timeout wakeup among active pending Confirmable slots, if any.
+    ///
+    /// This is the next retry wakeup, not a guarantee that the Confirmable exchange
+    /// has finished; retransmissions may continue until `MAX_TRANSMIT_WAIT` unless
+    /// acknowledged, reset or locally cancelled.
+    pub earliest_pending_confirmable_timeout_ms: Option<u64>,
+    /// Count of unexpired bootstrap Message-ID reservations at the sampled timestamp.
+    pub bootstrap_mid_reservations: usize,
+    /// Fixed capacity of bootstrap Message-ID reservations.
+    pub bootstrap_mid_capacity: usize,
+    /// Earliest known expiry among live bootstrap Message-ID reservations, if any.
+    pub earliest_bootstrap_mid_expiry_ms: Option<u64>,
+    /// Count of unexpired session Message-ID ranges at the sampled timestamp.
+    pub session_mid_ranges: usize,
+    /// Fixed capacity of session Message-ID ranges.
+    pub session_mid_range_capacity: usize,
+    /// Earliest known expiry among live session Message-ID ranges, if any.
+    pub earliest_session_mid_range_expiry_ms: Option<u64>,
+    /// Recovery completion-cache and candidate snapshot at the sampled timestamp.
+    pub recovery: RecoveryAdmission,
+}
+
+impl ManagedAdmission {
+    /// Primary local blocker preventing a fresh session at the sampled timestamp, if any.
+    #[must_use]
+    pub const fn blocker(self) -> Option<ManagedAdmissionBlocker> {
+        if self.policy_blocked {
+            Some(ManagedAdmissionBlocker::PolicyBlocked)
+        } else if self.policy_expired {
+            Some(ManagedAdmissionBlocker::PolicyExpired)
+        } else if self.external_bootstrap {
+            Some(ManagedAdmissionBlocker::ExternalBootstrap)
+        } else if self.recovery.candidate_active || self.recovery.handoff_pending {
+            Some(ManagedAdmissionBlocker::CandidateActive)
+        } else if self.pending_confirmable_count > 0 {
+            Some(ManagedAdmissionBlocker::PendingConfirmable)
+        } else if !self.recovery.has_free_cache() {
+            Some(ManagedAdmissionBlocker::CompletionCachesFull)
+        } else if self.bootstrap_mid_reservations >= self.bootstrap_mid_capacity {
+            Some(ManagedAdmissionBlocker::BootstrapMidReservationsFull)
+        } else if self.session_mid_ranges >= self.session_mid_range_capacity {
+            Some(ManagedAdmissionBlocker::SessionMidRangesFull)
+        } else {
+            None
+        }
+    }
+
+    /// Whether local state currently shows no blocker to admitting a fresh session.
+    ///
+    /// Never promises remote peer acceptance or transport success.
+    #[must_use]
+    pub const fn can_admit_local(self) -> bool {
+        self.blocker().is_none()
+    }
+
+    /// Earliest known local expiry or wakeup associated with [`Self::blocker`], if meaningful.
+    ///
+    /// This deadline is an estimate for scheduling variable local retry delays
+    /// without busy polling; it is never a promise of admission.
+    #[must_use]
+    pub const fn earliest_known_expiry_ms(self) -> Option<u64> {
+        match self.blocker() {
+            Some(ManagedAdmissionBlocker::CandidateActive) => self.recovery.candidate_expiry_ms,
+            Some(ManagedAdmissionBlocker::PendingConfirmable) => {
+                self.earliest_pending_confirmable_timeout_ms
+            }
+            Some(ManagedAdmissionBlocker::CompletionCachesFull) => {
+                self.recovery.earliest_cache_expiry_ms
+            }
+            Some(ManagedAdmissionBlocker::BootstrapMidReservationsFull) => {
+                self.earliest_bootstrap_mid_expiry_ms
+            }
+            Some(ManagedAdmissionBlocker::SessionMidRangesFull) => {
+                self.earliest_session_mid_range_expiry_ms
+            }
+            Some(
+                ManagedAdmissionBlocker::PolicyBlocked
+                | ManagedAdmissionBlocker::PolicyExpired
+                | ManagedAdmissionBlocker::ExternalBootstrap,
+            )
+            | None => None,
+        }
     }
 }
 
@@ -459,6 +595,15 @@ where
 /// Ordinary flash does not satisfy the protected anchor profile's physical
 /// rollback contract.
 ///
+/// Choose `CACHES` (default `2`, supported `1..=ManagedConnection::MAX_CACHES`)
+/// by endpoint role: `1` for a small initiator that reuses one long-lived session,
+/// `2` for ordinary restart tolerance, or `3..=MAX_CACHES` for a higher-churn
+/// responder that must admit multiple fresh client restarts within one 247 s
+/// CoAP exchange lifetime. Prefer keeping a long-lived owner alive and reusing
+/// its session ([`Self::is_connected`], [`Self::session_generation`]); inspect
+/// [`Self::admission_status`] to distinguish occupied completion slots from
+/// pending Confirmable work and schedule variable retry delays without polling.
+///
 /// ```compile_fail
 /// use coaptic::provisioning::ManagedConnection;
 /// use coaptic::storage::DatagramIo;
@@ -466,6 +611,7 @@ where
 ///     connection.transport_mut();
 /// }
 /// ```
+///
 /// ```compile_fail
 /// use coaptic::provisioning::ManagedConnection;
 /// use coaptic::storage::DatagramIo;
@@ -505,6 +651,9 @@ impl<'a, T: DatagramTransport, P, const DEFERRED: usize, const CACHES: usize, co
 where
     P: MemoryProfile + MemoryLayout<false> + AppAssembled<false>,
 {
+    /// Maximum `CACHES` value supported by the fixed bootstrap Message-ID budget.
+    pub const MAX_CACHES: usize = (BOOTSTRAP_MIDS - 3) / 3;
+
     /// Own a normally paired device without requiring an online authority or
     /// protected monotonic hardware. The immutable borrow prevents management
     /// changes until this whole session/application owner has been discarded.
@@ -663,6 +812,84 @@ where
         match &self.state {
             Some(State::Established(app)) => Some(app.transport().epoch),
             _ => None,
+        }
+    }
+
+    /// Inspect local admission capacity, pending Confirmable work and earliest known expiry.
+    ///
+    /// Read-only local diagnostic: performs no I/O, allocation, clock advancement,
+    /// cache eviction or wire disclosure, and does not alter duplicate retention or
+    /// on-wire refusal behavior. Distinguishes occupied completion-history slots
+    /// from pending Confirmable exchanges, active candidates, Message-ID reservation
+    /// saturation and policy blocks. Any reported expiry is a local estimate for
+    /// scheduling variable retry delays without busy polling, never a promise of
+    /// admission.
+    #[must_use]
+    pub fn admission_status(&self, now_ms: u64) -> ManagedAdmission {
+        let policy_blocked = self.is_blocked() || self.trust.grant(self.identity).is_err();
+        let policy_expired = matches!(
+            self.validity,
+            PolicyValidity::OnlineUntil { deadline_ms, .. } if now_ms >= deadline_ms
+        );
+        let mut pending_confirmable_count = 0usize;
+        let mut earliest_pending_confirmable_timeout_ms: Option<u64> = None;
+        let (io, established) = match &self.state {
+            Some(State::Established(app)) => (Some(app.transport()), Some(app)),
+            Some(State::Waiting(io)) => (Some(io), None),
+            None => (None, None),
+        };
+        if let Some(app) = established {
+            for index in 0..app.engine().capacities().tx_datagram_slots {
+                if let Some(pending) = app.engine().pending_con(SlotId::from_index(index)) {
+                    pending_confirmable_count += 1;
+                    if let Some(due) = pending.rto().next_timeout_ms() {
+                        earliest_pending_confirmable_timeout_ms = Some(
+                            earliest_pending_confirmable_timeout_ms.map_or(due, |old| old.min(due)),
+                        );
+                    }
+                }
+            }
+        }
+        let mut bootstrap_mid_reservations = 0usize;
+        let mut earliest_bootstrap_mid_expiry_ms: Option<u64> = None;
+        let mut session_mid_ranges = 0usize;
+        let mut earliest_session_mid_range_expiry_ms: Option<u64> = None;
+        if let Some(io) = io {
+            for &(_, expires) in io.bootstrap.iter().flatten() {
+                if now_ms < expires {
+                    bootstrap_mid_reservations += 1;
+                    earliest_bootstrap_mid_expiry_ms = Some(
+                        earliest_bootstrap_mid_expiry_ms.map_or(expires, |old| old.min(expires)),
+                    );
+                }
+            }
+            for range in io.ranges.iter().flatten() {
+                if now_ms < range.expires {
+                    session_mid_ranges += 1;
+                    earliest_session_mid_range_expiry_ms = Some(
+                        earliest_session_mid_range_expiry_ms
+                            .map_or(range.expires, |old| old.min(range.expires)),
+                    );
+                }
+            }
+        }
+        let recovery = self.recovery.as_ref().map_or_else(
+            || RecoveryAdmission::empty(CACHES),
+            |recovery| recovery.admission_status(now_ms),
+        );
+        ManagedAdmission {
+            policy_blocked,
+            policy_expired,
+            external_bootstrap: self.external_bootstrap,
+            pending_confirmable_count,
+            earliest_pending_confirmable_timeout_ms,
+            bootstrap_mid_reservations,
+            bootstrap_mid_capacity: BOOTSTRAP_MIDS,
+            earliest_bootstrap_mid_expiry_ms,
+            session_mid_ranges,
+            session_mid_range_capacity: MID_RANGES,
+            earliest_session_mid_range_expiry_ms,
+            recovery,
         }
     }
 
