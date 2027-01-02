@@ -544,8 +544,8 @@ enum QControl {
     },
     Notification {
         mid: crate::message::MessageId,
-        // Consecutive accepted NON Observe MIDs ending at mid. A repair
-        // without Observe ends the run. Earlier runs use spare key bytes.
+        // Consecutive accepted NON Observe MIDs ending at mid. Non-Observe
+        // repairs never enter this history. Earlier runs use spare key bytes.
         run: u16,
         saved: u8,
         // A NON notification keeps its Reset owner while waiting for
@@ -1864,14 +1864,29 @@ impl<T: OwnedToken> BlockTransfer<T> {
     // Outgoing Q bodies do not use the incoming Continue-response cache.
     pub(crate) fn q_observe_pending_mid(&self) -> Option<crate::message::MessageId> {
         self.q_observe_confirmable().then_some(())?;
-        self.q_observe_last_mid()
+        match self.q?.control {
+            QControl::Notification { mid, .. } => Some(mid),
+            _ => None,
+        }
     }
 
     pub(crate) fn q_observe_last_mid(&self) -> Option<crate::message::MessageId> {
         self.q_observe_sequence()?;
+        if self.q_observe_recovery() {
+            return None;
+        }
         match self.q?.control {
             QControl::Notification { mid, .. } => Some(mid),
             _ => None,
+        }
+    }
+
+    pub(crate) fn stop_q_observe_recovery(&mut self) {
+        debug_assert!(self.q_observe_recovery());
+        self.set_q_observe_pending_mid(None);
+        self.complete = true;
+        if let BodyRetention::Notification { recovery, .. } = &mut self.q_receive {
+            *recovery = false;
         }
     }
 
@@ -1887,19 +1902,14 @@ impl<T: OwnedToken> BlockTransfer<T> {
         }
     }
 
-    pub(crate) fn record_q_observe_non(
-        &mut self,
-        mid: crate::message::MessageId,
-        observe: bool,
-        now_ms: u64,
-    ) {
+    pub(crate) fn record_q_observe_non(&mut self, mid: crate::message::MessageId, now_ms: u64) {
         let due = self.q2_window_due().unwrap_or(0);
         let (Some(window), BodyRetention::Notification { reset_until, .. }) =
             (self.q.as_mut(), &mut self.q_receive)
         else {
             return;
         };
-        let mut run = u16::from(observe);
+        let mut run = 1u16;
         let mut saved = 0;
         if let QControl::Notification {
             mid: last,
@@ -1910,7 +1920,7 @@ impl<T: OwnedToken> BlockTransfer<T> {
             && now_ms < *reset_until
         {
             saved = prior;
-            if observe && mid == last.wrapping_add(1) {
+            if mid == last.wrapping_add(1) {
                 run = count.saturating_add(1);
             } else if count != 0
                 && let Some(key) = self.request_binding.as_mut()
@@ -1929,7 +1939,7 @@ impl<T: OwnedToken> BlockTransfer<T> {
                 }
             }
         }
-        if now_ms >= *reset_until && observe {
+        if now_ms >= *reset_until {
             *reset_until =
                 now_ms.saturating_add(u64::from(crate::message::Transmission::NON_LIFETIME_MS));
         }
@@ -4079,13 +4089,13 @@ mod tests {
         let old = MessageId::new(14);
         let last = MessageId::new(15);
         transfer.remember_q_observe(1, life * 3);
-        transfer.record_q_observe_non(old, true, 0);
+        transfer.record_q_observe_non(old, 0);
         transfer.remember_q_observe(1, life * 3);
-        transfer.record_q_observe_non(last, true, 1);
+        transfer.record_q_observe_non(last, 1);
         assert_eq!(transfer.matching_q_observe_mid(old, life - 1), Some(last));
         assert_eq!(transfer.matching_q_observe_mid(old, life), None);
         let fresh = MessageId::new(16);
-        transfer.record_q_observe_non(fresh, true, life);
+        transfer.record_q_observe_non(fresh, life);
         assert_eq!(transfer.matching_q_observe_mid(last, life), None);
         assert_eq!(transfer.matching_q_observe_mid(fresh, life), Some(fresh));
         assert_eq!(transfer.terminal_deadline(), Some(life * 3));
@@ -4098,12 +4108,13 @@ mod tests {
         transfer.remember_q_observe(1, 100);
         transfer.request_binding = Some(super::RequestBinding::empty_upload());
         let id = MessageId::new;
-        transfer.record_q_observe_non(id(65534), true, 0);
-        transfer.record_q_observe_non(id(65535), true, 0);
-        transfer.record_q_observe_non(id(0), true, 0);
-        // MID 1 belongs to another exchange. The repair at 2 has no Observe.
-        transfer.record_q_observe_non(id(2), false, 0);
-        transfer.record_q_observe_non(id(64), true, 0);
+        transfer.record_q_observe_non(id(65534), 0);
+        transfer.record_q_observe_non(id(65535), 0);
+        transfer.record_q_observe_non(id(0), 0);
+        // MIDs 1 and 2 belong to another exchange and a non-Observe repair,
+        // neither of which enters Observe Reset history.
+        assert_eq!(transfer.q_observe_last_mid(), Some(id(0)));
+        transfer.record_q_observe_non(id(64), 0);
         for sent in [65534, 65535, 0, 64] {
             assert_eq!(transfer.matching_q_observe_mid(id(sent), 99), Some(id(64)));
             assert_eq!(transfer.matching_q_observe_mid(id(sent), 100), None);
@@ -4115,7 +4126,7 @@ mod tests {
         space.fill(0xff);
         let len = space.len() as u16;
         transfer.set_q2_repair_len(len);
-        transfer.record_q_observe_non(id(80), true, 0);
+        transfer.record_q_observe_non(id(80), 0);
         assert!(
             transfer
                 .q2_repair()

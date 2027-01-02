@@ -616,73 +616,524 @@ fn non_q_observe_reset_retires_interrupted_deferred_completion() {
     }
 }
 
-#[test]
-fn non_q_observe_repair_timer_reset_matches_the_last_accepted_block() {
-    for protected in [false, cfg!(feature = "oscore")] {
-        for interrupt in [false, true] {
-            let (mut s, mut p) = register(protected);
-            s.notify(5000, &["obs"], large()).unwrap();
-            assert_eq!(s.transport_mut().len, 10);
-            while s.transport_mut().take().is_some() {}
-            let blocks = [1, 11, 12].map(|n| BlockValue::new(n, false, 1).unwrap().encode());
-            let token = Token::new(b"repair").unwrap();
-            let opts = [
-                Opt::uri_path("obs"),
-                Opt::q_block2(&blocks[0]),
-                Opt::q_block2(&blocks[1]),
-                Opt::q_block2(&blocks[2]),
-            ];
-            s.transport_mut().incoming = Some(
-                p.encode(
-                    &Message::new(Type::NonConfirmable, Code::GET, MessageId::new(701))
-                        .with_token(token)
-                        .with_options(&opts),
-                ),
-            );
-            let take = |s: &mut Server, expected| {
-                let opened = p.open(s.transport_mut().take().expect("repair block"));
-                let msg = decode(&opened.bytes[..opened.len]).unwrap();
-                assert_eq!(msg.token(), token);
-                assert!(msg.observe().is_none());
-                assert_eq!(msg.q_block2().next().unwrap().unwrap().num(), expected);
-                msg.message_id()
-            };
-            s.poll_with(5010, |_, _| panic!("retained notification"))
+fn drive_step(s: &mut Server, now_ms: u64, async_mode: bool) {
+    if async_mode {
+        if let Some(frame) = s.transport_mut().incoming.take() {
+            let rx = s.engine_mut().acquire_rx().unwrap();
+            s.engine_mut()
+                .write_rx(rx, &frame.bytes[..frame.len], frame.peer)
                 .unwrap();
-            take(&mut s, 1);
-            s.poll(7009).unwrap();
-            assert!(s.transport_mut().take().is_none());
-            let mid = if interrupt {
-                let mut clock = || Ok::<u64, ()>(7010);
-                let mut timer = Timer;
-                SEND_BUDGET.with(|budget| budget.set(Some(1)));
-                {
-                    let mut progress =
-                        core::pin::pin!(s.progress_async(7010, &mut clock, &mut timer, 8000));
-                    assert!(
-                        progress
-                            .as_mut()
-                            .poll(&mut Context::from_waker(Waker::noop()))
-                            .is_pending()
+        }
+        let mut clock = || Ok::<u64, ()>(now_ms);
+        let mut timer = Timer;
+        let mut progress =
+            core::pin::pin!(s.progress_async(now_ms, &mut clock, &mut timer, now_ms + 1000));
+        match progress
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(Ok(())) => {}
+            other => panic!("unexpected progress_async poll: {other:?}"),
+        }
+    } else {
+        s.poll(now_ms).unwrap();
+    }
+}
+
+fn drive_retained_request(s: &mut Server, now_ms: u64, async_mode: bool) {
+    if async_mode {
+        let frame = s.transport_mut().incoming.take().expect("incoming request");
+        let rx = s.engine_mut().acquire_rx().unwrap();
+        s.engine_mut()
+            .write_rx(rx, &frame.bytes[..frame.len], frame.peer)
+            .unwrap();
+        let mut clock = || Ok::<u64, ()>(now_ms);
+        let mut timer = Timer;
+        let mut progress = core::pin::pin!(s.progress_with_async(
+            now_ms,
+            &mut clock,
+            &mut timer,
+            now_ms + 1000,
+            |_, _| panic!("retained snapshot"),
+        ));
+        match progress
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(Ok(())) => {}
+            other => panic!("unexpected progress_with_async poll: {other:?}"),
+        }
+    } else {
+        s.poll_with(now_ms, |_, _| panic!("retained snapshot"))
+            .unwrap();
+    }
+}
+
+fn drive_notify_confirmable(
+    s: &mut Server,
+    now_ms: u64,
+    value: Response<'static>,
+    async_mode: bool,
+) -> usize {
+    if async_mode {
+        let mut clock = || Ok::<u64, ()>(now_ms);
+        let mut timer = Timer;
+        let mut notify = core::pin::pin!(s.notify_confirmable_async(
+            now_ms,
+            &["obs"],
+            value,
+            &mut clock,
+            &mut timer,
+            now_ms + 1000,
+        ));
+        match notify
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(Ok(count)) => count,
+            other => panic!("unexpected notify_confirmable_async poll: {other:?}"),
+        }
+    } else {
+        s.notify_confirmable(now_ms, &["obs"], value).unwrap()
+    }
+}
+
+fn drive_notify(s: &mut Server, now_ms: u64, value: Response<'static>, async_mode: bool) -> usize {
+    if async_mode {
+        let mut clock = || Ok::<u64, ()>(now_ms);
+        let mut timer = Timer;
+        let mut notify = core::pin::pin!(s.notify_async(
+            now_ms,
+            &["obs"],
+            value,
+            &mut clock,
+            &mut timer,
+            now_ms + 1000,
+        ));
+        match notify
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(Ok(count)) => count,
+            other => panic!("unexpected notify_async poll: {other:?}"),
+        }
+    } else {
+        s.notify(now_ms, &["obs"], value).unwrap()
+    }
+}
+
+#[test]
+fn non_q_observe_single_set_repair_reset_preserves_observe_and_next_change() {
+    for protected in [false, cfg!(feature = "oscore")] {
+        for async_mode in [false, true] {
+            for request_ty in [Type::NonConfirmable, Type::Confirmable] {
+                for reset_actual in [None, Some(0usize), Some(9usize)] {
+                    let (mut s, mut p) = register(protected);
+                    assert_eq!(drive_notify(&mut s, 5000, large(), async_mode), 1);
+                    let mut obs_mids = [MessageId::new(0); 10];
+                    for (index, slot) in obs_mids.iter_mut().enumerate() {
+                        let opened = p.open(s.transport_mut().take().expect("notify block"));
+                        let msg = decode(&opened.bytes[..opened.len]).unwrap();
+                        assert_eq!(msg.token(), key().token());
+                        assert!(msg.observe().is_some());
+                        assert_eq!(msg.q_block2().next().unwrap().unwrap().num(), index as u32);
+                        *slot = msg.message_id();
+                    }
+                    assert!(s.transport_mut().take().is_none());
+
+                    let block1 = BlockValue::new(1, false, 1).unwrap().encode();
+                    let repair_token = Token::new(b"repair1").unwrap();
+                    let opts = [Opt::uri_path("obs"), Opt::q_block2(&block1)];
+                    s.transport_mut().incoming = Some(
+                        p.encode(
+                            &Message::new(request_ty, Code::GET, MessageId::new(711))
+                                .with_token(repair_token)
+                                .with_options(&opts),
+                        ),
                     );
+                    drive_retained_request(&mut s, 5010, async_mode);
+                    if request_ty == Type::Confirmable {
+                        let ack_wire = s.transport_mut().take().expect("empty ACK for CON repair");
+                        let ack = decode(&ack_wire.bytes[..ack_wire.len]).unwrap();
+                        assert!(ack.is_empty_ack());
+                        assert_eq!(ack.message_id(), MessageId::new(711));
+                    }
+                    let repair_frame = p.open(s.transport_mut().take().expect("repair block 1"));
+                    let repair_msg = decode(&repair_frame.bytes[..repair_frame.len]).unwrap();
+                    assert_eq!(repair_msg.ty(), Type::NonConfirmable);
+                    assert_eq!(repair_msg.token(), repair_token);
+                    assert!(repair_msg.observe().is_none());
+                    assert_eq!(repair_msg.q_block2().next().unwrap().unwrap().num(), 1);
+                    let repair_mid = repair_msg.message_id();
+                    assert!(s.transport_mut().take().is_none());
+
+                    // Empty Reset for the separate non-Observe repair response from the original
+                    // endpoint must preserve the live Observe registration and snapshot.
+                    s.transport_mut().incoming = Some(control(repair_mid, Type::Reset));
+                    drive_step(&mut s, 5020, async_mode);
+                    assert!(
+                        s.engine_mut().lookup_observe(key()).is_some(),
+                        "protected={protected} async={async_mode} req={request_ty:?}"
+                    );
+                    assert!(body(&mut s).is_some());
+
+                    if let Some(obs_index) = reset_actual {
+                        // Control: Resetting an actual notification block still cancels Observe.
+                        s.transport_mut().incoming =
+                            Some(control(obs_mids[obs_index], Type::Reset));
+                        drive_step(&mut s, 5030, async_mode);
+                        assert!(
+                            s.engine_mut().lookup_observe(key()).is_none(),
+                            "actual notification Reset must end Observe (index={obs_index})"
+                        );
+                        assert!(body(&mut s).is_none());
+                        assert_eq!(
+                            drive_notify(
+                                &mut s,
+                                9000,
+                                response(b"suppressed").etag(b"v2"),
+                                async_mode
+                            ),
+                            0
+                        );
+                        assert!(s.transport_mut().take().is_none());
+                    } else {
+                        // Next resource change delivers normally after the repair Reset.
+                        let next = response(b"after-repair-reset").etag(b"v2");
+                        assert_eq!(drive_notify(&mut s, 9000, next, async_mode), 1);
+                        let delivered = p.open(s.transport_mut().take().expect("next notify"));
+                        let msg = decode(&delivered.bytes[..delivered.len]).unwrap();
+                        assert_eq!(msg.token(), key().token());
+                        assert!(msg.observe().is_some());
+                        assert_eq!(msg.payload(), b"after-repair-reset");
+                    }
                 }
-                SEND_BUDGET.with(|budget| budget.set(None));
-                take(&mut s, 11)
-            } else {
-                s.poll(7010).unwrap();
-                take(&mut s, 11);
-                take(&mut s, 12)
-            };
-            assert!(s.transport_mut().take().is_none());
-            s.transport_mut().incoming = Some(control(mid, Type::Reset));
-            s.poll(7011).unwrap();
-            assert!(
-                s.engine_mut().lookup_observe(key()).is_none(),
-                "interrupted={interrupt}"
-            );
-            assert!(body(&mut s).is_none());
-            s.poll(9010).unwrap();
-            assert!(s.transport_mut().take().is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn non_q_observe_repair_timer_reset_stops_only_repair_and_preserves_observe() {
+    for protected in [false, cfg!(feature = "oscore")] {
+        for async_mode in [false, true] {
+            for interrupt in [false, true] {
+                // Phase A: Reset after set 1 of a multi-set repair stops set 2 without cancelling Observe.
+                {
+                    let (mut s, mut p) = register(protected);
+                    assert_eq!(drive_notify(&mut s, 5000, large(), async_mode), 1);
+                    let mut first_obs_mid = None;
+                    for _ in 0..10 {
+                        let opened = p.open(s.transport_mut().take().expect("notify block"));
+                        let msg = decode(&opened.bytes[..opened.len]).unwrap();
+                        assert!(msg.observe().is_some());
+                        first_obs_mid.get_or_insert(msg.message_id());
+                    }
+                    assert!(s.transport_mut().take().is_none());
+
+                    let blocks =
+                        [1, 11, 12].map(|n| BlockValue::new(n, false, 1).unwrap().encode());
+                    let token = Token::new(b"repair").unwrap();
+                    let opts = [
+                        Opt::uri_path("obs"),
+                        Opt::q_block2(&blocks[0]),
+                        Opt::q_block2(&blocks[1]),
+                        Opt::q_block2(&blocks[2]),
+                    ];
+                    s.transport_mut().incoming = Some(
+                        p.encode(
+                            &Message::new(Type::NonConfirmable, Code::GET, MessageId::new(701))
+                                .with_token(token)
+                                .with_options(&opts),
+                        ),
+                    );
+                    drive_retained_request(&mut s, 5010, async_mode);
+                    let opened = p.open(s.transport_mut().take().expect("repair block 1"));
+                    let msg = decode(&opened.bytes[..opened.len]).unwrap();
+                    assert_eq!(msg.token(), token);
+                    assert!(msg.observe().is_none());
+                    assert_eq!(msg.q_block2().next().unwrap().unwrap().num(), 1);
+                    let rep1_mid = msg.message_id();
+                    assert!(s.transport_mut().take().is_none());
+
+                    // Controls: foreign IP, different port, unrelated MID and ACK do not stop repair.
+                    let mut foreign_ip = control(rep1_mid, Type::Reset);
+                    foreign_ip.peer = Endpoint::v4([192, 0, 2, 99], 5683);
+                    let mut other_port = control(rep1_mid, Type::Reset);
+                    other_port.peer = Endpoint::v4([192, 0, 2, 2], 5684);
+                    for (t, frame) in [
+                        (5011, foreign_ip),
+                        (5012, other_port),
+                        (5013, control(rep1_mid.wrapping_add(1000), Type::Reset)),
+                        (5014, control(rep1_mid, Type::Acknowledgement)),
+                    ] {
+                        s.transport_mut().incoming = Some(frame);
+                        drive_step(&mut s, t, async_mode);
+                        assert!(s.engine_mut().lookup_observe(key()).is_some());
+                    }
+
+                    // Original endpoint Reset for repair block 1 stops set 2 (blocks 11, 12)
+                    // while keeping Observe and the retained stream alive.
+                    s.transport_mut().incoming = Some(control(rep1_mid, Type::Reset));
+                    drive_step(&mut s, 5020, async_mode);
+                    assert!(s.engine_mut().lookup_observe(key()).is_some());
+                    assert!(body(&mut s).is_some());
+
+                    // Advance past the cancelled repair timer: blocks 11/12 of `repair` must NOT send.
+                    // The paused Observe stream (blocks 10..20 on original token with Observe) resumes.
+                    drive_step(&mut s, 7020, async_mode);
+                    for num in 10..20 {
+                        let frame = p.open(s.transport_mut().take().expect("observe set 2"));
+                        let next = decode(&frame.bytes[..frame.len]).unwrap();
+                        assert_eq!(next.token(), key().token());
+                        assert!(next.observe().is_some());
+                        assert_eq!(next.q_block2().next().unwrap().unwrap().num(), num);
+                    }
+                    assert!(s.transport_mut().take().is_none());
+
+                    // Next resource change delivers cleanly.
+                    assert_eq!(
+                        drive_notify(&mut s, 12000, response(b"updated").etag(b"v2"), async_mode),
+                        1
+                    );
+                    let frame = p.open(s.transport_mut().take().expect("updated notify"));
+                    let updated = decode(&frame.bytes[..frame.len]).unwrap();
+                    assert_eq!(updated.token(), key().token());
+                    assert!(updated.observe().is_some());
+                    assert_eq!(updated.payload(), b"updated");
+
+                    // Control: Reset for the actual notification ends Observe.
+                    s.transport_mut().incoming = Some(control(updated.message_id(), Type::Reset));
+                    drive_step(&mut s, 12010, async_mode);
+                    assert!(s.engine_mut().lookup_observe(key()).is_none());
+                    let _ = first_obs_mid;
+                }
+
+                // Phase A2: Three-set repair (blocks 1, 11, 21) where set 1 and set 2 send,
+                // then Reset for set 1's MID stops set 3 while preserving Observe.
+                if !interrupt {
+                    let (mut s, mut p) = register(protected);
+                    assert_eq!(drive_notify(&mut s, 5000, large(), async_mode), 1);
+                    while s.transport_mut().take().is_some() {}
+                    let blocks =
+                        [1, 11, 21].map(|n| BlockValue::new(n, false, 1).unwrap().encode());
+                    let token = Token::new(b"rep3").unwrap();
+                    let opts = [
+                        Opt::uri_path("obs"),
+                        Opt::q_block2(&blocks[0]),
+                        Opt::q_block2(&blocks[1]),
+                        Opt::q_block2(&blocks[2]),
+                    ];
+                    s.transport_mut().incoming = Some(
+                        p.encode(
+                            &Message::new(Type::NonConfirmable, Code::GET, MessageId::new(703))
+                                .with_token(token)
+                                .with_options(&opts),
+                        ),
+                    );
+                    drive_retained_request(&mut s, 5010, async_mode);
+                    let b1 = p.open(s.transport_mut().take().expect("repair block 1"));
+                    let m1 = decode(&b1.bytes[..b1.len]).unwrap();
+                    assert_eq!(m1.token(), token);
+                    assert!(m1.observe().is_none());
+                    assert_eq!(m1.q_block2().next().unwrap().unwrap().num(), 1);
+                    let rep1_mid = m1.message_id();
+                    assert!(s.transport_mut().take().is_none());
+
+                    // Set 2 fires at 7010 (block 11), leaving set 3 (block 21) queued.
+                    drive_step(&mut s, 7010, async_mode);
+                    let b11 = p.open(s.transport_mut().take().expect("repair block 11"));
+                    let m11 = decode(&b11.bytes[..b11.len]).unwrap();
+                    assert_eq!(m11.token(), token);
+                    assert!(m11.observe().is_none());
+                    assert_eq!(m11.q_block2().next().unwrap().unwrap().num(), 11);
+                    assert!(s.transport_mut().take().is_none());
+
+                    // Reset for set 1's MID cancels pending set 3 without cancelling Observe.
+                    s.transport_mut().incoming = Some(control(rep1_mid, Type::Reset));
+                    without_allocating(|| drive_step(&mut s, 7020, async_mode));
+                    assert!(s.engine_mut().lookup_observe(key()).is_some());
+                    assert!(body(&mut s).is_some());
+
+                    // At 9020, set 3 (block 21 on `rep3`) must NOT send; Observe set 2 resumes.
+                    drive_step(&mut s, 9020, async_mode);
+                    for num in 10..20 {
+                        let frame = p.open(s.transport_mut().take().expect("observe set 2"));
+                        let next = decode(&frame.bytes[..frame.len]).unwrap();
+                        assert_eq!(next.token(), key().token());
+                        assert!(next.observe().is_some());
+                        assert_eq!(next.q_block2().next().unwrap().unwrap().num(), num);
+                    }
+                    assert!(s.transport_mut().take().is_none());
+                }
+
+                // Phase B: Reset after set 2 of a multi-set repair (completed or async-interrupted)
+                // preserves Observe, permits the next notification, and keeps actual notification Reset working.
+                {
+                    let (mut s, mut p) = register(protected);
+                    assert_eq!(drive_notify(&mut s, 5000, large(), async_mode), 1);
+                    let mut obs_mid = None;
+                    for _ in 0..10 {
+                        let opened = p.open(s.transport_mut().take().expect("notify block"));
+                        let msg = decode(&opened.bytes[..opened.len]).unwrap();
+                        obs_mid = Some(msg.message_id());
+                    }
+                    let obs_mid = obs_mid.unwrap();
+                    let blocks =
+                        [1, 11, 12].map(|n| BlockValue::new(n, false, 1).unwrap().encode());
+                    let token = Token::new(b"repair").unwrap();
+                    let opts = [
+                        Opt::uri_path("obs"),
+                        Opt::q_block2(&blocks[0]),
+                        Opt::q_block2(&blocks[1]),
+                        Opt::q_block2(&blocks[2]),
+                    ];
+                    s.transport_mut().incoming = Some(
+                        p.encode(
+                            &Message::new(Type::NonConfirmable, Code::GET, MessageId::new(701))
+                                .with_token(token)
+                                .with_options(&opts),
+                        ),
+                    );
+                    let take = |s: &mut Server, expected| {
+                        let opened = p.open(s.transport_mut().take().expect("repair block"));
+                        let msg = decode(&opened.bytes[..opened.len]).unwrap();
+                        assert_eq!(msg.token(), token);
+                        assert!(msg.observe().is_none());
+                        assert_eq!(msg.q_block2().next().unwrap().unwrap().num(), expected);
+                        msg.message_id()
+                    };
+                    drive_retained_request(&mut s, 5010, async_mode);
+                    take(&mut s, 1);
+                    drive_step(&mut s, 7009, async_mode);
+                    assert!(s.transport_mut().take().is_none());
+                    let mid = if interrupt {
+                        let mut clock = || Ok::<u64, ()>(7010);
+                        let mut timer = Timer;
+                        SEND_BUDGET.with(|budget| budget.set(Some(1)));
+                        {
+                            let mut progress = core::pin::pin!(
+                                s.progress_async(7010, &mut clock, &mut timer, 8000)
+                            );
+                            assert!(
+                                progress
+                                    .as_mut()
+                                    .poll(&mut Context::from_waker(Waker::noop()))
+                                    .is_pending()
+                            );
+                        }
+                        SEND_BUDGET.with(|budget| budget.set(None));
+                        take(&mut s, 11)
+                    } else {
+                        drive_step(&mut s, 7010, async_mode);
+                        take(&mut s, 11);
+                        take(&mut s, 12)
+                    };
+                    assert!(s.transport_mut().take().is_none());
+                    s.transport_mut().incoming = Some(control(mid, Type::Reset));
+                    drive_step(&mut s, 7011, async_mode);
+                    assert!(
+                        s.engine_mut().lookup_observe(key()).is_some(),
+                        "protected={protected} async={async_mode} interrupted={interrupt}"
+                    );
+                    assert!(body(&mut s).is_some());
+                    // Resetting an actual Observe notification MID still ends Observe.
+                    s.transport_mut().incoming = Some(control(obs_mid, Type::Reset));
+                    drive_step(&mut s, 7012, async_mode);
+                    assert!(s.engine_mut().lookup_observe(key()).is_none());
+                    assert!(body(&mut s).is_none());
+                    drive_step(&mut s, 9010, async_mode);
+                    assert!(s.transport_mut().take().is_none());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn con_q_observe_recovery_reset_stops_only_recovery_and_preserves_observe() {
+    for protected in [false, cfg!(feature = "oscore")] {
+        for async_mode in [false, true] {
+            for reset_second in [false, true] {
+                let (mut s, mut p) = register(protected);
+                assert_eq!(
+                    drive_notify_confirmable(&mut s, 5000, large(), async_mode),
+                    1
+                );
+                for num in 0..22 {
+                    let (mid, _) = chunk(&mut s, &p, num, false);
+                    s.transport_mut().incoming = Some(control(mid, Type::Acknowledgement));
+                    drive_step(&mut s, 5010 + u64::from(num), async_mode);
+                }
+                let first = BlockValue::new(1, false, 1).unwrap().encode();
+                let third = BlockValue::new(3, false, 1).unwrap().encode();
+                let req_token = if reset_second {
+                    key().token()
+                } else {
+                    Token::new(b"crepair").unwrap()
+                };
+                let opts = [
+                    Opt::uri_path("obs"),
+                    Opt::q_block2(&first),
+                    Opt::q_block2(&third),
+                ];
+                s.transport_mut().incoming = Some(
+                    p.encode(
+                        &Message::new(Type::NonConfirmable, Code::GET, MessageId::new(905))
+                            .with_token(req_token)
+                            .with_options(&opts),
+                    ),
+                );
+                drive_retained_request(&mut s, 6000, async_mode);
+                let wire = s.transport_mut().take().expect("CON recovery block 1");
+                let frame = p.open(wire);
+                let msg = decode(&frame.bytes[..frame.len]).unwrap();
+                assert_eq!(msg.ty(), Type::Confirmable);
+                assert_eq!(msg.token(), req_token);
+                assert_eq!(msg.q_block2().next().unwrap().unwrap().num(), 1);
+                assert!(msg.observe().is_none());
+                let repair_mid = if reset_second {
+                    s.transport_mut().incoming =
+                        Some(control(msg.message_id(), Type::Acknowledgement));
+                    drive_step(&mut s, 6005, async_mode);
+                    let wire3 = s.transport_mut().take().expect("CON recovery block 3");
+                    let frame3 = p.open(wire3);
+                    let msg3 = decode(&frame3.bytes[..frame3.len]).unwrap();
+                    assert_eq!(msg3.ty(), Type::Confirmable);
+                    assert_eq!(msg3.q_block2().next().unwrap().unwrap().num(), 3);
+                    assert!(msg3.observe().is_none());
+                    msg3.message_id()
+                } else {
+                    msg.message_id()
+                };
+                assert!(s.transport_mut().take().is_none());
+
+                // Empty Reset for the CON recovery block stops recovery without cancelling
+                // Observe or discarding the retained snapshot.
+                s.transport_mut().incoming = Some(control(repair_mid, Type::Reset));
+                drive_step(&mut s, 6010, async_mode);
+                assert!(
+                    s.transport_mut().take().is_none(),
+                    "recovery must stop after Reset"
+                );
+                assert_eq!(s.engine_mut().tx_occupied(), 0);
+                assert!(s.engine_mut().lookup_observe(key()).is_some());
+                assert!(body(&mut s).is_some());
+
+                // Next CON notification delivers normally.
+                assert_eq!(
+                    drive_notify_confirmable(&mut s, 10000, large(), async_mode),
+                    1
+                );
+                let (notify_mid, _) = chunk(&mut s, &p, 0, false);
+
+                // Control: Reset for an actual CON notification block still cancels Observe.
+                s.transport_mut().incoming = Some(control(notify_mid, Type::Reset));
+                drive_step(&mut s, 10010, async_mode);
+                assert!(s.engine_mut().lookup_observe(key()).is_none());
+                assert!(body(&mut s).is_none());
+                assert_eq!(s.engine_mut().tx_occupied(), 0);
+            }
         }
     }
 }

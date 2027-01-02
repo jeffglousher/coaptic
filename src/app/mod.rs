@@ -3375,7 +3375,14 @@ fn control_q_observe<S: Storage + BodySlots>(
         };
         if matched {
             if !acknowledged {
-                engine.release_tx_body(id)?;
+                if let Some(mut transfer) = engine.tx_body_transfer(id)
+                    && transfer.q_observe_recovery()
+                {
+                    transfer.stop_q_observe_recovery();
+                    engine.storage_mut().set_tx_body_transfer(id, transfer)?;
+                } else {
+                    engine.release_tx_body(id)?;
+                }
             } else if let Some(mut transfer) = engine.tx_body_transfer(id) {
                 transfer.set_q_observe_pending_mid(None);
                 if !transfer.is_complete() {
@@ -3384,6 +3391,8 @@ fn control_q_observe<S: Storage + BodySlots>(
                         // Every earlier packet in the set was separately confirmed.
                         let _ = transfer.ack_q_window(next);
                     }
+                } else if transfer.q_observe_recovery() {
+                    transfer.stop_q_observe_recovery();
                 }
                 engine.storage_mut().set_tx_body_transfer(id, transfer)?;
             }
@@ -3444,7 +3453,8 @@ where
             if let Some(etag) = transfer.identity().as_slice() {
                 response = response.etag(etag);
             }
-            if code.is_success() && !transfer.q_observe_recovery() {
+            let recovery = transfer.q_observe_recovery();
+            if code.is_success() && !recovery {
                 response = response.observe(transfer.q_observe_sequence().expect("Q Observe"));
             }
             #[cfg(feature = "oscore")]
@@ -3454,7 +3464,7 @@ where
             Some((
                 false,
                 false,
-                Some((endpoint, transfer.token(), request, response)),
+                Some((endpoint, transfer.token(), request, response, recovery)),
             ))
         }) else {
             continue;
@@ -3470,7 +3480,7 @@ where
             }
             continue;
         }
-        let Some((dest, token, request, response)) = confirmable else {
+        let Some((dest, token, request, response, recovery)) = confirmable else {
             continue;
         };
         let mid = ids.next_for(engine, io, now_ms)?;
@@ -3501,7 +3511,9 @@ where
             None,
         )?;
         let now_ms = completion_time(io, now_ms);
-        let _ = engine.record_observe_notify(ObserveKey::new(token, dest), now_ms, mid, true);
+        if !recovery {
+            let _ = engine.record_observe_notify(ObserveKey::new(token, dest), now_ms, mid, true);
+        }
     }
     Ok(())
 }
@@ -4296,6 +4308,10 @@ where
             let ControlRoute::Delivery(peer, exchange, pending_tx, observation) = route else {
                 if !is_ack && route == ControlRoute::Unclaimed {
                     let result = reject_retained_q_observe(engine, deferred, peer, mid, now_ms);
+                    let result = match result {
+                        Ok(false) => reject_q2_repair(engine, ids, peer, mid, now_ms),
+                        other => other,
+                    };
                     // RFC 9177 §4.3. Protected uploads retain their bounded
                     // retry timer on unauthenticated Reset.
                     if matches!(result, Ok(false)) && !oscore::is_active(oscore) {
@@ -7400,6 +7416,55 @@ fn reject_retained_q_observe<
     Ok(false)
 }
 
+// A Reset for a non-Observe Q-Block2 repair stops only that pending repair,
+// leaving any live Observe registration and retained stream intact.
+fn reject_q2_repair<S: AppStorage>(
+    engine: &mut Engine<S>,
+    ids: &mut AppIds,
+    peer: Endpoint,
+    mid: MessageId,
+    now_ms: u64,
+) -> Result<bool, crate::storage::SlotError> {
+    if engine.tx_body_occupied_hint() == Some(0) {
+        return Ok(false);
+    }
+    let mut owner = None;
+    for index in tx_body_slots_to_scan(engine) {
+        let body = SlotId::from_index(index);
+        let Some(matched) = engine.with_tx_body_transfer(body, |transfer| {
+            transfer.endpoint().physical() == peer.physical()
+                && q_repair::matches_mid(transfer, mid)
+        }) else {
+            continue;
+        };
+        if !matched {
+            continue;
+        }
+        if owner.is_some() {
+            // Ambiguity fails closed without touching either body or upload.
+            return Ok(true);
+        }
+        owner = Some(body);
+    }
+    let Some(body) = owner else {
+        return Ok(false);
+    };
+    let Some(mut transfer) = engine.tx_body_transfer(body) else {
+        return Ok(false);
+    };
+    if transfer.temporary_q2() {
+        engine.release_tx_body(body)?;
+    } else if transfer.selecting_q2() {
+        transfer.finish_q2_selection();
+        engine.storage_mut().set_tx_body_transfer(body, transfer)?;
+    } else {
+        transfer.set_q2_repair_len(0);
+        transfer.arm_q2_repair(now_ms, ids.jitter());
+        engine.storage_mut().set_tx_body_transfer(body, transfer)?;
+    }
+    Ok(true)
+}
+
 #[allow(clippy::too_many_arguments)]
 #[coaptic_io::dual_io(send_notification_io_async, bound(crate::app::async_server::ProtocolIo), calls(completion_time => async_server::completion_time_async, send_may_have_reached_peer => async_server::send_may_have_reached_peer_async, start_outgoing => start_outgoing_async, start_notify_block2 => start_notify_block2_async, finish_send => finish_send_async))]
 fn send_notification<S, T, const REQUESTS: usize>(
@@ -9907,8 +9972,8 @@ where
                 .set_tx_body_transfer(body, transfer)
                 .map_err(|_| Error::CommitAfterSend)?;
         }
-        if transfer.q_observe_sequence().is_some() {
-            transfer.record_q_observe_non(mid, response.observe_seq().is_some(), now_ms);
+        if transfer.q_observe_sequence().is_some() && response.observe_seq().is_some() {
+            transfer.record_q_observe_non(mid, now_ms);
             engine
                 .storage_mut()
                 .set_tx_body_transfer(body, transfer)
@@ -9976,8 +10041,10 @@ where
                 engine, io, meta, response, ty, mid, issued, true, None, oscore_ctx,
             )?;
             if let Some(mut transfer) = engine.tx_body_transfer(id) {
-                let changed = if transfer.q_observe_sequence().is_some() {
-                    transfer.record_q_observe_non(mid, response.observe_seq().is_some(), now_ms);
+                let changed = if transfer.q_observe_sequence().is_some()
+                    && response.observe_seq().is_some()
+                {
+                    transfer.record_q_observe_non(mid, now_ms);
                     true
                 } else {
                     transfer.record_q2_repair(issued.block())
@@ -10105,12 +10172,14 @@ where
             if let Some(last) = accepted_at.as_deref_mut() {
                 *last = sent;
             }
-            let mut transfer = engine.tx_body_transfer(id).ok_or(Error::CommitAfterSend)?;
-            transfer.record_q_observe_non(mid, response.observe_seq().is_some(), sent);
-            engine
-                .storage_mut()
-                .set_tx_body_transfer(id, transfer)
-                .map_err(|_| Error::CommitAfterSend)?;
+            if response.observe_seq().is_some() {
+                let mut transfer = engine.tx_body_transfer(id).ok_or(Error::CommitAfterSend)?;
+                transfer.record_q_observe_non(mid, sent);
+                engine
+                    .storage_mut()
+                    .set_tx_body_transfer(id, transfer)
+                    .map_err(|_| Error::CommitAfterSend)?;
+            }
         }
         if confirmable {
             let mut transfer = engine.tx_body_transfer(id).ok_or(Error::CommitAfterSend)?;

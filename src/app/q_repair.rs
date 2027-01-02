@@ -39,7 +39,7 @@ pub(super) fn due<K: OwnedToken>(transfer: &BlockTransfer<K>) -> Option<u64> {
 }
 
 fn binding(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
-    let (len, rest) = bytes.get(8..)?.split_first_chunk::<2>()?;
+    let (len, rest) = bytes.get(9..)?.split_first_chunk::<2>()?;
     rest.split_at_checked(usize::from(u16::from_be_bytes(*len)))
 }
 
@@ -48,6 +48,67 @@ pub(super) fn owns<K: OwnedToken>(transfer: &BlockTransfer<K>, token: K) -> bool
         .q2_repair()
         .and_then(binding)
         .is_some_and(|(owner, _)| owner == token.as_bytes())
+}
+
+pub(super) fn matches_mid<K: OwnedToken>(transfer: &BlockTransfer<K>, rejected: MessageId) -> bool {
+    let Some(bytes) = transfer.q2_repair() else {
+        return false;
+    };
+    let Some(&runs) = bytes.get(8) else {
+        return false;
+    };
+    let Some(tail_len) = usize::from(runs).checked_mul(4) else {
+        return false;
+    };
+    let Some(start) = bytes.len().checked_sub(tail_len) else {
+        return false;
+    };
+    bytes[start..].as_chunks::<4>().0.iter().any(|slot| {
+        let end = u16::from_be_bytes([slot[0], slot[1]]);
+        let count = u16::from_be_bytes([slot[2], slot[3]]);
+        end.wrapping_sub(rejected.get()) < count
+    })
+}
+
+fn record_mid<K: OwnedToken>(transfer: &mut BlockTransfer<K>, mid: MessageId) {
+    let Some(total) = transfer.q2_repair().map(<[u8]>::len) else {
+        return;
+    };
+    if total < 9 {
+        return;
+    }
+    let Some(space) = transfer.q2_repair_space() else {
+        return;
+    };
+    let Some(&runs) = space.get(8) else {
+        return;
+    };
+    let runs = usize::from(runs);
+    if runs != 0
+        && let Some(tail) = total
+            .checked_sub(4)
+            .and_then(|start| space.get_mut(start..total))
+    {
+        let last = MessageId::new(u16::from_be_bytes([tail[0], tail[1]]));
+        let count = u16::from_be_bytes([tail[2], tail[3]]);
+        if mid == last.wrapping_add(1) && count < u16::MAX {
+            tail[..2].copy_from_slice(&mid.get().to_be_bytes());
+            tail[2..].copy_from_slice(&(count + 1).to_be_bytes());
+            return;
+        }
+    }
+    let mid_bytes = mid.get().to_be_bytes();
+    let entry = [mid_bytes[0], mid_bytes[1], 0, 1];
+    if runs < usize::from(u8::MAX) && total + 4 <= space.len() {
+        space[total..total + 4].copy_from_slice(&entry);
+        space[8] = (runs + 1) as u8;
+        transfer.set_q2_repair_len((total + 4) as u16);
+    } else if runs != 0
+        && let Some(runs_start) = total.checked_sub(runs * 4)
+    {
+        space.copy_within(runs_start + 4..total, runs_start);
+        space[total - 4..total].copy_from_slice(&entry);
+    }
 }
 
 // A long plain key can use the same length-prefixed spare storage as a
@@ -79,8 +140,9 @@ fn move_key<S: Storage + BodySlots>(
 }
 
 // Only the suffix of the existing request binding is available. Store the
-// deadline, repair token, protected request sequence (when applicable) and
-// one base/bitmap per remaining set. The original stream binding stays live.
+// deadline, sent repair MID run count, repair token, protected request
+// sequence (when applicable), one base/bitmap per remaining set, and accepted
+// repair MID runs at the tail. The original stream binding stays live.
 fn prepare<K: OwnedToken>(
     transfer: &mut BlockTransfer<K>,
     meta: &SendResponse<'_, K>,
@@ -90,7 +152,11 @@ fn prepare<K: OwnedToken>(
     #[cfg(feature = "oscore")]
     let original = transfer.oscore_request.map(|(_, r)| r);
     let out = transfer.q2_repair_space()?;
-    let mut used = 8;
+    if out.len() < 9 {
+        return None;
+    }
+    out[8] = 0;
+    let mut used = 9;
     let mut append = |bytes: &[u8]| {
         out.get_mut(used..used + bytes.len())?
             .copy_from_slice(bytes);
@@ -128,6 +194,10 @@ fn prepare<K: OwnedToken>(
             .include(value);
     }
     save(next?)?;
+    // Reserve room for at least one accepted repair MID run so Reset can stop this repair.
+    if used + 4 > out.len() {
+        return None;
+    }
     transfer.set_q2_repair_len(used as u16);
     Some(first)
 }
@@ -135,7 +205,9 @@ fn prepare<K: OwnedToken>(
 fn pop<K: OwnedToken>(transfer: &mut BlockTransfer<K>) -> Option<(K, oscore::Request, Set)> {
     let bytes = transfer.q2_repair()?;
     let total = bytes.len();
-    let (token, rest) = binding(bytes)?;
+    let runs = usize::from(*bytes.get(8)?);
+    let sets_end = total.checked_sub(runs.checked_mul(4)?)?;
+    let (token, rest) = binding(&bytes[..sets_end])?;
     let token = K::try_from_bytes(token).ok()?;
     #[cfg(feature = "oscore")]
     let (request, rest) = match transfer.oscore_request {
@@ -151,7 +223,7 @@ fn pop<K: OwnedToken>(transfer: &mut BlockTransfer<K>) -> Option<(K, oscore::Req
     };
     #[cfg(not(feature = "oscore"))]
     let request = oscore::no_request();
-    let start = total - rest.len();
+    let start = sets_end - rest.len();
     let (base, rest) = rest.split_first_chunk::<4>()?;
     let (mask, rest) = rest.split_first_chunk::<2>()?;
     let set = Set {
@@ -213,24 +285,12 @@ where
                 .set_tx_body_transfer(id, accepted)
                 .map_err(|_| Error::CommitAfterSend)?;
         }
+        record_mid(transfer, mid);
         set.mask &= set.mask - 1;
         if set.mask == 0 || !issued.block().more() {
             break;
         }
-        // A later send can suspend. Publish only the last accepted MID,
-        // leaving the timer claim and the remaining repair plan untouched.
-        if transfer.q_observe_sequence().is_some() {
-            let mut accepted = engine.tx_body_transfer(id).ok_or(Error::CommitAfterSend)?;
-            accepted.record_q_observe_non(mid, false, now_ms);
-            engine
-                .storage_mut()
-                .set_tx_body_transfer(id, accepted)
-                .map_err(|_| Error::CommitAfterSend)?;
-        }
         mid = ids.next_for(engine, io, now_ms)?;
-    }
-    if transfer.q_observe_sequence().is_some() {
-        transfer.record_q_observe_non(mid, false, now_ms);
     }
     if transfer.selecting_q2() && transfer.q2_repair().is_none() {
         // The timer claim restored the preloaded window before sending.
@@ -510,27 +570,30 @@ where
         oscore: request,
         request: Code::GET,
     };
-    {
-        let progress = NonObserveProgress {
+    if let Some(set) = set {
+        issue_set(
             engine,
-            body: id,
+            io,
+            ids,
             now_ms,
-            previous: transfer.q_observe_last_mid(),
-        };
-        if let Some(set) = set {
-            issue_set(
-                progress.engine,
-                io,
-                ids,
+            &meta,
+            &response,
+            id,
+            &mut transfer,
+            set,
+            oscore,
+        )?;
+        if transfer.q2_repair().is_some() {
+            guard.disarm();
+        }
+    } else {
+        {
+            let progress = NonObserveProgress {
+                engine,
+                body: id,
                 now_ms,
-                &meta,
-                &response,
-                id,
-                &mut transfer,
-                set,
-                oscore,
-            )?;
-        } else {
+                previous: transfer.q_observe_last_mid(),
+            };
             if let Some(sequence) = transfer.q_observe_sequence() {
                 response = response.observe(sequence);
             }
@@ -548,16 +611,13 @@ where
                 None,
             )?;
         }
-    }
-    if transfer.q2_repair().is_some() {
-        guard.disarm();
-    }
-    if transfer.q_observe_sequence().is_some() {
-        record_q_observe_sent(
-            guard.engine,
-            BlockKey::new(transfer.token(), dest),
-            completion_time(io, now_ms),
-        );
+        if transfer.q_observe_sequence().is_some() {
+            record_q_observe_sent(
+                guard.engine,
+                BlockKey::new(transfer.token(), dest),
+                completion_time(io, now_ms),
+            );
+        }
     }
     Ok(())
 }
