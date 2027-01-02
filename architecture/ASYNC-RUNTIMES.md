@@ -26,6 +26,11 @@ another, distinct crate providing host readiness and timers; it is not our code.
   complete unprotected blockwise App exchange. The adapter tests and strict Clippy
   also pass on Linux in the PR #738 CI matrix; macOS remains untested here.
   Do not infer multithreaded `Send`/`Sync` support from current-thread success.
+- **Synchronous host servers and tools:** use the reusable [coaptic-sync-host adapter](../tools/coaptic-sync-host/README.md)
+  to pair `App::poll` / `App::next_poll_at` with nonblocking `Udp::new` /
+  `Udp::direct` (Windows and Linux) and safe OS readiness waiting
+  (`rustix::event::poll`). It creates no background threads, reactor or async
+  executor.
 - **Small standalone host tools:** retain the existing `coaptic-async-host`
   async-io adapter as an explicit alternative. It is implemented and tested.
   Account for its reactor thread/registrations, even if `block_on` also drives
@@ -117,6 +122,7 @@ temporary frames are an optimization target, not a CoAP compliance requirement.
 - [Tokio adapter](../tools/coaptic-tokio/README.md)
 - [Embassy adapter](../tools/coaptic-embassy/README.md)
 - [async-io host adapter](../tools/coaptic-async-host/README.md)
+- [Synchronous host adapter](../tools/coaptic-sync-host/README.md)
 - [Block-Wise RFC](../knowledge/rfcs/rfc7959.txt)
 
 Runtime maintenance status was checked on the decision date. Verify current

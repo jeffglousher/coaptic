@@ -1,0 +1,21 @@
+[package]
+name = "coaptic-sync-host"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[dependencies]
+coaptic = { path = "../..", default-features = false, features = ["std", "oscore"] }
+
+[target.'cfg(any(unix, windows))'.dependencies]
+rustix = { version = "1.1.6", features = ["event"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.6", features = ["event", "net"] }
+
+[dev-dependencies]
+getrandom = "=0.4.4"
