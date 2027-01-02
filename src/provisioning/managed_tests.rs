@@ -2610,3 +2610,328 @@ mod native_async {
         }
     }
 }
+
+#[test]
+fn managed_admission_shared_trace_across_cache_capacities_and_ram_budget() {
+    use core::mem::size_of;
+
+    // Quantify exact marginal RAM per completion-cache slot on Constrained and Default profiles.
+    let recovery_delta = size_of::<CoapRecovery<'_, 2>>() - size_of::<CoapRecovery<'_, 1>>();
+    let constrained_c1 = size_of::<ManagedConnection<'_, Io, profiles::Constrained, 0, 1>>();
+    let constrained_c2 = size_of::<ManagedConnection<'_, Io, profiles::Constrained, 0, 2>>();
+    let constrained_c3 = size_of::<ManagedConnection<'_, Io, profiles::Constrained, 0, 3>>();
+    let constrained_c4 = size_of::<ManagedConnection<'_, Io, profiles::Constrained, 0, 4>>();
+    let default_c1 = size_of::<ManagedConnection<'_, Io, profiles::Default, 0, 1>>();
+    let default_c2 = size_of::<ManagedConnection<'_, Io, profiles::Default, 0, 2>>();
+    assert_eq!(
+        ManagedConnection::<Io, profiles::Constrained, 0, 2>::MAX_CACHES,
+        4
+    );
+    assert_eq!(constrained_c2 - constrained_c1, recovery_delta);
+    assert_eq!(constrained_c3 - constrained_c2, recovery_delta);
+    assert_eq!(constrained_c4 - constrained_c3, recovery_delta);
+    assert_eq!(default_c2 - default_c1, recovery_delta);
+    std::println!(
+        "CoapRecovery slot delta={recovery_delta} B; ManagedConnection(Constrained) CACHES=1/2/3/4 => {constrained_c1}/{constrained_c2}/{constrained_c3}/{constrained_c4} B; ManagedConnection(Default) CACHES=1/2 => {default_c1}/{default_c2} B"
+    );
+
+    // Zero and > MAX_CACHES are rejected before I/O or entropy.
+    let a = identity(1, 1);
+    let b = identity(2, 2);
+    let net = Rc::new(RefCell::new(Network::default()));
+    assert!(matches!(
+        ManagedConnection::<Io, profiles::Constrained, 0, 0>::new(
+            &b,
+            trust(&b, &a, 2),
+            CLIENT,
+            Io {
+                local: SERVER,
+                network: net.clone()
+            },
+            entropy,
+            PolicyValidity::OfflineLocalStorage,
+            0,
+        ),
+        Err(ManagedError::Capacity)
+    ));
+    assert!(matches!(
+        ManagedConnection::<Io, profiles::Constrained, 0, 5>::new(
+            &b,
+            trust(&b, &a, 2),
+            CLIENT,
+            Io {
+                local: SERVER,
+                network: net
+            },
+            entropy,
+            PolicyValidity::OfflineLocalStorage,
+            0,
+        ),
+        Err(ManagedError::Capacity)
+    ));
+
+    fn attempt_fresh_client<const CACHES: usize>(
+        a: &Identity,
+        b: &Identity,
+        server: &mut ManagedConnection<'_, Io, profiles::Constrained, 0, CACHES>,
+        network: &Rc<RefCell<Network>>,
+        start_ms: u64,
+    ) -> (bool, u64) {
+        let mut client: ManagedConnection<'_, Io, profiles::Constrained, 0, 1> =
+            ManagedConnection::new(
+                a,
+                trust(a, b, 1),
+                SERVER,
+                Io {
+                    local: CLIENT,
+                    network: network.clone(),
+                },
+                entropy,
+                PolicyValidity::OfflineLocalStorage,
+                start_ms,
+            )
+            .unwrap();
+        client.connect(start_ms).unwrap();
+        let mut now = start_ms;
+        for _ in 0..16 {
+            server.poll_with(now, idle).unwrap();
+            client.poll_with(now, idle).unwrap();
+            if client.is_connected() && server.is_connected() {
+                return (true, now);
+            }
+            now += 10;
+        }
+        // Clear any unacknowledged client bootstrap frames so subsequent owners start clean.
+        network.borrow_mut().a.clear();
+        network.borrow_mut().b.clear();
+        (false, now)
+    }
+
+    // Shared timing trace (0 s, 6 s, 70 s, 248 s) comparing CACHES=2 vs CACHES=3.
+    fn run_trace<const CACHES: usize>(a: &Identity, b: &Identity) -> [bool; 4] {
+        reset_mid_seeds();
+        let network = Rc::new(RefCell::new(Network::default()));
+        let mut server: ManagedConnection<'_, Io, profiles::Constrained, 0, CACHES> =
+            ManagedConnection::new(
+                b,
+                trust(b, a, 2),
+                CLIENT,
+                Io {
+                    local: SERVER,
+                    network: network.clone(),
+                },
+                entropy,
+                PolicyValidity::OfflineLocalStorage,
+                0,
+            )
+            .unwrap();
+        assert!(server.admission_status(0).can_admit_local());
+
+        let (ok0, _) = attempt_fresh_client(a, b, &mut server, &network, 0);
+        let status_6 = server.admission_status(6_000);
+        assert_eq!(status_6.recovery.occupied_caches, 1);
+        assert!(status_6.can_admit_local());
+
+        let (ok6, _) = attempt_fresh_client(a, b, &mut server, &network, 6_000);
+        let sent_before = network.borrow().sent.len();
+        let status_70 = server.admission_status(70_000);
+        // Sampling must perform zero I/O or early eviction.
+        assert_eq!(network.borrow().sent.len(), sent_before);
+        assert_eq!(status_70.recovery.occupied_caches, 2);
+        assert_eq!(status_70.pending_confirmable_count, 0);
+        if CACHES == 2 {
+            assert_eq!(
+                status_70.blocker(),
+                Some(ManagedAdmissionBlocker::CompletionCachesFull)
+            );
+            let expiry = status_70
+                .earliest_known_expiry_ms()
+                .expect("occupied cache expiry");
+            assert!(expiry > 70_000 && expiry <= 248_000);
+        } else {
+            assert_eq!(status_70.blocker(), None);
+        }
+
+        let (ok70, _) = attempt_fresh_client(a, b, &mut server, &network, 70_000);
+        let status_248 = server.admission_status(248_000);
+        assert!(status_248.can_admit_local());
+        assert!(status_248.recovery.occupied_caches < CACHES);
+
+        let (ok248, _) = attempt_fresh_client(a, b, &mut server, &network, 248_000);
+        [ok0, ok6, ok70, ok248]
+    }
+
+    assert_eq!(run_trace::<2>(&a, &b), [true, true, false, true]);
+    assert_eq!(run_trace::<3>(&a, &b), [true, true, true, true]);
+}
+
+#[test]
+fn managed_admission_distinguishes_pending_confirmable_from_full_caches() {
+    reset_mid_seeds();
+    let a = identity(1, 1);
+    let b = identity(2, 2);
+    for caches in [2usize, 3usize] {
+        fn check<const CACHES: usize>(a: &Identity, b: &Identity) {
+            let network = Rc::new(RefCell::new(Network::default()));
+            let mut server: ManagedConnection<'_, Io, profiles::Constrained, 0, CACHES> =
+                ManagedConnection::new(
+                    b,
+                    trust(b, a, 2),
+                    CLIENT,
+                    Io {
+                        local: SERVER,
+                        network: network.clone(),
+                    },
+                    entropy,
+                    PolicyValidity::OfflineLocalStorage,
+                    0,
+                )
+                .unwrap();
+            let mut first_client: ManagedConnection<'_, Io, profiles::Constrained, 0, 1> =
+                ManagedConnection::new(
+                    a,
+                    trust(a, b, 1),
+                    SERVER,
+                    Io {
+                        local: CLIENT,
+                        network: network.clone(),
+                    },
+                    entropy,
+                    PolicyValidity::OfflineLocalStorage,
+                    0,
+                )
+                .unwrap();
+            first_client.connect(0).unwrap();
+            let mut now = 0;
+            for _ in 0..16 {
+                server.poll_with(now, idle).unwrap();
+                first_client.poll_with(now, idle).unwrap();
+                if first_client.is_connected() && server.is_connected() {
+                    break;
+                }
+                now += 10;
+            }
+            assert!(server.is_connected());
+            // Former client goes offline; responder sends a Confirmable echo at 5 s.
+            let pending_call = server
+                .request(Method::Get, "echo", &[], None, 5_000)
+                .unwrap();
+            network.borrow_mut().a.clear();
+
+            // At 6 s, completion caches have spare room, but PendingConfirmable blocks admission.
+            let status = server.admission_status(6_000);
+            assert_eq!(status.recovery.occupied_caches, 1);
+            assert!(status.recovery.has_free_cache());
+            assert_eq!(status.pending_confirmable_count, 1);
+            assert_eq!(
+                status.blocker(),
+                Some(ManagedAdmissionBlocker::PendingConfirmable)
+            );
+            assert!(status.earliest_known_expiry_ms().is_some());
+
+            // Fresh client attempt at 6 s is not admitted while Confirmable call is pending.
+            let mut second_client: ManagedConnection<'_, Io, profiles::Constrained, 0, 1> =
+                ManagedConnection::new(
+                    a,
+                    trust(a, b, 1),
+                    SERVER,
+                    Io {
+                        local: CLIENT,
+                        network: network.clone(),
+                    },
+                    entropy,
+                    PolicyValidity::OfflineLocalStorage,
+                    6_000,
+                )
+                .unwrap();
+            second_client.connect(6_000).unwrap();
+            for step in 0..8u64 {
+                server.poll_with(6_000 + step * 10, idle).unwrap();
+                second_client.poll_with(6_000 + step * 10, idle).unwrap();
+            }
+            assert!(!second_client.is_connected());
+
+            // Retiring the dead Confirmable call immediately clears PendingConfirmable.
+            assert!(server.cancel(pending_call, 6_100).unwrap());
+            let after_cancel = server.admission_status(6_100);
+            assert_eq!(after_cancel.pending_confirmable_count, 0);
+            assert_eq!(after_cancel.blocker(), None);
+            assert!(after_cancel.can_admit_local());
+
+            // A fresh owner now connects cleanly.
+            network.borrow_mut().a.clear();
+            network.borrow_mut().b.clear();
+            let mut third_client: ManagedConnection<'_, Io, profiles::Constrained, 0, 1> =
+                ManagedConnection::new(
+                    a,
+                    trust(a, b, 1),
+                    SERVER,
+                    Io {
+                        local: CLIENT,
+                        network: network.clone(),
+                    },
+                    entropy,
+                    PolicyValidity::OfflineLocalStorage,
+                    6_200,
+                )
+                .unwrap();
+            third_client.connect(6_200).unwrap();
+            for step in 0..16u64 {
+                server.poll_with(6_200 + step * 10, idle).unwrap();
+                third_client.poll_with(6_200 + step * 10, idle).unwrap();
+                if third_client.is_connected() && server.is_connected() {
+                    break;
+                }
+            }
+            assert!(third_client.is_connected());
+            assert_eq!(server.admission_status(6_400).recovery.occupied_caches, 2);
+        }
+        if caches == 2 {
+            check::<2>(&a, &b);
+        } else {
+            check::<3>(&a, &b);
+        }
+    }
+}
+
+#[test]
+fn managed_admission_reports_policy_and_candidate_blockers() {
+    reset_mid_seeds();
+    let a = identity(1, 1);
+    let b = identity(2, 2);
+    let network = Rc::new(RefCell::new(Network::default()));
+    let mut owner: ManagedConnection<'_, Io, profiles::Constrained, 0, 1> = ManagedConnection::new(
+        &a,
+        trust(&a, &b, 1),
+        SERVER,
+        Io {
+            local: CLIENT,
+            network: network.clone(),
+        },
+        entropy,
+        PolicyValidity::OnlineUntil {
+            accepted_ms: 0,
+            deadline_ms: 1000,
+        },
+        0,
+    )
+    .unwrap();
+    assert_eq!(owner.admission_status(500).blocker(), None);
+    assert_eq!(
+        owner.admission_status(1000).blocker(),
+        Some(ManagedAdmissionBlocker::PolicyExpired)
+    );
+    owner.connect(100).unwrap();
+    let active = owner.admission_status(100);
+    assert_eq!(
+        active.blocker(),
+        Some(ManagedAdmissionBlocker::CandidateActive)
+    );
+    assert!(active.earliest_known_expiry_ms().is_some());
+
+    owner.revoke(|_, _, _| Ok::<_, ()>(())).unwrap();
+    assert_eq!(
+        owner.admission_status(200).blocker(),
+        Some(ManagedAdmissionBlocker::PolicyBlocked)
+    );
+}

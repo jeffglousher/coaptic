@@ -49,7 +49,9 @@ pub use authority::{
 pub use cloud::{
     AdmissionLimits, AdmissionRegistry, AdmittedSession, Association, CloudAdmission, CloudError,
 };
-pub use coap::{CoapProvisioner, CoapRecovery, PollError, RecoveryError, Status};
+pub use coap::{
+    CoapProvisioner, CoapRecovery, PollError, RecoveryAdmission, RecoveryError, Status,
+};
 pub use connection_id::ConnectionId;
 pub use ead::{Ead, EadError, EadItem};
 pub use enrollment::{
@@ -63,8 +65,9 @@ pub use local_pairing::{
     LocalPairing, PairingChallenge, PairingCommitError, PairingError, PairingRecord, PairingUpdate,
 };
 pub use managed::{
-    ManagedAsyncError, ManagedCall, ManagedConnection, ManagedDeferredReply, ManagedError,
-    ManagedIoError, ManagedRefreshError, ManagedSubscription, PolicyValidity,
+    ManagedAdmission, ManagedAdmissionBlocker, ManagedAsyncError, ManagedCall, ManagedConnection,
+    ManagedDeferredReply, ManagedError, ManagedIoError, ManagedRefreshError, ManagedSubscription,
+    PolicyValidity,
 };
 pub use pairing_transport::{
     CommissioningDecoder, CommissioningPending, CommissioningReply, CommissioningRequest,

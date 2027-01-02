@@ -40,7 +40,7 @@ mod error_request;
 pub(super) use error_request::ErrorReceipt;
 use error_request::ErrorRequest;
 
-pub use recovery::{CoapRecovery, RecoveryError};
+pub use recovery::{CoapRecovery, RecoveryAdmission, RecoveryError};
 
 use core::{convert::Infallible, fmt};
 
